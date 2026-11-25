@@ -270,9 +270,9 @@ result, err := providerCtx.WaitForCreateAndAdd(ctx, submitted.StatusURL, *submit
 ```
 
 After a restart, open the provider with `NewProviderContext` and call
-`WaitForCreateAndAdd` with the saved values. With the nonce, the wait can
-confirm the submission from the chain when the provider cannot report it, and
-provider errors do not end the wait, so give `ctx` a deadline. For an existing
+`WaitForCreateAndAdd` with the saved values. The nonce lets the wait confirm
+the submission from the chain when the provider cannot report it. Provider
+errors then do not end the wait, so give `ctx` a deadline. For an existing
 data set, use `DataSetContext.SubmitCommit` and `WaitForCommit` and persist the
 data set ID with the status URL, nonce, and piece count. A failed high-level
 upload reports these values in `FailedAttempt.Submission`. See the

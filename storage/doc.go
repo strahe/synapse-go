@@ -294,15 +294,14 @@
 // WaitForCreateAndAdd on ProviderContext, or SubmitCommit followed by
 // WaitForCommit on DataSetContext.
 //
-// The status URL is answered by the provider. The contract also records each
-// add-pieces nonce with the data set and the piece IDs it assigned. When the
-// context has an [FWSSDataSetReader] and a payer, waiting started by
-// CreateAndAdd, Commit, or Upload reads that record in every polling round in
-// which the provider does not report success. It returns the recorded outcome
-// when the provider reports a failure, its status cannot be read, or the wait
-// ends. A provider success is returned as reported, and a pending status keeps
-// the wait going. Provider status errors do not end such a wait, so give its
-// context a deadline; a wait that ends
+// The contract records each add-pieces nonce with the data set and the piece
+// IDs it assigned. When the context has an [FWSSDataSetReader] and a payer,
+// waiting started by CreateAndAdd, Commit, or Upload reads that record in
+// every polling round in which the provider does not report success. It
+// returns the recorded outcome when the provider reports a failure, its status
+// cannot be read, or the wait ends. A provider success is returned as
+// reported, and a pending status keeps the wait going. Provider status errors
+// do not end such a wait, so give its context a deadline; a wait that ends
 // without a matching record returns the context error, together with the
 // provider's status error when its latest query failed. A record that names
 // another data set, or whose next piece ID is below the piece count, returns
@@ -313,10 +312,9 @@
 // To keep this when resuming, also persist [CommitSubmission.Nonce] and the
 // length of that submission's PieceCIDs, and pass them with [WithCommitNonce]
 // to WaitForCreateAndAdd, WaitForCommit, GetCreateAndAddStatus, or
-// GetCommitStatus. The count must match the original submission: the record
-// stores only the next piece ID, so a smaller count yields shifted piece IDs
-// instead of a conflict.
-// [warmstorage.Service.FindAddedPiecesByNonce] reads the same record directly.
+// GetCommitStatus. The count must match the original submission; see
+// [WithCommitNonce]. [warmstorage.Service.FindAddedPiecesByNonce] reads the
+// same record directly.
 //
 // GetCreateAndAddStatus and GetCommitStatus perform one logical status check
 // and return [CommitStatePending], [CommitStateConfirmed], or

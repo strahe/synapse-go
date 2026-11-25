@@ -216,7 +216,7 @@ type CommitRejectedError struct {
 type UploadCommitTimeoutError struct {
 	Submission CommitSubmission
 	// LastStatusError is the error of the provider's latest status query when
-	// that query failed, or nil when the provider last reported a status.
+	// that query failed, or nil when that query succeeded.
 	LastStatusError error
 }
 

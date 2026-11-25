@@ -42,7 +42,8 @@ type commitStatusConfig struct {
 // in every polling round in which the provider does not report success; a
 // status check reads it only after such a failure. pieceCount must equal the
 // original count: the record stores only the next piece ID, so a smaller count
-// yields shifted piece IDs. Otherwise the option has no effect.
+// yields shifted piece IDs. Without an FWSSDataSetReader and a payer on the
+// context, the option has no effect.
 func WithCommitNonce(nonce types.BigInt, pieceCount int) CommitStatusOption {
 	nonce = copyBigInt(nonce)
 	return func(cfg *commitStatusConfig) {
@@ -144,8 +145,8 @@ func (c *ProviderContext) GetCreateAndAddStatus(
 // and [pdp.ErrInvalidStatusURL]. An origin mismatch also matches
 // [pdp.ErrStatusURLOrigin]. ClientDataSetID must be the value used for the
 // original submission; zero is valid only when that original value was zero.
-// With [WithCommitNonce], provider status errors do not end the wait; set a
-// deadline on ctx.
+// When [WithCommitNonce] takes effect, provider status errors do not end the
+// wait; set a deadline on ctx.
 func (c *ProviderContext) WaitForCreateAndAdd(
 	ctx context.Context,
 	statusURL string,
@@ -212,8 +213,8 @@ func (c *DataSetContext) GetCommitStatus(ctx context.Context, statusURL string, 
 // WaitForCommit waits for an add-pieces status URL to confirm or reject. A
 // caller-supplied invalid status URL returns an error matching
 // [ErrInvalidArgument] and [pdp.ErrInvalidStatusURL]. An origin mismatch also
-// matches [pdp.ErrStatusURLOrigin]. With [WithCommitNonce], provider status
-// errors do not end the wait; set a deadline on ctx.
+// matches [pdp.ErrStatusURLOrigin]. When [WithCommitNonce] takes effect,
+// provider status errors do not end the wait; set a deadline on ctx.
 func (c *DataSetContext) WaitForCommit(ctx context.Context, statusURL string, opts ...CommitStatusOption) (*CommitResult, error) {
 	if c == nil || c.core == nil {
 		return nil, fmt.Errorf("storage.DataSetContext.WaitForCommit: %w: nil context", ErrInvalidArgument)
@@ -484,8 +485,8 @@ func (c *contextCore) getCommitStatus(
 	if err != nil {
 		return nil, err
 	}
-	// The record cannot change a provider success or pending status, so a
-	// single check reads it only after a failure or a query error.
+	// A provider success or pending status is returned as reported, so a single
+	// check reads the record only after a failure or a query error.
 	if round == commitSPConfirmed || round == commitSPPending {
 		return status, nil
 	}
@@ -916,8 +917,8 @@ func (c *contextCore) pollProviderCommit(
 // reconcileCommit waits on provider status and falls back to the on-chain
 // record wherever the provider cannot report success. Provider status errors
 // do not end the wait; only ctx does. The record is read again in every round
-// the provider does not report success, so a record that a reorg removed is
-// never returned.
+// the provider does not report success, so the result follows the latest
+// readable record rather than one seen earlier.
 func (c *contextCore) reconcileCommit(
 	ctx context.Context,
 	op string,
@@ -937,7 +938,7 @@ func (c *contextCore) reconcileCommit(
 			return nil, statusErr
 		}
 		if statusErr != nil && ctx.Err() != nil {
-			return stoppedCommitWait(ctx, op, matched, lastStatusErr)
+			return stoppedCommitWait(ctx, matched, lastStatusErr)
 		}
 		round, err := commitRoundFromStatus(op, status, statusErr)
 		if err != nil {
@@ -974,7 +975,7 @@ func (c *contextCore) reconcileCommit(
 		}
 		select {
 		case <-ctx.Done():
-			return stoppedCommitWait(ctx, op, matched, lastStatusErr)
+			return stoppedCommitWait(ctx, matched, lastStatusErr)
 		case <-time.After(commitPollInterval):
 		}
 	}
@@ -982,14 +983,14 @@ func (c *contextCore) reconcileCommit(
 
 // stoppedCommitWait ends a wait whose context is done. A matching on-chain
 // record seen earlier is still returned as the outcome.
-func stoppedCommitWait(ctx context.Context, op string, matched *CommitResult, lastStatusErr error) (*CommitResult, error) {
+func stoppedCommitWait(ctx context.Context, matched *CommitResult, lastStatusErr error) (*CommitResult, error) {
 	if matched != nil {
 		return copyCommitResult(*matched), nil
 	}
 	if lastStatusErr == nil {
 		return nil, ctx.Err()
 	}
-	return nil, fmt.Errorf("%s: %w", op, &commitWaitStoppedError{ctxErr: ctx.Err(), lastStatus: lastStatusErr})
+	return nil, &commitWaitStoppedError{ctxErr: ctx.Err(), lastStatus: lastStatusErr}
 }
 
 func commitResultFromStatus(op string, status *CommitStatus) (*CommitResult, error) {
