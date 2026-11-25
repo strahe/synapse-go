@@ -93,32 +93,7 @@ func (c *ProviderContext) FindDataSetByClientDataSetID(
 		return c.confirmRecoveryCorrelation(ctx, clientDataSetID, nil, "reader returned no data-set record")
 	}
 
-	var mismatch string
-	switch {
-	case info.DataSetID.IsZero():
-		mismatch = "record returned zero dataSetID"
-	case info.Payer != c.core.payer:
-		mismatch = fmt.Sprintf("record payer %s does not match context payer %s", info.Payer.Hex(), c.core.payer.Hex())
-	case !info.ClientDataSetID.Equal(clientDataSetID):
-		mismatch = fmt.Sprintf(
-			"record clientDataSetID %s does not match requested ID %s",
-			info.ClientDataSetID.String(),
-			clientDataSetID.String(),
-		)
-	case !info.ProviderID.Equal(c.core.provider.ID):
-		mismatch = fmt.Sprintf(
-			"record providerID %s does not match context providerID %s",
-			info.ProviderID.String(),
-			c.core.provider.ID.String(),
-		)
-	case c.core.provider.ServiceProvider != (common.Address{}) && info.ServiceProvider != c.core.provider.ServiceProvider:
-		mismatch = fmt.Sprintf(
-			"record service provider %s does not match context service provider %s",
-			info.ServiceProvider.Hex(),
-			c.core.provider.ServiceProvider.Hex(),
-		)
-	}
-	if mismatch != "" {
+	if mismatch := c.core.dataSetIdentityMismatch(info, clientDataSetID); mismatch != "" {
 		return c.confirmRecoveryCorrelation(ctx, clientDataSetID, info, mismatch)
 	}
 
@@ -127,6 +102,37 @@ func (c *ProviderContext) FindDataSetByClientDataSetID(
 		return DataSetRef{}, false, fmt.Errorf("%s: %w: invalid recovered data set", op, ErrDataSetCorrelationConflict)
 	}
 	return ref, true, nil
+}
+
+// dataSetIdentityMismatch describes how a data-set record differs from the
+// identity this context would create with clientDataSetID. It returns "" when
+// the record matches.
+func (c *contextCore) dataSetIdentityMismatch(info *warmstorage.DataSetInfo, clientDataSetID types.BigInt) string {
+	switch {
+	case info.DataSetID.IsZero():
+		return "record returned zero dataSetID"
+	case info.Payer != c.payer:
+		return fmt.Sprintf("record payer %s does not match context payer %s", info.Payer.Hex(), c.payer.Hex())
+	case !info.ClientDataSetID.Equal(clientDataSetID):
+		return fmt.Sprintf(
+			"record clientDataSetID %s does not match requested ID %s",
+			info.ClientDataSetID.String(),
+			clientDataSetID.String(),
+		)
+	case !info.ProviderID.Equal(c.provider.ID):
+		return fmt.Sprintf(
+			"record providerID %s does not match context providerID %s",
+			info.ProviderID.String(),
+			c.provider.ID.String(),
+		)
+	case c.provider.ServiceProvider != (common.Address{}) && info.ServiceProvider != c.provider.ServiceProvider:
+		return fmt.Sprintf(
+			"record service provider %s does not match context service provider %s",
+			info.ServiceProvider.Hex(),
+			c.provider.ServiceProvider.Hex(),
+		)
+	}
+	return ""
 }
 
 func (c *ProviderContext) confirmRecoveryCorrelation(

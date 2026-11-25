@@ -279,6 +279,42 @@ func TestStatusMethodsRejectURLWithoutTransactionHashBeforeRequest(t *testing.T)
 	}
 }
 
+func TestStatusURLTransactionHash(t *testing.T) {
+	want := common.HexToHash(testOriginalTx)
+	tests := []struct {
+		name      string
+		statusURL string
+		wantErr   bool
+	}{
+		{name: "prefixed hash", statusURL: "https://sp.example.com/pdp/data-sets/1/pieces/added/" + testOriginalTx},
+		{name: "unprefixed hash", statusURL: "https://sp.example.com/pdp/data-sets/created/" + strings.TrimPrefix(testOriginalTx, "0x")},
+		{name: "trailing slash", statusURL: "https://sp.example.com/pdp/data-sets/created/" + testOriginalTx + "/"},
+		{name: "query is ignored", statusURL: "https://sp.example.com/pdp/data-sets/created/" + testOriginalTx + "?token=x"},
+		{name: "empty", statusURL: "", wantErr: true},
+		{name: "not a hash", statusURL: "https://sp.example.com/status/add", wantErr: true},
+		{name: "zero hash", statusURL: "https://sp.example.com/status/0x" + strings.Repeat("0", 64), wantErr: true},
+		{name: "bare hash", statusURL: testOriginalTx, wantErr: true},
+		{name: "relative path", statusURL: "pdp/data-sets/created/" + testOriginalTx, wantErr: true},
+		{name: "unparsable URL", statusURL: "://sp.example.com/" + testOriginalTx, wantErr: true},
+		{name: "hash only in the query", statusURL: "https://sp.example.com?next=/" + testOriginalTx, wantErr: true},
+		{name: "non-HTTP scheme", statusURL: "ftp://sp.example.com/" + testOriginalTx, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := StatusURLTransactionHash(tc.statusURL)
+			if tc.wantErr {
+				if !errors.Is(err, ErrInvalidStatusURL) {
+					t.Fatalf("error=%v, want ErrInvalidStatusURL", err)
+				}
+				return
+			}
+			if err != nil || got != want {
+				t.Fatalf("hash=%s error=%v, want %s", got.Hex(), err, want.Hex())
+			}
+		})
+	}
+}
+
 func TestGetAddPiecesStatusRetriesTransportStatusButNotPending(t *testing.T) {
 	requests := 0
 	client, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

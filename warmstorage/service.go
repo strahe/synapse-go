@@ -418,8 +418,10 @@ type AddedPieces struct {
 //
 // ErrNotFound means no record is visible in the queried chain state. It does
 // not establish that the submission was rejected or that it cannot still be
-// included. A successful result reports current chain visibility only and does
-// not establish transaction finality.
+// included. A record whose next piece ID is below pieceCount, including a
+// create-data-set record, returns an error matching
+// ErrDataSetCorrelationConflict. A successful result reports current chain
+// visibility only and does not establish transaction finality.
 func (s *Service) FindAddedPiecesByNonce(
 	ctx context.Context,
 	payer common.Address,
@@ -454,7 +456,13 @@ func (s *Service) FindAddedPiecesByNonce(
 	next := new(big.Int).Rsh(raw, 128)
 	count := big.NewInt(int64(pieceCount))
 	if next.Cmp(count) < 0 {
-		return nil, fmt.Errorf("%s: recorded next piece ID %s is below piece count %d", op, next.String(), pieceCount)
+		return nil, fmt.Errorf(
+			"%s: %w: recorded next piece ID %s is below piece count %d",
+			op,
+			ErrDataSetCorrelationConflict,
+			next.String(),
+			pieceCount,
+		)
 	}
 	first := new(big.Int).Sub(next, count)
 	pieceIDs := make([]types.BigInt, pieceCount)

@@ -71,10 +71,13 @@ type DataSetDetailsCatalog interface {
 // to a provider; ProviderContext uses it to recover creation by caller-owned
 // client data-set ID. The implementation must target the same chain and record
 // keeper configured on the context. Termination recovery also uses it to
-// reconcile provider observation failures. Satisfied by *warmstorage.Service.
+// reconcile provider observation failures, and commit waits use it to confirm
+// a submission from its add-pieces nonce when the provider cannot report it.
+// Satisfied by *warmstorage.Service.
 type FWSSDataSetReader interface {
 	GetDataSet(ctx context.Context, dataSetID sdktypes.BigInt) (*warmstorage.DataSetInfo, error)
 	FindDataSetByClientDataSetID(ctx context.Context, payer common.Address, clientDataSetID sdktypes.BigInt) (*warmstorage.DataSetInfo, error)
+	FindAddedPiecesByNonce(ctx context.Context, payer common.Address, nonce sdktypes.BigInt, pieceCount int) (*warmstorage.AddedPieces, error)
 }
 
 // ProviderResolver resolves storage providers by provider ID. The root Client

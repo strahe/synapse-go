@@ -294,19 +294,37 @@
 // WaitForCreateAndAdd on ProviderContext, or SubmitCommit followed by
 // WaitForCommit on DataSetContext.
 //
-// The status URL is answered by the provider. To learn the outcome when the
-// provider cannot report it, also persist [CommitSubmission.Nonce] and the
-// length of that submission's PieceCIDs, and call
-// [warmstorage.Service.FindAddedPiecesByNonce] with the payer. It reads the
-// record the contract keeps for that nonce and returns the data set and the
-// piece IDs in submission order. A missing record means only that none is
-// visible in the queried chain state.
+// The status URL is answered by the provider. The contract also records each
+// add-pieces nonce with the data set and the piece IDs it assigned. When the
+// context has an [FWSSDataSetReader] and a payer, waiting started by
+// CreateAndAdd, Commit, or Upload reads that record in every polling round in
+// which the provider does not report success. It returns the recorded outcome
+// when the provider reports a failure, its status cannot be read, or the wait
+// ends. A provider success is returned as reported, and a pending status keeps
+// the wait going. Provider status errors do not end such a wait, so give its
+// context a deadline; a wait that ends
+// without a matching record returns the context error, together with the
+// provider's status error when its latest query failed. A record that names
+// another data set, or whose next piece ID is below the piece count, returns
+// an error matching [ErrDataSetCorrelationConflict]. Outcomes taken from the
+// record have no ConfirmedTransactionID and reflect only the chain state the
+// reader currently sees.
+//
+// To keep this when resuming, also persist [CommitSubmission.Nonce] and the
+// length of that submission's PieceCIDs, and pass them with [WithCommitNonce]
+// to WaitForCreateAndAdd, WaitForCommit, GetCreateAndAddStatus, or
+// GetCommitStatus. The count must match the original submission: the record
+// stores only the next piece ID, so a smaller count yields shifted piece IDs
+// instead of a conflict.
+// [warmstorage.Service.FindAddedPiecesByNonce] reads the same record directly.
 //
 // GetCreateAndAddStatus and GetCommitStatus perform one logical status check
 // and return [CommitStatePending], [CommitStateConfirmed], or
 // [CommitStateRejected]. A rejected status is returned without an error;
 // WaitForCreateAndAdd and WaitForCommit report the same terminal state as
-// [CommitRejectedError].
+// [CommitRejectedError]. With [WithCommitNonce], a check reads the record only
+// when the provider reports a failure or its status cannot be read, and
+// reports a matching record as confirmed.
 //
 // A failed upload carries its validated submission handle in
 // [UploadResult.FailedAttempts] or [CommitError.FailedAttempts] when the SDK
@@ -317,10 +335,11 @@
 // create-and-add submission on [Service.NewProviderContext] for its ProviderID
 // and call WaitForCreateAndAdd with its StatusURL and original ClientDataSetID.
 // For add-pieces, open its DataSet with [Service.NewDataSetContext] and call
-// WaitForCommit with StatusURL. A batched submission can include other uploads'
-// pieces. Applications that need a durable CID-to-piece-ID mapping must retain
-// their original request order; generic recovery validates only that the
-// provider's confirmed count matches its returned piece IDs.
+// WaitForCommit with StatusURL. In both cases pass [WithCommitNonce] with its
+// Nonce and the length of its PieceCIDs. A batched submission can include
+// other uploads' pieces. Applications that need a durable CID-to-piece-ID
+// mapping must retain their original request order; generic recovery validates
+// only that the provider's confirmed count matches its returned piece IDs.
 //
 // For service termination, persist the [TerminateServiceSubmission] returned by
 // SubmitTerminateService or carried by [TerminateServiceError], along with the

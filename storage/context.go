@@ -145,6 +145,10 @@ type contextCore struct {
 	paymentReader    PaymentStateReader
 	epochReader      EpochReader
 	paymentToken     common.Address
+
+	// commitStatusRound bounds one provider status query in a commit wait that
+	// can confirm from the on-chain record. Zero uses commitStatusRoundTimeout.
+	commitStatusRound time.Duration
 }
 
 // NewProviderContext creates an immutable context for the given provider and
@@ -818,6 +822,8 @@ func requireCompletePieces(requested []cid.Cid, res *PullResult) error {
 }
 
 // CreateAndAdd creates a data set, adds pieces, and waits for confirmation.
+// With an [FWSSDataSetReader], provider status errors do not end the wait (see
+// Submission recovery in the package docs); set a deadline on ctx.
 func (c *ProviderContext) CreateAndAdd(ctx context.Context, req CreateAndAddRequest) (*CommitResult, error) {
 	submission, err := c.SubmitCreateAndAdd(ctx, req)
 	if err != nil {
@@ -826,7 +832,9 @@ func (c *ProviderContext) CreateAndAdd(ctx context.Context, req CreateAndAddRequ
 	return c.waitForCommit(ctx, *submission)
 }
 
-// Commit adds pieces to the bound data set and waits for confirmation.
+// Commit adds pieces to the bound data set and waits for confirmation. With an
+// [FWSSDataSetReader], provider status errors do not end the wait (see
+// Submission recovery in the package docs); set a deadline on ctx.
 func (c *DataSetContext) Commit(ctx context.Context, req CommitRequest) (*CommitResult, error) {
 	submission, err := c.SubmitCommit(ctx, req)
 	if err != nil {

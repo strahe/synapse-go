@@ -15,11 +15,16 @@ import (
 	"path"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/ipfs/go-cid"
 
 	synapse "github.com/strahe/synapse-go"
@@ -318,14 +323,19 @@ func uploadPipelineWithGate(t *testing.T, ctx context.Context, client *synapse.C
 	}
 }
 
+// commitTimeoutTransport records the create-and-add submission to endpoint and
+// alters the provider's answers for its status URL: hold rewrites them as
+// pending, failStatus replaces them with 503 responses.
 type commitTimeoutTransport struct {
 	base             http.RoundTripper
 	mu               sync.Mutex
 	endpoint         string
 	statusURL        string
 	hold             bool
+	failStatus       bool
 	submissions      int
 	pendingResponses int
+	failedResponses  int
 }
 
 func (tr *commitTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -334,7 +344,20 @@ func (tr *commitTimeoutTransport) RoundTrip(req *http.Request) (*http.Response, 
 	if submission {
 		tr.submissions++
 	}
+	fail := tr.failStatus && req.Method == http.MethodGet && tr.statusURL != "" && req.URL.String() == tr.statusURL
+	if fail {
+		tr.failedResponses++
+	}
 	tr.mu.Unlock()
+	if fail {
+		return &http.Response{
+			StatusCode: http.StatusServiceUnavailable,
+			Status:     "503 Service Unavailable",
+			Header:     make(http.Header),
+			Body:       io.NopCloser(bytes.NewReader([]byte("status unavailable"))),
+			Request:    req,
+		}, nil
+	}
 	resp, err := tr.base.RoundTrip(req)
 	if err != nil {
 		return nil, err
@@ -386,131 +409,99 @@ func (tr *commitTimeoutTransport) restore() {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 	tr.hold = false
+	tr.failStatus = false
 }
 
-func (tr *commitTimeoutTransport) snapshot() (string, int, int) {
+func (tr *commitTimeoutTransport) failedStatusResponses() int {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
-	return tr.statusURL, tr.submissions, tr.pendingResponses
+	return tr.failedResponses
 }
 
-func TestIntegration_UploadCommitTimeoutRecovery(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
-	defer cancel()
+// failNextSubmission records a new submission to endpoint and fails the status
+// requests for it, starting the counters again.
+func (tr *commitTimeoutTransport) failNextSubmission(endpoint string) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	tr.endpoint = endpoint
+	tr.statusURL = ""
+	tr.hold = false
+	tr.failStatus = true
+	tr.submissions = 0
+	tr.failedResponses = 0
+}
+
+// chainRecordHold answers direct eth_call reads of FWSS clientNonces with an
+// error while held, so a commit wait cannot confirm from the on-chain record.
+type chainRecordHold struct {
+	base     http.RoundTripper
+	selector string
+	held     atomic.Bool
+	blocked  atomic.Int32
+	client   *ethclient.Client
+}
+
+func newChainRecordHold(t *testing.T, ctx context.Context) *chainRecordHold {
+	t.Helper()
 	base := http.DefaultTransport.(*http.Transport).Clone()
 	base.Proxy = nil
 	t.Cleanup(base.CloseIdleConnections)
-	transport := &commitTimeoutTransport{base: base, hold: true}
-	httpClient := &http.Client{Transport: transport, Timeout: 2 * time.Minute}
-	client := integrationtest.NewDefaultClient(t, ctx,
-		synapse.WithHTTPClient(httpClient),
-		synapse.WithUploadBatching(storage.WithUploadIdleWait(0), storage.WithUploadCommitTimeout(15*time.Second)),
-	)
-	if client.Chain().ChainID() != calibrationChainID {
-		t.Fatal("upload commit timeout acceptance requires Calibration")
+	h := &chainRecordHold{
+		base:     base,
+		selector: "0x" + common.Bytes2Hex(crypto.Keccak256([]byte("clientNonces(address,uint256)"))[:4]),
 	}
-	run := fmt.Sprintf("commit-timeout-%d", time.Now().UnixNano())
-	metadata := map[string]string{"source": "integration-commit-timeout", "run": run}
-	var target *storage.ProviderContext
-	var createdID types.BigInt
-	t.Cleanup(func() {
-		transport.restore()
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 8*time.Minute)
-		defer cleanupCancel()
-		flushCtx, flushCancel := context.WithTimeout(cleanupCtx, 30*time.Second)
-		if err := client.Storage().Flush(flushCtx); err != nil {
-			t.Logf("commit timeout cleanup Flush: %v", err)
-		}
-		flushCancel()
-		statusURL, submissions, _ := transport.snapshot()
-		if createdID.IsZero() && target != nil && statusURL != "" {
-			provider, err := pdp.New(target.ServiceURL(), pdp.WithHTTPClient(httpClient))
-			if err != nil {
-				t.Errorf("commit timeout cleanup client: %v", err)
-			} else {
-				statusCtx, statusCancel := context.WithTimeout(cleanupCtx, 2*time.Minute)
-				status, err := provider.WaitForDataSetCreated(statusCtx, statusURL, 4*time.Second)
-				statusCancel()
-				if err == nil && status != nil && status.DataSetID != nil {
-					createdID = *status.DataSetID
-				} else {
-					t.Logf("commit timeout cleanup creation status: %v", err)
-				}
-			}
-		}
-		if createdID.IsZero() && submissions > 0 {
-			discoveryCtx, discoveryCancel := context.WithTimeout(cleanupCtx, 2*time.Minute)
-			defer discoveryCancel()
-			for createdID.IsZero() && discoveryCtx.Err() == nil {
-				dataSets, err := client.Storage().FindDataSets(discoveryCtx, &storage.FindDataSetsOptions{Payer: client.Address(), OnlyManaged: true})
-				if err != nil {
-					t.Logf("commit timeout cleanup discovery: %v", err)
-				}
-				for _, ds := range dataSets {
-					if ds != nil && ds.Payer == client.Address() && ds.Metadata["run"] == run && ds.Metadata["source"] == metadata["source"] {
-						createdID = ds.DataSetID
-						break
-					}
-				}
-				if createdID.IsZero() {
-					select {
-					case <-time.After(4 * time.Second):
-					case <-discoveryCtx.Done():
-					}
-				}
-			}
-			if createdID.IsZero() {
-				t.Error("commit timeout cleanup could not reconcile the submitted data set")
-				return
-			}
-		}
-		if createdID.IsZero() {
-			return
-		}
-		info, err := retryIntegrationRead(cleanupCtx, func(ctx context.Context) (*warmstorage.DataSetInfo, error) {
-			return client.WarmStorage().GetDataSet(ctx, createdID)
-		})
-		if err != nil || info == nil || info.Payer != client.Address() {
-			t.Errorf("commit timeout cleanup ownership: dataSet=%s info=%+v err=%v", createdID, info, err)
-			return
-		}
-		meta, err := retryIntegrationRead(cleanupCtx, func(ctx context.Context) (map[string]string, error) {
-			return client.WarmStorage().GetAllDataSetMetadata(ctx, createdID)
-		})
-		if err != nil || meta["run"] != run || meta["source"] != metadata["source"] {
-			t.Errorf("commit timeout cleanup metadata mismatch: dataSet=%s err=%v", createdID, err)
-			return
-		}
-		if info.PDPEndEpoch != 0 {
-			return
-		}
-		res, err := client.WarmStorage().TerminateDataSet(cleanupCtx, createdID, warmstorage.WithWait(txWaitTimeout))
-		if err != nil || res == nil || res.Receipt == nil || res.Receipt.Status != 1 {
-			t.Errorf("commit timeout cleanup termination: result=%+v err=%v", res, err)
-		}
-	})
-	var err error
-	target, err = client.Storage().SelectProviderContext(ctx, storage.SelectProviderContextOptions{DataSetMetadata: metadata})
-	if err != nil {
-		t.Fatalf("SelectProviderContext: %v", err)
-	}
-	endpoint, err := url.JoinPath(target.ServiceURL(), "pdp/data-sets/create-and-add")
+	h.held.Store(true)
+	rpcClient, err := rpc.DialOptions(ctx, integrationtest.RPCURL(), rpc.WithHTTPClient(&http.Client{Transport: h}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	transport.mu.Lock()
-	transport.endpoint = endpoint
-	transport.mu.Unlock()
-	payload := make([]byte, 128*1024)
-	if _, err := crypto_rand.Read(payload); err != nil {
-		t.Fatal(err)
+	h.client = ethclient.NewClient(rpcClient)
+	t.Cleanup(h.client.Close)
+	return h
+}
+
+func (h *chainRecordHold) RoundTrip(req *http.Request) (*http.Response, error) {
+	if !h.held.Load() || req.Body == nil {
+		return h.base.RoundTrip(req)
 	}
-	pieceInfo, err := piece.CalculateFromBytes(payload)
+	body, err := io.ReadAll(req.Body)
+	_ = req.Body.Close()
 	if err != nil {
-		t.Fatal(err)
+		return nil, err
 	}
+	req.Body = io.NopCloser(bytes.NewReader(body))
+	var call struct {
+		ID     json.RawMessage   `json:"id"`
+		Method string            `json:"method"`
+		Params []json.RawMessage `json:"params"`
+	}
+	if json.Unmarshal(body, &call) == nil && call.Method == "eth_call" && len(call.Params) > 0 {
+		var args struct {
+			Input string `json:"input"`
+			Data  string `json:"data"`
+		}
+		if json.Unmarshal(call.Params[0], &args) == nil &&
+			(strings.HasPrefix(strings.ToLower(args.Input), h.selector) || strings.HasPrefix(strings.ToLower(args.Data), h.selector)) {
+			h.blocked.Add(1)
+			reply := fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"held by test"}}`, call.ID)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Status:     "200 OK",
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(reply)),
+				Request:    req,
+			}, nil
+		}
+	}
+	return h.base.RoundTrip(req)
+}
+
+func (h *chainRecordHold) release() { h.held.Store(false) }
+
+func prepareCommitStatusFunding(t *testing.T, ctx context.Context, client *synapse.Client, target storage.StorageContext, size int) {
+	t.Helper()
 	prep, err := client.Storage().Prepare(ctx, &storage.PrepareOptions{
-		Contexts: []storage.StorageContext{target}, PieceSizes: []uint64{uint64(len(payload))},
+		Contexts: []storage.StorageContext{target}, PieceSizes: []uint64{uint64(size)},
 		ExtraRunwayEpochs: integrationtest.FundingExtraRunwayEpochs,
 		BufferEpochs:      new(int64(integrationtest.FundingBufferEpochs)),
 	})
@@ -523,12 +514,178 @@ func TestIntegration_UploadCommitTimeoutRecovery(t *testing.T) {
 			t.Fatalf("Prepare.Execute: result=%+v err=%v", res, err)
 		}
 	}
-	result, err := target.Upload(ctx, bytes.NewReader(payload), nil)
+}
+
+func (tr *commitTimeoutTransport) snapshot() (string, int, int) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	return tr.statusURL, tr.submissions, tr.pendingResponses
+}
+
+// commitStatusFixture is a create-and-add upload target behind a transport
+// that alters the provider's status answers. Cleanup terminates the data set
+// the run created, found through createdID, the submission, or its metadata.
+type commitStatusFixture struct {
+	client    *synapse.Client
+	transport *commitTimeoutTransport
+	target    *storage.ProviderContext
+	payload   []byte
+	pieceCID  cid.Cid
+	createdID types.BigInt
+}
+
+func newCommitStatusFixture(
+	t *testing.T,
+	ctx context.Context,
+	source string,
+	transport *commitTimeoutTransport,
+	clientOpts []synapse.ClientOption,
+	batching ...storage.UploadBatcherOption,
+) *commitStatusFixture {
+	t.Helper()
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.Proxy = nil
+	t.Cleanup(base.CloseIdleConnections)
+	transport.base = base
+	httpClient := &http.Client{Transport: transport, Timeout: 2 * time.Minute}
+	opts := append([]synapse.ClientOption{
+		synapse.WithHTTPClient(httpClient),
+		synapse.WithUploadBatching(batching...),
+	}, clientOpts...)
+	f := &commitStatusFixture{
+		client:    integrationtest.NewDefaultClient(t, ctx, opts...),
+		transport: transport,
+	}
+	client := f.client
+	if client.Chain().ChainID() != calibrationChainID {
+		t.Fatal("commit status acceptance requires Calibration")
+	}
+	run := fmt.Sprintf("%s-%d", source, time.Now().UnixNano())
+	metadata := map[string]string{"source": source, "run": run}
+	t.Cleanup(func() {
+		transport.restore()
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 8*time.Minute)
+		defer cleanupCancel()
+		flushCtx, flushCancel := context.WithTimeout(cleanupCtx, 30*time.Second)
+		if err := client.Storage().Flush(flushCtx); err != nil {
+			t.Logf("commit status cleanup Flush: %v", err)
+		}
+		flushCancel()
+		statusURL, submissions, _ := transport.snapshot()
+		if f.createdID.IsZero() && f.target != nil && statusURL != "" {
+			provider, err := pdp.New(f.target.ServiceURL(), pdp.WithHTTPClient(httpClient))
+			if err != nil {
+				t.Errorf("commit status cleanup client: %v", err)
+			} else {
+				statusCtx, statusCancel := context.WithTimeout(cleanupCtx, 2*time.Minute)
+				status, err := provider.WaitForDataSetCreated(statusCtx, statusURL, 4*time.Second)
+				statusCancel()
+				if err == nil && status != nil && status.DataSetID != nil {
+					f.createdID = *status.DataSetID
+				} else {
+					t.Logf("commit status cleanup creation status: %v", err)
+				}
+			}
+		}
+		if f.createdID.IsZero() && submissions > 0 {
+			discoveryCtx, discoveryCancel := context.WithTimeout(cleanupCtx, 2*time.Minute)
+			defer discoveryCancel()
+			for f.createdID.IsZero() && discoveryCtx.Err() == nil {
+				dataSets, err := client.Storage().FindDataSets(discoveryCtx, &storage.FindDataSetsOptions{Payer: client.Address(), OnlyManaged: true})
+				if err != nil {
+					t.Logf("commit status cleanup discovery: %v", err)
+				}
+				for _, ds := range dataSets {
+					if ds != nil && ds.Payer == client.Address() && ds.Metadata["run"] == run && ds.Metadata["source"] == source {
+						f.createdID = ds.DataSetID
+						break
+					}
+				}
+				if f.createdID.IsZero() {
+					select {
+					case <-time.After(4 * time.Second):
+					case <-discoveryCtx.Done():
+					}
+				}
+			}
+			if f.createdID.IsZero() {
+				t.Error("commit status cleanup could not reconcile the submitted data set")
+				return
+			}
+		}
+		if f.createdID.IsZero() {
+			return
+		}
+		info, err := retryIntegrationRead(cleanupCtx, func(ctx context.Context) (*warmstorage.DataSetInfo, error) {
+			return client.WarmStorage().GetDataSet(ctx, f.createdID)
+		})
+		if err != nil || info == nil || info.Payer != client.Address() {
+			t.Errorf("commit status cleanup ownership: dataSet=%s info=%+v err=%v", f.createdID, info, err)
+			return
+		}
+		meta, err := retryIntegrationRead(cleanupCtx, func(ctx context.Context) (map[string]string, error) {
+			return client.WarmStorage().GetAllDataSetMetadata(ctx, f.createdID)
+		})
+		if err != nil || meta["run"] != run || meta["source"] != source {
+			t.Errorf("commit status cleanup metadata mismatch: dataSet=%s err=%v", f.createdID, err)
+			return
+		}
+		if info.PDPEndEpoch != 0 {
+			return
+		}
+		res, err := client.WarmStorage().TerminateDataSet(cleanupCtx, f.createdID, warmstorage.WithWait(txWaitTimeout))
+		if err != nil || res == nil || res.Receipt == nil || res.Receipt.Status != 1 {
+			t.Errorf("commit status cleanup termination: result=%+v err=%v", res, err)
+		}
+	})
+	var err error
+	f.target, err = client.Storage().SelectProviderContext(ctx, storage.SelectProviderContextOptions{DataSetMetadata: metadata})
+	if err != nil {
+		t.Fatalf("SelectProviderContext: %v", err)
+	}
+	endpoint, err := url.JoinPath(f.target.ServiceURL(), "pdp/data-sets/create-and-add")
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport.mu.Lock()
+	transport.endpoint = endpoint
+	transport.mu.Unlock()
+	f.payload = make([]byte, 128*1024)
+	if _, err := crypto_rand.Read(f.payload); err != nil {
+		t.Fatal(err)
+	}
+	pieceInfo, err := piece.CalculateFromBytes(f.payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.pieceCID = pieceInfo.CIDv2
+	prepareCommitStatusFunding(t, ctx, client, f.target, len(f.payload))
+	return f
+}
+
+func TestIntegration_UploadCommitTimeoutRecovery(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
+	defer cancel()
+	transport := &commitTimeoutTransport{hold: true}
+	// Holding the provider status as pending and the on-chain record unreadable
+	// keeps the upload from confirming within its 15-second limit.
+	chainHold := newChainRecordHold(t, ctx)
+	f := newCommitStatusFixture(t, ctx, "integration-commit-timeout", transport,
+		[]synapse.ClientOption{synapse.WithEthClient(chainHold.client)},
+		storage.WithUploadIdleWait(0), storage.WithUploadCommitTimeout(15*time.Second))
+	t.Cleanup(chainHold.release)
+	client, target := f.client, f.target
+
+	result, err := target.Upload(ctx, bytes.NewReader(f.payload), nil)
 	timeout, ok := errors.AsType[*storage.UploadCommitTimeoutError](err)
 	if !ok || result != nil || !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
 		t.Fatalf("Upload result=%+v err=%v callerErr=%v, want recoverable commit timeout", result, err, ctx.Err())
 	}
 	transport.restore()
+	chainHold.release()
+	if chainHold.blocked.Load() == 0 {
+		t.Fatal("the commit wait never read the on-chain record")
+	}
 	submission := timeout.Submission
 	statusURL, submissions, pendingResponses := transport.snapshot()
 	parsedStatus, parseErr := url.Parse(submission.StatusURL)
@@ -538,7 +695,7 @@ func TestIntegration_UploadCommitTimeoutRecovery(t *testing.T) {
 		submission.Identity.ChainID != types.ChainID(calibrationChainID) || submission.Identity.RecordKeeper != client.ResolvedAddresses().FWSS ||
 		submission.DataSet != nil ||
 		submission.ClientDataSetID == nil || submission.ClientDataSetID.IsZero() ||
-		len(submission.PieceCIDs) != 1 || !submission.PieceCIDs[0].Equals(pieceInfo.CIDv2) {
+		len(submission.PieceCIDs) != 1 || !submission.PieceCIDs[0].Equals(f.pieceCID) {
 		t.Fatalf("incomplete timeout submission: %+v", submission)
 	}
 	if submissions != 1 || pendingResponses == 0 {
@@ -550,7 +707,7 @@ func TestIntegration_UploadCommitTimeoutRecovery(t *testing.T) {
 	if err != nil || recovered == nil {
 		t.Fatalf("WaitForCreateAndAdd: result=%+v err=%v", recovered, err)
 	}
-	createdID = recovered.DataSet.DataSetID()
+	f.createdID = recovered.DataSet.DataSetID()
 	if recovered.TransactionID != submission.TransactionID || !recovered.DataSet.ProviderID().Equal(submission.ProviderID) ||
 		!recovered.DataSet.ClientDataSetID().Equal(*submission.ClientDataSetID) || len(recovered.PieceIDs) != 1 {
 		t.Fatalf("recovered result=%+v does not match original submission=%+v", recovered, submission)
@@ -558,5 +715,56 @@ func TestIntegration_UploadCommitTimeoutRecovery(t *testing.T) {
 	if _, got, _ := transport.snapshot(); got != 1 {
 		t.Fatalf("create-and-add submissions=%d after recovery, want one", got)
 	}
-	t.Logf("commit timeout recovered: provider=%s dataSet=%s tx=%s", submission.ProviderID, createdID, submission.TransactionID)
+	t.Logf("commit timeout recovered: provider=%s dataSet=%s tx=%s", submission.ProviderID, f.createdID, submission.TransactionID)
+}
+
+func TestIntegration_UploadCommitStatusOutage(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
+	defer cancel()
+	transport := &commitTimeoutTransport{failStatus: true}
+	f := newCommitStatusFixture(t, ctx, "integration-commit-status-outage", transport, nil, storage.WithUploadIdleWait(0))
+
+	result, err := f.target.Upload(ctx, bytes.NewReader(f.payload), nil)
+	if err != nil || result == nil || len(result.Copies) != 1 {
+		t.Fatalf("Upload result=%+v err=%v, want confirmation from the on-chain record", result, err)
+	}
+	created := result.Copies[0]
+	f.createdID = created.DataSetID
+	if !created.IsNewDataSet || !created.ProviderID.Equal(f.target.ProviderID()) || result.PieceCID != f.pieceCID {
+		t.Fatalf("copy=%+v piece=%s, want a new data set holding %s", created, result.PieceCID, f.pieceCID)
+	}
+	_, submissions, _ := transport.snapshot()
+	if failed := transport.failedStatusResponses(); submissions != 1 || failed == 0 {
+		t.Fatalf("submissions=%d failed status responses=%d, want one create-and-add confirmed while status failed", submissions, failed)
+	}
+	t.Logf("create-and-add confirmed during status outage: dataSet=%s piece=%s failedStatus=%d", created.DataSetID, created.PieceID, transport.failedStatusResponses())
+
+	// Add a piece to the same data set while its add-pieces status fails too.
+	dataSet, err := f.client.Storage().NewDataSetContext(ctx, created.DataSetID, storage.NewDataSetContextOptions{})
+	if err != nil {
+		t.Fatalf("NewDataSetContext: %v", err)
+	}
+	endpoint, err := url.JoinPath(dataSet.ServiceURL(), "pdp/data-sets", created.DataSetID.String(), "pieces")
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport.failNextSubmission(endpoint)
+	payload := make([]byte, 128*1024)
+	if _, err := crypto_rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	prepareCommitStatusFunding(t, ctx, f.client, dataSet, len(payload))
+	result, err = dataSet.Upload(ctx, bytes.NewReader(payload), nil)
+	if err != nil || result == nil || len(result.Copies) != 1 {
+		t.Fatalf("add-pieces Upload result=%+v err=%v, want confirmation from the on-chain record", result, err)
+	}
+	added := result.Copies[0]
+	if !added.DataSetID.Equal(created.DataSetID) || added.IsNewDataSet || added.PieceID.Cmp(created.PieceID) <= 0 {
+		t.Fatalf("copy=%+v, want a later piece in data set %s", added, created.DataSetID)
+	}
+	_, submissions, _ = transport.snapshot()
+	if failed := transport.failedStatusResponses(); submissions != 1 || failed == 0 {
+		t.Fatalf("submissions=%d failed status responses=%d, want one add-pieces confirmed while status failed", submissions, failed)
+	}
+	t.Logf("add-pieces confirmed during status outage: dataSet=%s piece=%s failedStatus=%d", added.DataSetID, added.PieceID, transport.failedStatusResponses())
 }

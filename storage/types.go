@@ -181,7 +181,7 @@ type CreateAndAddRequest struct {
 	// OnSubmitted is invoked with an independent runtime snapshot immediately
 	// after the provider returns a valid handle, before confirmation. For restart
 	// recovery, persist StatusURL and the original ClientDataSetID, and Nonce
-	// with len(PieceCIDs) for an on-chain lookup; do not treat the complete
+	// with len(PieceCIDs) for [WithCommitNonce]; do not treat the complete
 	// CommitSubmission as a persistence schema. It may be nil. Direct calls do
 	// not recover callback panics.
 	OnSubmitted func(CommitSubmission)
@@ -197,7 +197,7 @@ type CommitRequest struct {
 	// OnSubmitted is invoked with an independent runtime snapshot immediately
 	// after the provider returns a valid handle, before confirmation. For restart
 	// recovery, persist StatusURL together with the target DataSetRef, and Nonce
-	// with len(PieceCIDs) for an on-chain lookup; do not treat the complete
+	// with len(PieceCIDs) for [WithCommitNonce]; do not treat the complete
 	// CommitSubmission as a persistence schema. It may be nil. Direct calls do
 	// not recover callback panics.
 	OnSubmitted func(CommitSubmission)
@@ -232,9 +232,10 @@ const (
 // the original ClientDataSetID.
 //
 // Nonce is the add-pieces nonce signed into the request. Persist it with
-// len(PieceCIDs) to look the result up on-chain with
-// [warmstorage.Service.FindAddedPiecesByNonce] when the provider cannot report
-// it. It is nil when a caller-supplied ExtraData payload does not decode.
+// len(PieceCIDs) and pass both with [WithCommitNonce] when resuming, so the
+// wait can confirm from the on-chain record when the provider cannot report
+// it; [warmstorage.Service.FindAddedPiecesByNonce] reads that record directly.
+// It is nil when a caller-supplied ExtraData payload does not decode.
 type CommitSubmission struct {
 	Kind            CommitKind      `json:"kind"`
 	TransactionID   string          `json:"transactionId"`

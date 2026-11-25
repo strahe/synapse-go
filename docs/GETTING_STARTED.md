@@ -254,7 +254,7 @@ High-level `Upload` sizes batches for you.
 ### Recovering Submissions
 
 To resume confirmation after a restart, submit and wait in separate steps and
-persist the status URL in between:
+persist the submission's identifiers in between:
 
 ```go
 submitted, err := providerCtx.SubmitCreateAndAdd(ctx, storage.CreateAndAddRequest{
@@ -263,16 +263,19 @@ submitted, err := providerCtx.SubmitCreateAndAdd(ctx, storage.CreateAndAddReques
 if err != nil {
     return err
 }
-// Persist submitted.ProviderID, submitted.StatusURL, and
-// *submitted.ClientDataSetID before waiting.
-result, err := providerCtx.WaitForCreateAndAdd(ctx, submitted.StatusURL, *submitted.ClientDataSetID)
+// Persist submitted.ProviderID, submitted.StatusURL, *submitted.ClientDataSetID,
+// *submitted.Nonce, and len(submitted.PieceCIDs) before waiting.
+result, err := providerCtx.WaitForCreateAndAdd(ctx, submitted.StatusURL, *submitted.ClientDataSetID,
+    storage.WithCommitNonce(*submitted.Nonce, len(submitted.PieceCIDs)))
 ```
 
 After a restart, open the provider with `NewProviderContext` and call
-`WaitForCreateAndAdd` with the saved values. For an existing data set, use
-`DataSetContext.SubmitCommit` and `WaitForCommit` and persist the data set ID
-with the status URL. A failed high-level upload reports the same values in
-`FailedAttempt.Submission`. See the
+`WaitForCreateAndAdd` with the saved values. With the nonce, the wait can
+confirm the submission from the chain when the provider cannot report it, and
+provider errors do not end the wait, so give `ctx` a deadline. For an existing
+data set, use `DataSetContext.SubmitCommit` and `WaitForCommit` and persist the
+data set ID with the status URL, nonce, and piece count. A failed high-level
+upload reports these values in `FailedAttempt.Submission`. See the
 [storage package docs](https://pkg.go.dev/github.com/strahe/synapse-go/storage#hdr-Submission_recovery)
 for recovery when the provider response itself is lost.
 

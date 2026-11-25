@@ -216,6 +216,10 @@ func (terminationRecoveryReader) FindDataSetByClientDataSetID(context.Context, c
 	return nil, errors.New("unexpected lookup")
 }
 
+func (terminationRecoveryReader) FindAddedPiecesByNonce(context.Context, common.Address, types.BigInt, int) (*warmstorage.AddedPieces, error) {
+	return nil, errors.New("unexpected lookup")
+}
+
 func TestWaitForTerminateService_ReconciliationUsesRemainingBudget(t *testing.T) {
 	sub := TerminateServiceSubmission{DataSetID: types.NewBigInt(7), ProviderID: testProvider().ID}
 	providerErr := errors.New("provider unavailable")

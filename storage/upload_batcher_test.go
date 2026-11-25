@@ -22,6 +22,7 @@ import (
 	"github.com/strahe/synapse-go/piece"
 	"github.com/strahe/synapse-go/signer"
 	"github.com/strahe/synapse-go/types"
+	"github.com/strahe/synapse-go/warmstorage"
 )
 
 func TestNewUploadBatcherOptions(t *testing.T) {
@@ -1924,6 +1925,100 @@ func TestDataSetContextUploadKeepsBatchedCommitRejectionWhenCallerCancelsAfterSu
 	wantNonce := signedAddPiecesNonce(t, false, <-sentExtraData)
 	if got.Nonce == nil || got.Nonce.Big().Cmp(wantNonce) != 0 {
 		t.Fatalf("Nonce=%v, want %s from the batched extraData", got.Nonce, wantNonce)
+	}
+}
+
+// chainCheckUploadTarget returns a data-set context whose provider status
+// always fails, with a reader that can confirm from the chain record. A nil
+// batcher commits each upload directly.
+func chainCheckUploadTarget(t *testing.T, data []byte, reader *fakeFWSSDataSetReader, statusErr error, batcher *UploadBatcher) *DataSetContext {
+	t.Helper()
+	info, err := piece.CalculateFromBytes(data)
+	if err != nil {
+		t.Fatalf("CalculateFromBytes: %v", err)
+	}
+	client := &fakePDPProviderClient{
+		uploadStreamingFn: func(_ context.Context, r io.Reader, _ pdp.UploadPieceStreamingOptions) (*pdp.UploadStreamingResult, error) {
+			if _, err := io.Copy(io.Discard, r); err != nil {
+				return nil, err
+			}
+			return &pdp.UploadStreamingResult{PieceCID: info.CIDv2, Size: int64(len(data))}, nil
+		},
+		waitForPieceFn: func(context.Context, cid.Cid, time.Duration) error { return nil },
+		addPiecesFn: func(context.Context, types.BigInt, []pdp.AddPieceInput, []byte) (*pdp.AddPiecesResult, error) {
+			return &pdp.AddPiecesResult{TxHash: common.HexToHash(chainCheckTx), StatusURL: chainCheckStatusURL()}, nil
+		},
+		getAddedFn: func(context.Context, string) (*pdp.AddPiecesStatus, error) {
+			return nil, statusErr
+		},
+	}
+	ref := testDataSetRef(types.NewBigInt(42), types.NewBigInt(7))
+	reader.info = &warmstorage.DataSetInfo{DataSetID: ref.DataSetID()}
+	opts := []ContextOption{WithFWSSDataSetReader(reader)}
+	if batcher != nil {
+		opts = append(opts, WithUploadBatcher(batcher))
+	}
+	target := mustWritableDataSetContext(t, client, ref, opts...)
+	target.core.commitStatusRound = 50 * time.Millisecond
+	return target
+}
+
+func chainCheckUploadBatcher(t *testing.T, opts ...UploadBatcherOption) *UploadBatcher {
+	t.Helper()
+	return mustUploadBatcher(t, serviceTestIdentity(), mustTestSigner(t), append([]UploadBatcherOption{WithUploadIdleWait(0)}, opts...)...)
+}
+
+func TestBatchedUploadConfirmsFromChainRecordWhenProviderStatusFails(t *testing.T) {
+	t.Parallel()
+	data := bytes.Repeat([]byte("chain-record-upload"), 128)
+	var recordReads atomic.Int32
+	reader := &fakeFWSSDataSetReader{
+		addedFn: func(context.Context, common.Address, types.BigInt, int) (*warmstorage.AddedPieces, error) {
+			if recordReads.Add(1) == 1 {
+				return nil, warmstorage.ErrNotFound
+			}
+			return &warmstorage.AddedPieces{DataSetID: types.NewBigInt(42), PieceIDs: []types.BigInt{types.NewBigInt(9)}}, nil
+		},
+	}
+	target := chainCheckUploadTarget(t, data, reader, errors.New("provider status unavailable"), chainCheckUploadBatcher(t))
+
+	result, err := target.Upload(context.Background(), bytes.NewReader(data), nil)
+	if err != nil {
+		t.Fatalf("Upload: %v", err)
+	}
+	if len(result.Copies) != 1 || !result.Copies[0].PieceID.Equal(types.NewBigInt(9)) || recordReads.Load() != 2 {
+		t.Fatalf("copies=%+v record reads=%d, want piece 9 from the second chain read", result.Copies, recordReads.Load())
+	}
+}
+
+func TestBatchedUploadCommitTimeoutKeepsLastStatusError(t *testing.T) {
+	t.Parallel()
+	data := bytes.Repeat([]byte("chain-record-timeout"), 128)
+	providerDown := errors.New("provider status unavailable")
+	batcher := chainCheckUploadBatcher(t, WithUploadCommitTimeout(300*time.Millisecond))
+	target := chainCheckUploadTarget(t, data, &fakeFWSSDataSetReader{}, providerDown, batcher)
+
+	_, err := target.Upload(context.Background(), bytes.NewReader(data), nil)
+	timeout, ok := errors.AsType[*UploadCommitTimeoutError](err)
+	if !ok || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Upload error=%v, want UploadCommitTimeoutError", err)
+	}
+	if !errors.Is(timeout.LastStatusError, providerDown) || timeout.Submission.Nonce == nil {
+		t.Fatalf("timeout=%+v, want the last status error and the submission nonce", timeout)
+	}
+}
+
+func TestUnbatchedUploadDeadlineKeepsLastStatusError(t *testing.T) {
+	t.Parallel()
+	data := bytes.Repeat([]byte("chain-record-direct"), 128)
+	providerDown := errors.New("provider status unavailable")
+	target := chainCheckUploadTarget(t, data, &fakeFWSSDataSetReader{}, providerDown, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+
+	_, err := target.Upload(ctx, bytes.NewReader(data), nil)
+	if _, ok := errors.AsType[*CommitError](err); !ok || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, providerDown) {
+		t.Fatalf("Upload error=%v, want a CommitError with the deadline and the last status error", err)
 	}
 }
 
