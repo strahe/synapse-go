@@ -146,8 +146,9 @@ type contextCore struct {
 	epochReader      EpochReader
 	paymentToken     common.Address
 
-	// commitStatusRound bounds one provider status query in a commit wait that
-	// can confirm from the on-chain record. Zero uses commitStatusRoundTimeout.
+	// commitStatusRound bounds one provider status query or on-chain record read
+	// when a commit can be confirmed from the record. Zero uses
+	// commitStatusRoundTimeout.
 	commitStatusRound time.Duration
 }
 
@@ -822,27 +823,29 @@ func requireCompletePieces(requested []cid.Cid, res *PullResult) error {
 }
 
 // CreateAndAdd creates a data set, adds pieces, and waits for confirmation.
-// When the context has an [FWSSDataSetReader] and a payer, provider status
-// errors do not end the wait (see Submission recovery in the package docs); set
-// a deadline on ctx.
+// When the context has an [FWSSDataSetReader] and a payer and the SDK signs the
+// request, provider status errors do not end the wait (see Submission recovery
+// in the package docs); set a deadline on ctx. A request with caller-supplied
+// ExtraData waits on provider status alone.
 func (c *ProviderContext) CreateAndAdd(ctx context.Context, req CreateAndAddRequest) (*CommitResult, error) {
 	submission, err := c.SubmitCreateAndAdd(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	return c.waitForCommit(ctx, *submission)
+	return c.waitForSubmission(ctx, *submission, len(req.ExtraData) == 0)
 }
 
 // Commit adds pieces to the bound data set and waits for confirmation. When the
-// context has an [FWSSDataSetReader] and a payer, provider status errors do not
-// end the wait (see Submission recovery in the package docs); set a deadline on
-// ctx.
+// context has an [FWSSDataSetReader] and a payer and the SDK signs the request,
+// provider status errors do not end the wait (see Submission recovery in the
+// package docs); set a deadline on ctx. A request with caller-supplied
+// ExtraData waits on provider status alone.
 func (c *DataSetContext) Commit(ctx context.Context, req CommitRequest) (*CommitResult, error) {
 	submission, err := c.SubmitCommit(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	return c.waitForCommit(ctx, *submission)
+	return c.waitForSubmission(ctx, *submission, len(req.ExtraData) == 0)
 }
 
 func (c *contextCore) validateWritableDataSet(ctx context.Context, op string, ref *DataSetRef) error {

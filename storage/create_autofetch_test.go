@@ -24,11 +24,16 @@ type fakeFWSSDataSetReader struct {
 	addedCalls         int
 	// addedFn answers FindAddedPiecesByNonce; nil reports no record.
 	addedFn func(context.Context, common.Address, types.BigInt, int) (*warmstorage.AddedPieces, error)
+	// infoFn answers GetDataSet in place of info and infoErr when set.
+	infoFn func(context.Context, types.BigInt) (*warmstorage.DataSetInfo, error)
 }
 
-func (f *fakeFWSSDataSetReader) GetDataSet(_ context.Context, id types.BigInt) (*warmstorage.DataSetInfo, error) {
+func (f *fakeFWSSDataSetReader) GetDataSet(ctx context.Context, id types.BigInt) (*warmstorage.DataSetInfo, error) {
 	f.calls++
 	f.gotID = id
+	if f.infoFn != nil {
+		return f.infoFn(ctx, id)
+	}
 	return f.info, f.infoErr
 }
 

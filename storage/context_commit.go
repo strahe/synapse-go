@@ -22,7 +22,8 @@ import (
 const (
 	commitPollInterval = 4 * time.Second
 	// commitStatusRoundTimeout bounds one provider status query, including its
-	// retries, while the on-chain record can confirm the submission.
+	// retries, or one on-chain record read when the record can confirm the
+	// submission.
 	commitStatusRoundTimeout = pdp.DefaultHTTPTimeout
 )
 
@@ -36,14 +37,18 @@ type commitStatusConfig struct {
 
 // WithCommitNonce supplies the add-pieces nonce and the piece count of the
 // original submission: [CommitSubmission.Nonce] and the length of its
-// PieceCIDs. When the context has an [FWSSDataSetReader] and a payer, the
-// record the contract keeps for that nonce then confirms the submission when
-// the provider reports a failure or cannot be queried. A wait reads the record
-// in every polling round in which the provider does not report success; a
-// status check reads it only after such a failure. pieceCount must equal the
-// original count: the record stores only the next piece ID, so a smaller count
-// yields shifted piece IDs. Without an FWSSDataSetReader and a payer on the
-// context, the option has no effect.
+// PieceCIDs. A provider result that confirms a different number of pieces
+// returns an error matching [pdp.ErrInvalidStatus]. When the context has an
+// [FWSSDataSetReader] and a payer, the record the contract keeps for that nonce
+// also confirms the submission when the provider reports a failure or cannot be
+// queried. A wait reads the record in every polling round in which the
+// provider does not report success; a status check reads it only after such a
+// failure. The record holds only the data set and the next piece ID, so it
+// cannot tell the submission apart from another one signed with the same
+// nonce, and any count other than the original yields shifted piece IDs; only
+// a count above the recorded next piece ID returns an error matching
+// [ErrDataSetCorrelationConflict]. The arguments are validated even when the
+// context cannot read the record.
 func WithCommitNonce(nonce types.BigInt, pieceCount int) CommitStatusOption {
 	nonce = copyBigInt(nonce)
 	return func(cfg *commitStatusConfig) {
@@ -166,7 +171,12 @@ func (c *ProviderContext) WaitForCreateAndAdd(
 	)
 }
 
+// waitForCommit waits for a submission whose extraData the SDK signed.
 func (c *ProviderContext) waitForCommit(ctx context.Context, submission CommitSubmission) (*CommitResult, error) {
+	return c.waitForSubmission(ctx, submission, true)
+}
+
+func (c *ProviderContext) waitForSubmission(ctx context.Context, submission CommitSubmission, sdkSigned bool) (*CommitResult, error) {
 	if c == nil || c.core == nil {
 		return nil, fmt.Errorf("storage.ProviderContext.WaitForCreateAndAdd: %w: nil context", ErrInvalidArgument)
 	}
@@ -175,6 +185,7 @@ func (c *ProviderContext) waitForCommit(ctx context.Context, submission CommitSu
 		"storage.ProviderContext.WaitForCreateAndAdd",
 		nil,
 		submission,
+		sdkSigned,
 	)
 }
 
@@ -229,7 +240,12 @@ func (c *DataSetContext) WaitForCommit(ctx context.Context, statusURL string, op
 	)
 }
 
+// waitForCommit waits for a submission whose extraData the SDK signed.
 func (c *DataSetContext) waitForCommit(ctx context.Context, submission CommitSubmission) (*CommitResult, error) {
+	return c.waitForSubmission(ctx, submission, true)
+}
+
+func (c *DataSetContext) waitForSubmission(ctx context.Context, submission CommitSubmission, sdkSigned bool) (*CommitResult, error) {
 	if c == nil || c.core == nil {
 		return nil, fmt.Errorf("storage.DataSetContext.WaitForCommit: %w: nil context", ErrInvalidArgument)
 	}
@@ -238,6 +254,7 @@ func (c *DataSetContext) waitForCommit(ctx context.Context, submission CommitSub
 		"storage.DataSetContext.WaitForCommit",
 		&c.ref,
 		submission,
+		sdkSigned,
 	)
 }
 
@@ -473,11 +490,18 @@ func (c *contextCore) getCommitStatus(
 	if err != nil {
 		return nil, err
 	}
-	if !ok || !c.canCheckCommitRecord() {
+	if !ok {
 		return c.getValidatedCommitStatus(ctx, op, ref, statusURL, clientDataSetID)
 	}
+	if !c.canCheckCommitRecord() {
+		status, err := c.getValidatedCommitStatus(ctx, op, ref, statusURL, clientDataSetID)
+		if err != nil {
+			return nil, err
+		}
+		return requireConfirmedPieceCount(op, status, check.pieceCount)
+	}
 
-	status, statusErr := c.queryCommitStatus(ctx, op, ref, statusURL, clientDataSetID)
+	status, _, statusErr := c.queryCommitStatus(ctx, op, ref, statusURL, clientDataSetID)
 	if statusErr != nil && (errors.Is(statusErr, ErrInvalidArgument) || ctx.Err() != nil) {
 		return nil, statusErr
 	}
@@ -488,7 +512,7 @@ func (c *contextCore) getCommitStatus(
 	// A provider success or pending status is returned as reported, so a single
 	// check reads the record only after a failure or a query error.
 	if round == commitSPConfirmed || round == commitSPPending {
-		return status, nil
+		return requireConfirmedPieceCount(op, status, check.pieceCount)
 	}
 	chain, recorded, conflict := c.checkCommitRecord(ctx, op, ref, clientDataSetID, check, nil)
 	switch decideCommitRound(round, chain) {
@@ -526,17 +550,20 @@ func (c *contextCore) commitRoundTimeout(ctx context.Context) time.Duration {
 }
 
 // queryCommitStatus reads the provider status once, including its retries,
-// within one round.
+// within one round. expired reports a query that failed because the round ran
+// out of time while ctx was still live.
 func (c *contextCore) queryCommitStatus(
 	ctx context.Context,
 	op string,
 	ref *DataSetRef,
 	statusURL string,
 	clientDataSetID types.BigInt,
-) (*CommitStatus, error) {
+) (status *CommitStatus, expired bool, err error) {
 	roundCtx, cancel := context.WithTimeout(ctx, c.commitRoundTimeout(ctx))
 	defer cancel()
-	return c.getValidatedCommitStatus(roundCtx, op, ref, statusURL, clientDataSetID)
+	status, err = c.getValidatedCommitStatus(roundCtx, op, ref, statusURL, clientDataSetID)
+	expired = errors.Is(err, context.DeadlineExceeded) && roundCtx.Err() != nil && ctx.Err() == nil
+	return status, expired, err
 }
 
 // commitRoundSP is one provider status reading in a wait that can confirm from
@@ -559,6 +586,9 @@ const (
 	commitChainMatch
 	commitChainNone
 	commitChainUnreadable
+	// commitChainNoReader means the reader is closed or uninitialized and will
+	// not read the record again.
+	commitChainNoReader
 	commitChainConflict
 )
 
@@ -570,6 +600,8 @@ const (
 	commitActionReturnChain
 	commitActionReject
 	commitActionConflict
+	// commitActionStatusError ends the wait with the provider's status error.
+	commitActionStatusError
 )
 
 func commitRoundFromStatus(op string, status *CommitStatus, statusErr error) (commitRoundSP, error) {
@@ -591,7 +623,9 @@ func commitRoundFromStatus(op string, status *CommitStatus, statusErr error) (co
 // decideCommitRound decides the next step of a wait from one provider status
 // reading and the on-chain record. A provider success is returned as reported.
 // While the provider reports pending, the wait continues even when the record
-// matches, so the result keeps the provider's confirmed transaction hash.
+// matches, so the result keeps the provider's confirmed transaction hash. Once
+// the reader cannot read the record, a provider status error ends the wait as
+// it does without a reader.
 func decideCommitRound(sp commitRoundSP, chain commitRoundChain) commitRoundAction {
 	if sp == commitSPConfirmed {
 		return commitActionReturnSP
@@ -602,6 +636,10 @@ func decideCommitRound(sp commitRoundSP, chain commitRoundChain) commitRoundActi
 	case commitChainMatch:
 		if sp != commitSPPending {
 			return commitActionReturnChain
+		}
+	case commitChainNoReader:
+		if sp == commitSPQueryError {
+			return commitActionStatusError
 		}
 	}
 	if sp == commitSPRejected {
@@ -632,8 +670,7 @@ func (c *contextCore) checkCommitRecord(
 	case errors.Is(err, warmstorage.ErrDataSetCorrelationConflict):
 		return commitChainConflict, nil, fmt.Errorf("%s: %w", op, err)
 	case err != nil:
-		c.logCommitRecordUnavailable(op, err)
-		return commitChainUnreadable, nil, nil
+		return c.commitRecordReadFailed(op, err), nil, nil
 	case added == nil || len(added.PieceIDs) != check.pieceCount:
 		c.logCommitRecordUnavailable(op, errors.New("reader returned an incomplete record"))
 		return commitChainUnreadable, nil, nil
@@ -663,12 +700,15 @@ func (c *contextCore) checkCommitRecord(
 			if err == nil {
 				err = errors.New("reader returned no data-set record")
 			}
-			c.logCommitRecordUnavailable(op, err)
-			return commitChainUnreadable, nil, nil
+			return c.commitRecordReadFailed(op, err), nil, nil
 		}
 		mismatch = c.dataSetIdentityMismatch(info, clientDataSetID)
 		if mismatch == "" && !info.DataSetID.Equal(added.DataSetID) {
 			mismatch = fmt.Sprintf("record dataSetID %s does not match nonce record %s", info.DataSetID.String(), added.DataSetID.String())
+		}
+		if mismatch != "" && !c.commitRecordRepeats(ctx, check, added.DataSetID, info) {
+			c.logCommitRecordUnavailable(op, fmt.Errorf("unconfirmed data-set mismatch: %s", mismatch))
+			return commitChainUnreadable, nil, nil
 		}
 	}
 	dataSet, err := NewDataSetRef(c.provider.ID, added.DataSetID, clientDataSetID)
@@ -684,6 +724,34 @@ func (c *contextCore) checkCommitRecord(
 		PieceIDs:      copyBigInts(added.PieceIDs),
 		IsNewDataSet:  true,
 	}, nil
+}
+
+// commitRecordRepeats reads the nonce record and the data set it names again
+// and reports whether they repeat the first reading. Separate reads can see
+// different chain heads, so a data set that does not match the context is a
+// conflict only when a second reading agrees.
+func (c *contextCore) commitRecordRepeats(
+	ctx context.Context,
+	check commitChainCheck,
+	dataSetID types.BigInt,
+	first *warmstorage.DataSetInfo,
+) bool {
+	added, err := c.dataSetReader.FindAddedPiecesByNonce(ctx, c.payer, check.nonce, check.pieceCount)
+	if err != nil || added == nil || !added.DataSetID.Equal(dataSetID) {
+		return false
+	}
+	current, err := c.dataSetReader.GetDataSet(ctx, dataSetID)
+	return err == nil && sameRecoveryCorrelation(first, current)
+}
+
+// commitRecordReadFailed logs a failed record read and classifies it: a closed
+// or uninitialized reader cannot read the record again.
+func (c *contextCore) commitRecordReadFailed(op string, err error) commitRoundChain {
+	c.logCommitRecordUnavailable(op, err)
+	if errors.Is(err, warmstorage.ErrClosed) || errors.Is(err, warmstorage.ErrUninitialized) {
+		return commitChainNoReader
+	}
+	return commitChainUnreadable
 }
 
 func (c *contextCore) logCommitRecordUnavailable(op string, err error) {
@@ -867,7 +935,14 @@ func (c *contextCore) waitForCommit(
 	if !ok {
 		return c.waitForValidatedCommit(ctx, op, ref, statusURL, clientDataSetID, nil)
 	}
-	return c.waitForValidatedCommit(ctx, op, ref, statusURL, clientDataSetID, &check)
+	result, err := c.waitForValidatedCommit(ctx, op, ref, statusURL, clientDataSetID, &check)
+	if err != nil {
+		return nil, err
+	}
+	if len(result.PieceIDs) != check.pieceCount {
+		return nil, confirmedPieceCountError(op, len(result.PieceIDs), check.pieceCount)
+	}
+	return result, nil
 }
 
 func (c *contextCore) waitForValidatedCommit(
@@ -916,9 +991,9 @@ func (c *contextCore) pollProviderCommit(
 
 // reconcileCommit waits on provider status and falls back to the on-chain
 // record wherever the provider cannot report success. Provider status errors
-// do not end the wait; only ctx does. The record is read again in every round
-// the provider does not report success, so the result follows the latest
-// readable record rather than one seen earlier.
+// do not end the wait while the reader can read the record; only ctx does. The
+// record is read again in every round the provider does not report success, so
+// the result follows the latest readable record rather than one seen earlier.
 func (c *contextCore) reconcileCommit(
 	ctx context.Context,
 	op string,
@@ -930,10 +1005,12 @@ func (c *contextCore) reconcileCommit(
 	// matched is the result of the latest readable chain check.
 	var matched *CommitResult
 	var verified *types.BigInt
-	// lastStatusErr is the error of the latest completed provider query.
+	// lastStatusErr is the error of the latest provider query. A query that
+	// runs out of round time keeps an earlier provider error, which says more
+	// about the provider than the round timeout does.
 	var lastStatusErr error
 	for {
-		status, statusErr := c.queryCommitStatus(ctx, op, ref, statusURL, clientDataSetID)
+		status, expired, statusErr := c.queryCommitStatus(ctx, op, ref, statusURL, clientDataSetID)
 		if statusErr != nil && errors.Is(statusErr, ErrInvalidArgument) {
 			return nil, statusErr
 		}
@@ -944,7 +1021,9 @@ func (c *contextCore) reconcileCommit(
 		if err != nil {
 			return nil, err
 		}
-		lastStatusErr = statusErr
+		if !expired || lastStatusErr == nil {
+			lastStatusErr = statusErr
+		}
 
 		chain := commitChainNotRead
 		if round != commitSPConfirmed {
@@ -972,6 +1051,11 @@ func (c *contextCore) reconcileCommit(
 			return copyCommitResult(*matched), nil
 		case commitActionReject:
 			return nil, newCommitRejectedError(c.provider.ID, *status)
+		case commitActionStatusError:
+			if matched != nil {
+				return copyCommitResult(*matched), nil
+			}
+			return nil, statusErr
 		}
 		select {
 		case <-ctx.Done():
@@ -1013,11 +1097,16 @@ func copyCommitResult(in CommitResult) *CommitResult {
 	return &out
 }
 
+// waitForSubmission waits for a submission this context made. sdkSigned
+// reports that the SDK signed its extraData. Only such a submission is
+// confirmed from its on-chain record: the SDK draws a random nonce, while a
+// caller-signed nonce may also have signed another submission.
 func (c *contextCore) waitForSubmission(
 	ctx context.Context,
 	op string,
 	ref *DataSetRef,
 	submission CommitSubmission,
+	sdkSigned bool,
 ) (*CommitResult, error) {
 	validated, err := c.validateCommitSubmission(op, ref, submission)
 	if err != nil {
@@ -1028,7 +1117,7 @@ func (c *contextCore) waitForSubmission(
 		clientDataSetID = *validated.ClientDataSetID
 	}
 	var check *commitChainCheck
-	if validated.Nonce != nil {
+	if sdkSigned && validated.Nonce != nil {
 		check = &commitChainCheck{
 			nonce:         *validated.Nonce,
 			pieceCount:    len(validated.PieceCIDs),
@@ -1041,14 +1130,22 @@ func (c *contextCore) waitForSubmission(
 		return nil, err
 	}
 	if len(result.PieceIDs) != len(validated.PieceCIDs) {
-		return nil, invalidCommitStatusf(
-			op,
-			"confirmed piece ID count %d does not match submission count %d",
-			len(result.PieceIDs),
-			len(validated.PieceCIDs),
-		)
+		return nil, confirmedPieceCountError(op, len(result.PieceIDs), len(validated.PieceCIDs))
 	}
 	return result, nil
+}
+
+// requireConfirmedPieceCount returns status unless it confirms a number of
+// pieces other than pieceCount.
+func requireConfirmedPieceCount(op string, status *CommitStatus, pieceCount int) (*CommitStatus, error) {
+	if status.State == CommitStateConfirmed && len(status.PieceIDs) != pieceCount {
+		return nil, confirmedPieceCountError(op, len(status.PieceIDs), pieceCount)
+	}
+	return status, nil
+}
+
+func confirmedPieceCountError(op string, got, want int) error {
+	return invalidCommitStatusf(op, "confirmed piece ID count %d does not match submission count %d", got, want)
 }
 
 func (c *contextCore) validateCommitSubmission(

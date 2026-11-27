@@ -1378,6 +1378,9 @@ func TestDecideCommitRound(t *testing.T) {
 		{"query error yields to a match", commitSPQueryError, commitChainMatch, commitActionReturnChain},
 		{"query error waits without a record", commitSPQueryError, commitChainNone, commitActionWait},
 		{"query error waits when the record is unreadable", commitSPQueryError, commitChainUnreadable, commitActionWait},
+		{"pending waits without a usable reader", commitSPPending, commitChainNoReader, commitActionWait},
+		{"rejection stands without a usable reader", commitSPRejected, commitChainNoReader, commitActionReject},
+		{"query error ends the wait without a usable reader", commitSPQueryError, commitChainNoReader, commitActionStatusError},
 		{"conflict while pending", commitSPPending, commitChainConflict, commitActionConflict},
 		{"conflict after rejection", commitSPRejected, commitChainConflict, commitActionConflict},
 		{"conflict after a query error", commitSPQueryError, commitChainConflict, commitActionConflict},
@@ -1513,6 +1516,35 @@ func TestWaitForCommitConfirmsFromChainRecord(t *testing.T) {
 		_, err := target.WaitForCommit(ctx, chainCheckStatusURL(), WithCommitNonce(nonce, 1))
 		if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, providerDown) {
 			t.Fatalf("error=%v, want context.DeadlineExceeded with the last status error", err)
+		}
+	})
+
+	t.Run("a status query cut short keeps the provider's earlier error", func(t *testing.T) {
+		t.Parallel()
+		unavailable := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Header:     http.Header{},
+				Body:       io.NopCloser(strings.NewReader("down")),
+				Request:    req,
+			}, nil
+		})
+		provider, err := pdp.New("https://sp.example.com", pdp.WithHTTPClient(&http.Client{Transport: unavailable}), pdp.WithMaxRetries(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := &fakePDPProviderClient{getAddedFn: provider.GetAddPiecesStatus}
+		target := chainCheckDataSetContext(t, client, &fakeFWSSDataSetReader{})
+		target.core.commitStatusRound = 3 * time.Second
+		// The first round completes its retries; the round after the poll
+		// interval has less time than the retry delay.
+		ctx, cancel := context.WithTimeout(context.Background(), commitPollInterval+2*time.Second)
+		defer cancel()
+
+		_, err = target.WaitForCommit(ctx, chainCheckStatusURL(), WithCommitNonce(nonce, 1))
+		httpErr, ok := errors.AsType[*pdp.HTTPError](err)
+		if !errors.Is(err, context.DeadlineExceeded) || !ok || httpErr.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("error=%v, want context.DeadlineExceeded with the provider's 503", err)
 		}
 	})
 
@@ -1695,8 +1727,9 @@ func TestWaitForCreateAndAddConfirmsFromVerifiedRecord(t *testing.T) {
 				WithCommitNonce(types.NewBigInt(99), 1),
 			)
 			if tc.wantConflict {
-				if !errors.Is(err, ErrDataSetCorrelationConflict) {
-					t.Fatalf("error=%v, want ErrDataSetCorrelationConflict", err)
+				if !errors.Is(err, ErrDataSetCorrelationConflict) || reader.addedCalls != 2 || reader.calls != 2 {
+					t.Fatalf("error=%v record reads=%d data-set reads=%d, want ErrDataSetCorrelationConflict after a second reading",
+						err, reader.addedCalls, reader.calls)
 				}
 				return
 			}
@@ -1778,4 +1811,206 @@ func TestGetCommitStatusConfirmsRejectedCommitFromChainRecord(t *testing.T) {
 		t.Fatalf("status=%+v, want a confirmed status from the chain record", status)
 	}
 	assertPieceIDs(t, status.PieceIDs, 8, 9)
+}
+
+func TestCommitChecksChainRecordOnlyForSDKSignedRequests(t *testing.T) {
+	t.Parallel()
+	providerDown := errors.New("provider status unavailable")
+	addPayload, err := encodeAddPiecesExtraData(big.NewInt(1234), [][]ityped.MetadataEntry{{}}, make([]byte, 65))
+	if err != nil {
+		t.Fatal(err)
+	}
+	createPayload, err := encodeCreateDataSetExtraData(testPayer(), big.NewInt(7), nil, make([]byte, 65))
+	if err != nil {
+		t.Fatal(err)
+	}
+	createAndAddPayload, err := encodeCreateAndAddExtraData(createPayload, addPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name         string
+		createAndAdd bool
+		extraData    []byte
+		wantRecord   bool
+	}{
+		{name: "SDK-signed commit confirms from the record", wantRecord: true},
+		{name: "caller-signed commit waits on the provider alone", extraData: addPayload},
+		{name: "caller-signed create-and-add waits on the provider alone", createAndAdd: true, extraData: createAndAddPayload},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pieces := []PieceInput{{PieceCID: mustPieceInfo(t).CIDv2}}
+			reader := &fakeFWSSDataSetReader{addedFn: recordedPieces(42, 8)}
+			client := &fakePDPProviderClient{
+				addPiecesFn: func(context.Context, types.BigInt, []pdp.AddPieceInput, []byte) (*pdp.AddPiecesResult, error) {
+					return &pdp.AddPiecesResult{TxHash: common.HexToHash(chainCheckTx), StatusURL: chainCheckStatusURL()}, nil
+				},
+				getAddedFn: func(context.Context, string) (*pdp.AddPiecesStatus, error) {
+					return nil, providerDown
+				},
+				createAndAddFn: func(context.Context, common.Address, []pdp.AddPieceInput, []byte) (*pdp.CreateDataSetResult, error) {
+					return &pdp.CreateDataSetResult{
+						TxHash:    common.HexToHash(chainCheckTx),
+						StatusURL: "https://sp.example.com/pdp/data-sets/created/" + chainCheckTx,
+					}, nil
+				},
+				getCreateAndAddFn: func(context.Context, string) (*pdp.CreateAndAddPiecesStatus, error) {
+					return nil, providerDown
+				},
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			var (
+				result *CommitResult
+				err    error
+			)
+			if tc.createAndAdd {
+				target := mustWritableProviderContext(t, client, WithFWSSDataSetReader(reader))
+				target.core.commitStatusRound = 50 * time.Millisecond
+				result, err = target.CreateAndAdd(ctx, CreateAndAddRequest{Pieces: pieces, ExtraData: tc.extraData})
+			} else {
+				target := chainCheckDataSetContext(t, client, reader)
+				result, err = target.Commit(ctx, CommitRequest{Pieces: pieces, ExtraData: tc.extraData})
+			}
+			if tc.wantRecord {
+				if err != nil {
+					t.Fatalf("commit: %v", err)
+				}
+				assertPieceIDs(t, result.PieceIDs, 8)
+				return
+			}
+			if !errors.Is(err, providerDown) || reader.addedCalls != 0 {
+				t.Fatalf("error=%v record reads=%d, want the provider error without a chain read", err, reader.addedCalls)
+			}
+		})
+	}
+}
+
+func TestWaitForCommitEndsOnStatusErrorOnceReaderCloses(t *testing.T) {
+	t.Parallel()
+	nonce := types.NewBigInt(99)
+	providerDown := errors.New("provider status unavailable")
+
+	t.Run("a closed reader leaves the provider error to end the wait", func(t *testing.T) {
+		t.Parallel()
+		reader := &fakeFWSSDataSetReader{addedFn: func(context.Context, common.Address, types.BigInt, int) (*warmstorage.AddedPieces, error) {
+			return nil, warmstorage.ErrClosed
+		}}
+		var statusCalls atomic.Int32
+		client := &fakePDPProviderClient{getAddedFn: func(context.Context, string) (*pdp.AddPiecesStatus, error) {
+			statusCalls.Add(1)
+			return nil, providerDown
+		}}
+		target := chainCheckDataSetContext(t, client, reader)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		_, err := target.WaitForCommit(ctx, chainCheckStatusURL(), WithCommitNonce(nonce, 1))
+		if !errors.Is(err, providerDown) || ctx.Err() != nil || statusCalls.Load() != 1 {
+			t.Fatalf("error=%v ctx=%v status calls=%d, want the first provider error", err, ctx.Err(), statusCalls.Load())
+		}
+	})
+
+	t.Run("a record read before the reader closed is still returned", func(t *testing.T) {
+		t.Parallel()
+		reader := &fakeFWSSDataSetReader{}
+		reader.addedFn = func(ctx context.Context, payer common.Address, nonce types.BigInt, count int) (*warmstorage.AddedPieces, error) {
+			if reader.addedCalls == 1 {
+				return recordedPieces(42, 8)(ctx, payer, nonce, count)
+			}
+			return nil, warmstorage.ErrClosed
+		}
+		var statusCalls atomic.Int32
+		client := &fakePDPProviderClient{getAddedFn: func(context.Context, string) (*pdp.AddPiecesStatus, error) {
+			if statusCalls.Add(1) == 1 {
+				return pendingAddStatus(), nil
+			}
+			return nil, providerDown
+		}}
+		target := chainCheckDataSetContext(t, client, reader)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		result, err := target.WaitForCommit(ctx, chainCheckStatusURL(), WithCommitNonce(nonce, 1))
+		if err != nil || statusCalls.Load() != 2 {
+			t.Fatalf("error=%v status calls=%d, want the earlier record once the provider fails", err, statusCalls.Load())
+		}
+		assertPieceIDs(t, result.PieceIDs, 8)
+	})
+}
+
+func TestCreateAndAddRecordMismatchMustRepeat(t *testing.T) {
+	t.Parallel()
+	statusURL := "https://sp.example.com/pdp/data-sets/created/" + chainCheckTx
+	providerDown := errors.New("provider status unavailable")
+	provider := testProvider()
+	record := func(clientDataSetID uint64) *warmstorage.DataSetInfo {
+		return &warmstorage.DataSetInfo{
+			DataSetID:       types.NewBigInt(55),
+			Payer:           testPayer(),
+			ClientDataSetID: types.NewBigInt(clientDataSetID),
+			ProviderID:      provider.ID,
+			ServiceProvider: provider.ServiceProvider,
+		}
+	}
+	reader := &fakeFWSSDataSetReader{addedFn: recordedPieces(55, 0)}
+	reader.infoFn = func(context.Context, types.BigInt) (*warmstorage.DataSetInfo, error) {
+		if reader.calls == 1 {
+			return record(8), nil
+		}
+		return record(7), nil
+	}
+	client := &fakePDPProviderClient{getCreateAndAddFn: func(context.Context, string) (*pdp.CreateAndAddPiecesStatus, error) {
+		return nil, providerDown
+	}}
+	target := mustWritableProviderContext(t, client, WithFWSSDataSetReader(reader))
+	target.core.commitStatusRound = 50 * time.Millisecond
+
+	_, err := target.GetCreateAndAddStatus(context.Background(), statusURL, types.NewBigInt(7), WithCommitNonce(types.NewBigInt(99), 1))
+	if !errors.Is(err, providerDown) || errors.Is(err, ErrDataSetCorrelationConflict) || reader.calls != 2 {
+		t.Fatalf("error=%v data-set reads=%d, want the provider error once a second reading disagrees", err, reader.calls)
+	}
+}
+
+func TestCommitNonceChecksProviderPieceCount(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name       string
+		withReader bool
+		status     bool
+	}{
+		{name: "wait with a reader", withReader: true},
+		{name: "status check with a reader", withReader: true, status: true},
+		{name: "wait without a reader"},
+		{name: "status check without a reader", status: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reader := &fakeFWSSDataSetReader{addedFn: recordedPieces(42, 8, 9)}
+			client := &fakePDPProviderClient{getAddedFn: func(context.Context, string) (*pdp.AddPiecesStatus, error) {
+				return confirmedAddStatus(common.HexToHash("0xbb"), 8), nil
+			}}
+			var target *DataSetContext
+			if tc.withReader {
+				target = chainCheckDataSetContext(t, client, reader)
+			} else {
+				target = mustWritableDataSetContext(t, client, testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)))
+			}
+			opt := WithCommitNonce(types.NewBigInt(99), 2)
+
+			var err error
+			if tc.status {
+				_, err = target.GetCommitStatus(context.Background(), chainCheckStatusURL(), opt)
+			} else {
+				_, err = target.WaitForCommit(context.Background(), chainCheckStatusURL(), opt)
+			}
+			if !errors.Is(err, pdp.ErrInvalidStatus) || reader.addedCalls != 0 {
+				t.Fatalf("error=%v record reads=%d, want pdp.ErrInvalidStatus without a chain read", err, reader.addedCalls)
+			}
+		})
+	}
 }

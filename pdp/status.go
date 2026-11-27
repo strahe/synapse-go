@@ -65,7 +65,10 @@ func StatusURLTransactionHash(statusURL string) (common.Hash, error) {
 	if err != nil || !u.IsAbs() || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return common.Hash{}, fmt.Errorf("%w: not an absolute HTTP(S) URL", ErrInvalidStatusURL)
 	}
-	hashHex := lastPathSegment(u.Path)
+	// u.Path is already decoded; parsing it again would read an encoded ? or #
+	// as a separator.
+	path := strings.TrimRight(u.Path, "/")
+	hashHex := path[strings.LastIndex(path, "/")+1:]
 	if hashHex == "" {
 		return common.Hash{}, fmt.Errorf("%w: missing transaction hash", ErrInvalidStatusURL)
 	}
