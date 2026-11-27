@@ -231,10 +231,7 @@ const (
 // Persist StatusURL to resume add-pieces. Create-and-add recovery also requires
 // the original ClientDataSetID.
 //
-// Nonce is the add-pieces nonce signed into the request. Persist it with
-// len(PieceCIDs) and pass both with [WithCommitNonce] when resuming, so the
-// wait can confirm from the on-chain record when the provider cannot report
-// it; [warmstorage.Service.FindAddedPiecesByNonce] reads that record directly.
+// Nonce is the add-pieces nonce signed into the request; see [WithCommitNonce].
 // It is nil when a caller-supplied ExtraData payload does not decode.
 type CommitSubmission struct {
 	Kind            CommitKind      `json:"kind"`

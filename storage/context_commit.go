@@ -41,9 +41,7 @@ type commitStatusConfig struct {
 // returns an error matching [pdp.ErrInvalidStatus]. When the context has an
 // [FWSSDataSetReader] and a payer, the record the contract keeps for that nonce
 // also confirms the submission when the provider reports a failure or cannot be
-// queried. A wait reads the record in every polling round in which the
-// provider does not report success; a status check reads it only after such a
-// failure. The record holds only the data set and the next piece ID, so it
+// queried. The record holds only the data set and the next piece ID, so it
 // cannot tell the submission apart from another one signed with the same
 // nonce, and any count other than the original yields shifted piece IDs; only
 // a count above the recorded next piece ID returns an error matching
@@ -993,7 +991,7 @@ func (c *contextCore) pollProviderCommit(
 // record wherever the provider cannot report success. Provider status errors
 // do not end the wait while the reader can read the record; only ctx does. The
 // record is read again in every round the provider does not report success, so
-// the result follows the latest readable record rather than one seen earlier.
+// a record that has since disappeared is not returned.
 func (c *contextCore) reconcileCommit(
 	ctx context.Context,
 	op string,

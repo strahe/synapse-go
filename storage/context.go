@@ -312,8 +312,9 @@ func WithFWSSTerminator(t FWSSTerminator) ContextOption {
 }
 
 // WithFWSSDataSetReader injects the reader used to recover caller-identified
-// data-set creation and to reject ended data sets before uploads. The reader
-// must use the context's chain and record keeper.
+// data-set creation, to confirm commits from the on-chain record, and to reject
+// ended data sets before uploads. The reader must use the context's chain and
+// record keeper.
 func WithFWSSDataSetReader(r FWSSDataSetReader) ContextOption {
 	return func(c *contextCore) { c.dataSetReader = normalizeOptional(r) }
 }

@@ -312,12 +312,12 @@
 // alone: its nonce may also have signed another submission, which the record
 // cannot tell apart.
 //
-// To keep this when resuming, also persist [CommitSubmission.Nonce] and the
-// length of that submission's PieceCIDs, and pass them with [WithCommitNonce]
-// to WaitForCreateAndAdd, WaitForCommit, GetCreateAndAddStatus, or
-// GetCommitStatus. The count must match the original submission; see
-// [WithCommitNonce]. [warmstorage.Service.FindAddedPiecesByNonce] reads the
-// same record directly.
+// To keep this when resuming an SDK-signed submission, also persist
+// [CommitSubmission.Nonce] and the length of that submission's PieceCIDs, and
+// pass them with [WithCommitNonce] to WaitForCreateAndAdd, WaitForCommit,
+// GetCreateAndAddStatus, or GetCommitStatus. The count must match the original
+// submission; see [WithCommitNonce].
+// [warmstorage.Service.FindAddedPiecesByNonce] reads the same record directly.
 //
 // GetCreateAndAddStatus and GetCommitStatus perform one logical status check
 // and return [CommitStatePending], [CommitStateConfirmed], or
@@ -336,11 +336,9 @@
 // create-and-add submission on [Service.NewProviderContext] for its ProviderID
 // and call WaitForCreateAndAdd with its StatusURL and original ClientDataSetID.
 // For add-pieces, open its DataSet with [Service.NewDataSetContext] and call
-// WaitForCommit with StatusURL. In both cases pass [WithCommitNonce] with its
-// Nonce and the length of its PieceCIDs. A batched submission can include
-// other uploads' pieces. Applications that need a durable CID-to-piece-ID
-// mapping must retain their original request order; generic recovery validates
-// only that the provider's confirmed count matches its returned piece IDs.
+// WaitForCommit with StatusURL. A batched submission can include other uploads'
+// pieces. Applications that need a durable CID-to-piece-ID mapping must retain
+// their original request order.
 //
 // For service termination, persist the [TerminateServiceSubmission] returned by
 // SubmitTerminateService or carried by [TerminateServiceError], along with the
