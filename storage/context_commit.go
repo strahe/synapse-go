@@ -1055,7 +1055,7 @@ func (c *contextCore) reconcileCommit(
 			if matched != nil {
 				return copyCommitResult(*matched), nil
 			}
-			return nil, statusErr
+			return nil, lastStatusErr
 		}
 		select {
 		case <-ctx.Done():

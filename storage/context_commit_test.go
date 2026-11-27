@@ -1914,6 +1914,33 @@ func TestWaitForCommitEndsOnStatusErrorOnceReaderCloses(t *testing.T) {
 		}
 	})
 
+	t.Run("a closed reader keeps the provider error over a query cut short", func(t *testing.T) {
+		t.Parallel()
+		reader := &fakeFWSSDataSetReader{}
+		reader.addedFn = func(context.Context, common.Address, types.BigInt, int) (*warmstorage.AddedPieces, error) {
+			if reader.addedCalls == 1 {
+				return nil, warmstorage.ErrNotFound
+			}
+			return nil, warmstorage.ErrClosed
+		}
+		var statusCalls atomic.Int32
+		client := &fakePDPProviderClient{getAddedFn: func(ctx context.Context, _ string) (*pdp.AddPiecesStatus, error) {
+			if statusCalls.Add(1) == 1 {
+				return nil, providerDown
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}
+		target := chainCheckDataSetContext(t, client, reader)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		_, err := target.WaitForCommit(ctx, chainCheckStatusURL(), WithCommitNonce(nonce, 1))
+		if !errors.Is(err, providerDown) || errors.Is(err, context.DeadlineExceeded) || statusCalls.Load() != 2 {
+			t.Fatalf("error=%v status calls=%d, want the provider error from before the round timeout", err, statusCalls.Load())
+		}
+	})
+
 	t.Run("a record read before the reader closed is still returned", func(t *testing.T) {
 		t.Parallel()
 		reader := &fakeFWSSDataSetReader{}
