@@ -102,6 +102,9 @@ func WithUploadCommitTimeout(timeout time.Duration) UploadBatcherOption {
 }
 
 // WithoutUploadCommitTimeout lets confirmations wait until completion or Close.
+// When the upload context has an [FWSSDataSetReader] and a payer, provider
+// status errors do not end these waits (see Submission recovery in the package
+// docs).
 func WithoutUploadCommitTimeout() UploadBatcherOption {
 	return func(cfg *uploadBatcherConfig) { cfg.commitTimeoutEnabled = false }
 }

@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
@@ -28,6 +29,7 @@ import (
 	"github.com/ipfs/go-cid"
 
 	synapse "github.com/strahe/synapse-go"
+	"github.com/strahe/synapse-go/internal/contracts/pdpverifier"
 	"github.com/strahe/synapse-go/internal/integrationtest"
 	"github.com/strahe/synapse-go/payments"
 	"github.com/strahe/synapse-go/pdp"
@@ -733,6 +735,7 @@ func TestIntegration_UploadCommitStatusOutage(t *testing.T) {
 	if !created.IsNewDataSet || !created.ProviderID.Equal(f.target.ProviderID()) || result.PieceCID != f.pieceCID {
 		t.Fatalf("copy=%+v piece=%s, want a new data set holding %s", created, result.PieceCID, f.pieceCID)
 	}
+	requirePieceAt(t, ctx, f.client, created.DataSetID, created.PieceID, f.pieceCID)
 	_, submissions, _ := transport.snapshot()
 	if failed := transport.failedStatusResponses(); submissions != 1 || failed == 0 {
 		t.Fatalf("submissions=%d failed status responses=%d, want one create-and-add confirmed while status failed", submissions, failed)
@@ -762,9 +765,39 @@ func TestIntegration_UploadCommitStatusOutage(t *testing.T) {
 	if !added.DataSetID.Equal(created.DataSetID) || added.IsNewDataSet || added.PieceID.Cmp(created.PieceID) <= 0 {
 		t.Fatalf("copy=%+v, want a later piece in data set %s", added, created.DataSetID)
 	}
+	requirePieceAt(t, ctx, f.client, added.DataSetID, added.PieceID, result.PieceCID)
 	_, submissions, _ = transport.snapshot()
 	if failed := transport.failedStatusResponses(); submissions != 1 || failed == 0 {
 		t.Fatalf("submissions=%d failed status responses=%d, want one add-pieces confirmed while status failed", submissions, failed)
 	}
 	t.Logf("add-pieces confirmed during status outage: dataSet=%s piece=%s failedStatus=%d", added.DataSetID, added.PieceID, transport.failedStatusResponses())
+}
+
+// requirePieceAt fails unless the data set stores pieceCID under pieceID on
+// chain. It rereads for up to a minute in case the RPC lags the confirmed block.
+func requirePieceAt(t *testing.T, ctx context.Context, client *synapse.Client, dataSetID, pieceID types.BigInt, pieceCID cid.Cid) {
+	t.Helper()
+	eth, err := ethclient.DialContext(ctx, integrationtest.RPCURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eth.Close()
+	verifier, err := pdpverifier.NewPDPVerifierCaller(client.ResolvedAddresses().PDPVerifier, eth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	for {
+		stored, readErr := verifier.GetPieceCid(&bind.CallOpts{Context: readCtx}, dataSetID.Big(), pieceID.Big())
+		got, castErr := cid.Cast(stored.Data)
+		if readErr == nil && castErr == nil && got.Equals(pieceCID) {
+			return
+		}
+		select {
+		case <-readCtx.Done():
+			t.Fatalf("data set %s piece %s holds %s (read: %v, decode: %v), want %s", dataSetID, pieceID, got, readErr, castErr, pieceCID)
+		case <-time.After(3 * time.Second):
+		}
+	}
 }

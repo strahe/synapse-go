@@ -531,9 +531,9 @@ func (c *contextCore) canCheckCommitRecord() bool {
 	return c.dataSetReader != nil && c.payer != (common.Address{})
 }
 
-// commitRoundTimeout bounds one provider status query or chain read, so that
-// neither a stalled provider nor a stalled RPC holds back the other. With a
-// deadline on ctx, a round takes at most half the remaining time.
+// commitRoundTimeout bounds one provider status query or chain read, so a
+// stalled provider or RPC delays the other by at most this timeout. With a
+// deadline on ctx, it is at most half the remaining time.
 func (c *contextCore) commitRoundTimeout(ctx context.Context) time.Duration {
 	timeout := c.commitStatusRound
 	if timeout <= 0 {
