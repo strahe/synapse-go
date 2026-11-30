@@ -21,11 +21,19 @@ type fakeFWSSDataSetReader struct {
 	findInfo           *warmstorage.DataSetInfo
 	findErr            error
 	findFn             func(context.Context, common.Address, types.BigInt) (*warmstorage.DataSetInfo, error)
+	addedCalls         int
+	// addedFn answers FindAddedPiecesByNonce; nil reports no record.
+	addedFn func(context.Context, common.Address, types.BigInt, int) (*warmstorage.AddedPieces, error)
+	// infoFn answers GetDataSet in place of info and infoErr when set.
+	infoFn func(context.Context, types.BigInt) (*warmstorage.DataSetInfo, error)
 }
 
-func (f *fakeFWSSDataSetReader) GetDataSet(_ context.Context, id types.BigInt) (*warmstorage.DataSetInfo, error) {
+func (f *fakeFWSSDataSetReader) GetDataSet(ctx context.Context, id types.BigInt) (*warmstorage.DataSetInfo, error) {
 	f.calls++
 	f.gotID = id
+	if f.infoFn != nil {
+		return f.infoFn(ctx, id)
+	}
 	return f.info, f.infoErr
 }
 
@@ -41,6 +49,19 @@ func (f *fakeFWSSDataSetReader) FindDataSetByClientDataSetID(
 		return f.findFn(ctx, payer, clientDataSetID)
 	}
 	return f.findInfo, f.findErr
+}
+
+func (f *fakeFWSSDataSetReader) FindAddedPiecesByNonce(
+	ctx context.Context,
+	payer common.Address,
+	nonce types.BigInt,
+	pieceCount int,
+) (*warmstorage.AddedPieces, error) {
+	f.addedCalls++
+	if f.addedFn != nil {
+		return f.addedFn(ctx, payer, nonce, pieceCount)
+	}
+	return nil, warmstorage.ErrNotFound
 }
 
 func TestValidateUploadContextsWritable_DoesNotMutateImmutableTarget(t *testing.T) {

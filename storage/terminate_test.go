@@ -732,6 +732,15 @@ func (f fakeTerminationDataSetReader) FindDataSetByClientDataSetID(
 	return nil, errors.New("unexpected FindDataSetByClientDataSetID")
 }
 
+func (f fakeTerminationDataSetReader) FindAddedPiecesByNonce(
+	context.Context,
+	common.Address,
+	types.BigInt,
+	int,
+) (*warmstorage.AddedPieces, error) {
+	return nil, errors.New("unexpected FindAddedPiecesByNonce")
+}
+
 type fakeTerminationProviderResolver struct {
 	called   bool
 	provider *Provider

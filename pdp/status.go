@@ -50,19 +50,37 @@ func (c *Client) statusURLTransactionHash(op, statusURL string) (common.Hash, er
 	if err := c.validateStatusURL(u); err != nil {
 		return common.Hash{}, fmt.Errorf("%s: %w", op, err)
 	}
-	hashHex := lastPathSegment(statusURL)
+	hash, err := StatusURLTransactionHash(statusURL)
+	if err != nil {
+		return common.Hash{}, fmt.Errorf("%s: %w", op, err)
+	}
+	return hash, nil
+}
+
+// StatusURLTransactionHash returns the transaction hash in the last path
+// segment of an absolute HTTP or HTTPS provider status URL. It does not check
+// the URL's origin. Errors match [ErrInvalidStatusURL].
+func StatusURLTransactionHash(statusURL string) (common.Hash, error) {
+	u, err := url.Parse(statusURL)
+	if err != nil || !u.IsAbs() || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return common.Hash{}, fmt.Errorf("%w: not an absolute HTTP(S) URL", ErrInvalidStatusURL)
+	}
+	// u.Path is already decoded; parsing it again would read an encoded ? or #
+	// as a separator.
+	path := strings.TrimRight(u.Path, "/")
+	hashHex := path[strings.LastIndex(path, "/")+1:]
 	if hashHex == "" {
-		return common.Hash{}, fmt.Errorf("%s: %w: missing transaction hash", op, ErrInvalidStatusURL)
+		return common.Hash{}, fmt.Errorf("%w: missing transaction hash", ErrInvalidStatusURL)
 	}
 	if !strings.HasPrefix(hashHex, "0x") {
 		hashHex = "0x" + hashHex
 	}
 	if !common.IsHexHash(hashHex) {
-		return common.Hash{}, fmt.Errorf("%s: %w: invalid transaction hash", op, ErrInvalidStatusURL)
+		return common.Hash{}, fmt.Errorf("%w: invalid transaction hash", ErrInvalidStatusURL)
 	}
 	hash := common.HexToHash(hashHex)
 	if hash == (common.Hash{}) {
-		return common.Hash{}, fmt.Errorf("%s: %w: zero transaction hash", op, ErrInvalidStatusURL)
+		return common.Hash{}, fmt.Errorf("%w: zero transaction hash", ErrInvalidStatusURL)
 	}
 	return hash, nil
 }

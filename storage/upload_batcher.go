@@ -102,6 +102,9 @@ func WithUploadCommitTimeout(timeout time.Duration) UploadBatcherOption {
 }
 
 // WithoutUploadCommitTimeout lets confirmations wait until completion or Close.
+// When the upload context has an [FWSSDataSetReader] and a payer, provider
+// status errors do not end these waits (see Submission recovery in the package
+// docs).
 func WithoutUploadCommitTimeout() UploadBatcherOption {
 	return func(cfg *uploadBatcherConfig) { cfg.commitTimeoutEnabled = false }
 }
@@ -508,7 +511,8 @@ func (b *UploadBatcher) bindContext(parent context.Context) (context.Context, fu
 
 // uploadBatchContextError maps a cancelled bound context to ErrClosed or
 // ctx.Err() when fallback is absent or is itself a context error. A published
-// terminal error is left unchanged so callers can match it after cancellation.
+// terminal error is left unchanged so callers can match it after cancellation,
+// and a commit wait that ended with ctx keeps its last provider status error.
 func uploadBatchContextError(ctx context.Context, fallback error) error {
 	if errors.Is(fallback, ErrClosed) {
 		return ErrClosed
@@ -522,6 +526,9 @@ func uploadBatchContextError(ctx context.Context, fallback error) error {
 	if ctx != nil {
 		if errors.Is(context.Cause(ctx), ErrClosed) {
 			return ErrClosed
+		}
+		if _, ok := errors.AsType[*commitWaitStoppedError](fallback); ok {
+			return fallback
 		}
 		if err := ctx.Err(); err != nil {
 			return err
@@ -982,7 +989,11 @@ func (b *UploadBatcher) commitFlight(flight *uploadBatchFlight, pieces []PieceIn
 	}
 	result, err := target.waitForCommit(waitCtx, *registeredSubmission)
 	if isContextError(err) && waitCtx.Err() == context.DeadlineExceeded && b.ctx.Err() == nil {
-		err = &UploadCommitTimeoutError{Submission: copyCommitSubmission(*registeredSubmission)}
+		timeout := &UploadCommitTimeoutError{Submission: copyCommitSubmission(*registeredSubmission)}
+		if stopped, ok := errors.AsType[*commitWaitStoppedError](err); ok {
+			timeout.LastStatusError = stopped.lastStatus
+		}
+		err = timeout
 	}
 	err = uploadBatchContextError(b.ctx, err)
 	if err == nil {

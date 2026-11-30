@@ -850,15 +850,14 @@ func TestFindAddedPiecesByNonce(t *testing.T) {
 		readErr      error
 		wantPieceIDs []uint64
 		wantErr      error
-		wantFailure  bool
 		wantNoRead   bool
 	}{
 		{name: "single piece", payer: payer, pieceCount: 1, record: packed(5, 42), wantPieceIDs: []uint64{4}},
 		{name: "several pieces", payer: payer, pieceCount: 3, record: packed(10, 42), wantPieceIDs: []uint64{7, 8, 9}},
 		{name: "first pieces of a data set", payer: payer, pieceCount: 2, record: packed(2, 42), wantPieceIDs: []uint64{0, 1}},
 		{name: "no record", payer: payer, pieceCount: 1, record: big.NewInt(0), wantErr: ErrNotFound},
-		{name: "create-data-set record", payer: payer, pieceCount: 1, record: big.NewInt(42), wantFailure: true},
-		{name: "piece count above recorded next ID", payer: payer, pieceCount: 3, record: packed(2, 42), wantFailure: true},
+		{name: "create-data-set record", payer: payer, pieceCount: 1, record: big.NewInt(42), wantErr: ErrDataSetCorrelationConflict},
+		{name: "piece count above recorded next ID", payer: payer, pieceCount: 3, record: packed(2, 42), wantErr: ErrDataSetCorrelationConflict},
 		{name: "read error", payer: payer, pieceCount: 1, readErr: readErr, wantErr: readErr},
 		{name: "zero payer", pieceCount: 1, wantErr: ErrInvalidArgument, wantNoRead: true},
 		{name: "zero piece count", payer: payer, wantErr: ErrInvalidArgument, wantNoRead: true},
@@ -878,12 +877,9 @@ func TestFindAddedPiecesByNonce(t *testing.T) {
 			if read == tc.wantNoRead {
 				t.Fatalf("contract read=%v, want %v", read, !tc.wantNoRead)
 			}
-			if tc.wantErr != nil || tc.wantFailure {
-				if err == nil || got != nil || (tc.wantErr != nil && !errors.Is(err, tc.wantErr)) {
+			if tc.wantErr != nil {
+				if got != nil || !errors.Is(err, tc.wantErr) {
 					t.Fatalf("result=%+v error=%v, want error %v", got, err, tc.wantErr)
-				}
-				if tc.wantFailure && errors.Is(err, ErrNotFound) {
-					t.Fatalf("error=%v must not match ErrNotFound", err)
 				}
 				return
 			}

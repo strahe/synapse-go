@@ -145,6 +145,11 @@ type contextCore struct {
 	paymentReader    PaymentStateReader
 	epochReader      EpochReader
 	paymentToken     common.Address
+
+	// commitStatusRound bounds one provider status query or on-chain record read
+	// when a commit can be confirmed from the record. Zero uses
+	// commitStatusRoundTimeout.
+	commitStatusRound time.Duration
 }
 
 // NewProviderContext creates an immutable context for the given provider and
@@ -307,8 +312,9 @@ func WithFWSSTerminator(t FWSSTerminator) ContextOption {
 }
 
 // WithFWSSDataSetReader injects the reader used to recover caller-identified
-// data-set creation and to reject ended data sets before uploads. The reader
-// must use the context's chain and record keeper.
+// data-set creation, to confirm commits from the on-chain record, and to reject
+// ended data sets before uploads. The reader must use the context's chain and
+// record keeper.
 func WithFWSSDataSetReader(r FWSSDataSetReader) ContextOption {
 	return func(c *contextCore) { c.dataSetReader = normalizeOptional(r) }
 }
@@ -818,21 +824,29 @@ func requireCompletePieces(requested []cid.Cid, res *PullResult) error {
 }
 
 // CreateAndAdd creates a data set, adds pieces, and waits for confirmation.
+// When the context has an [FWSSDataSetReader] and a payer and the SDK signs the
+// request, provider status errors do not end the wait (see Submission recovery
+// in the package docs); set a deadline on ctx. A request with caller-supplied
+// ExtraData waits on provider status alone.
 func (c *ProviderContext) CreateAndAdd(ctx context.Context, req CreateAndAddRequest) (*CommitResult, error) {
 	submission, err := c.SubmitCreateAndAdd(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	return c.waitForCommit(ctx, *submission)
+	return c.waitForSubmission(ctx, *submission, len(req.ExtraData) == 0)
 }
 
-// Commit adds pieces to the bound data set and waits for confirmation.
+// Commit adds pieces to the bound data set and waits for confirmation. When the
+// context has an [FWSSDataSetReader] and a payer and the SDK signs the request,
+// provider status errors do not end the wait (see Submission recovery in the
+// package docs); set a deadline on ctx. A request with caller-supplied
+// ExtraData waits on provider status alone.
 func (c *DataSetContext) Commit(ctx context.Context, req CommitRequest) (*CommitResult, error) {
 	submission, err := c.SubmitCommit(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	return c.waitForCommit(ctx, *submission)
+	return c.waitForSubmission(ctx, *submission, len(req.ExtraData) == 0)
 }
 
 func (c *contextCore) validateWritableDataSet(ctx context.Context, op string, ref *DataSetRef) error {

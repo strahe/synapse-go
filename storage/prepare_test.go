@@ -84,6 +84,15 @@ func (parallelPrepareDataSetReader) FindDataSetByClientDataSetID(
 	return nil, errors.New("unexpected FindDataSetByClientDataSetID call")
 }
 
+func (parallelPrepareDataSetReader) FindAddedPiecesByNonce(
+	context.Context,
+	common.Address,
+	sdktypes.BigInt,
+	int,
+) (*warmstorage.AddedPieces, error) {
+	return nil, errors.New("unexpected FindAddedPiecesByNonce call")
+}
+
 func (s *stubDataSetLeafCountReader) GetDataSetLeafCount(context.Context, sdktypes.BigInt) (*big.Int, error) {
 	s.calls++
 	return s.leaves, s.err

@@ -180,10 +180,10 @@ type CreateAndAddRequest struct {
 	ClientDataSetID *types.BigInt
 	// OnSubmitted is invoked with an independent runtime snapshot immediately
 	// after the provider returns a valid handle, before confirmation. For restart
-	// recovery, persist StatusURL and the original ClientDataSetID, and Nonce
-	// with len(PieceCIDs) for an on-chain lookup; do not treat the complete
-	// CommitSubmission as a persistence schema. It may be nil. Direct calls do
-	// not recover callback panics.
+	// recovery, persist StatusURL and the original ClientDataSetID; Submission
+	// recovery in the package docs says when to also keep the nonce. Do not
+	// treat the complete CommitSubmission as a persistence schema. It may be
+	// nil. Direct calls do not recover callback panics.
 	OnSubmitted func(CommitSubmission)
 }
 
@@ -196,10 +196,10 @@ type CommitRequest struct {
 	ExtraData []byte
 	// OnSubmitted is invoked with an independent runtime snapshot immediately
 	// after the provider returns a valid handle, before confirmation. For restart
-	// recovery, persist StatusURL together with the target DataSetRef, and Nonce
-	// with len(PieceCIDs) for an on-chain lookup; do not treat the complete
-	// CommitSubmission as a persistence schema. It may be nil. Direct calls do
-	// not recover callback panics.
+	// recovery, persist StatusURL together with the target DataSetRef;
+	// Submission recovery in the package docs says when to also keep the nonce.
+	// Do not treat the complete CommitSubmission as a persistence schema. It may
+	// be nil. Direct calls do not recover callback panics.
 	OnSubmitted func(CommitSubmission)
 }
 
@@ -231,10 +231,8 @@ const (
 // Persist StatusURL to resume add-pieces. Create-and-add recovery also requires
 // the original ClientDataSetID.
 //
-// Nonce is the add-pieces nonce signed into the request. Persist it with
-// len(PieceCIDs) to look the result up on-chain with
-// [warmstorage.Service.FindAddedPiecesByNonce] when the provider cannot report
-// it. It is nil when a caller-supplied ExtraData payload does not decode.
+// Nonce is the add-pieces nonce signed into the request; see [WithCommitNonce].
+// It is nil when a caller-supplied ExtraData payload does not decode.
 type CommitSubmission struct {
 	Kind            CommitKind      `json:"kind"`
 	TransactionID   string          `json:"transactionId"`

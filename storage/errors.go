@@ -211,16 +211,25 @@ type CommitRejectedError struct {
 // UploadCommitTimeoutError reports an upload whose provider submission was not
 // confirmed within the batcher's confirmation deadline. The transaction may
 // still confirm. Submission retains the handle for WaitForCommit or
-// WaitForCreateAndAdd; see [FailedAttempt.Submission] for recovery limits.
+// WaitForCreateAndAdd, which take [WithCommitNonce] with its Nonce and the
+// length of its PieceCIDs; see [FailedAttempt.Submission] for recovery limits.
 type UploadCommitTimeoutError struct {
 	Submission CommitSubmission
+	// LastStatusError is the error of the provider's latest status query when
+	// that query failed, or nil when that query succeeded. A query that timed
+	// out within the wait keeps the provider's preceding error, if any.
+	LastStatusError error
 }
 
 func (e *UploadCommitTimeoutError) Error() string {
 	if e == nil {
 		return "<nil>"
 	}
-	return fmt.Sprintf("storage: commit confirmation timed out for provider %s", e.Submission.ProviderID.String())
+	msg := fmt.Sprintf("storage: commit confirmation timed out for provider %s", e.Submission.ProviderID.String())
+	if e.LastStatusError != nil {
+		msg += fmt.Sprintf("; last status error: %v", e.LastStatusError)
+	}
+	return msg
 }
 
 // Unwrap makes UploadCommitTimeoutError match [context.DeadlineExceeded].
