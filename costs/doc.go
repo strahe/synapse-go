@@ -56,7 +56,7 @@
 //
 // Multi-context calculations simulate each data set independently, then apply
 // account debt, runway, available funds, and the execution buffer once to the
-// aggregate.
+// aggregate. Service results report those account values in [AccountSnapshot].
 //
 // # Glossary
 //

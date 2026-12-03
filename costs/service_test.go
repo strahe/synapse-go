@@ -436,6 +436,84 @@ func TestGetUploadCosts_DepositExcludesFeesButIncludesReserveReplenishment(t *te
 	assertBigIntEquals(t, "existing deposit", existingDataSet.DepositNeeded, bi(91))
 }
 
+func TestCostServices_ReturnAccountUsedForDeposit(t *testing.T) {
+	const epoch = 1000
+	endEpoch := types.Epoch(0)
+	existing := MultiContextRef{
+		CurrentDataSetLeafCount:        bi(1 << 20),
+		CurrentLifecycleReserveBalance: usdfcFrac(4),
+		PDPEndEpoch:                    &endEpoch,
+	}
+	for _, tc := range []struct {
+		name          string
+		account       *payments.AccountState
+		wantAvailable *big.Int
+		wantDebt      *big.Int
+	}{
+		{
+			name:          "idle",
+			account:       &payments.AccountState{Funds: usdfc(10), LockupCurrent: usdfc(5), LockupRate: new(big.Int), LockupLastSettledAt: new(big.Int)},
+			wantAvailable: usdfc(5),
+			wantDebt:      new(big.Int),
+		},
+		{
+			name:          "spending",
+			account:       &payments.AccountState{Funds: usdfc(10), LockupCurrent: usdfc(2), LockupRate: bi(7), LockupLastSettledAt: bi(900)},
+			wantAvailable: new(big.Int).Sub(usdfc(8), bi(700)),
+			wantDebt:      new(big.Int),
+		},
+		{
+			name:          "in deficit",
+			account:       &payments.AccountState{Funds: bi(500), LockupCurrent: bi(400), LockupRate: bi(7), LockupLastSettledAt: bi(900)},
+			wantAvailable: new(big.Int),
+			wantDebt:      bi(600),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, err := New(Options{
+				Chain:       chain.Calibration,
+				WarmStorage: &mockWS{},
+				Payments:    &mockPay{account: tc.account, approval: maxApproval()},
+				Caller:      &mockCaller{blockNumber: epoch},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantRunway := tc.account.ResolveAt(bi(epoch)).RunwayInEpochs
+			check := func(label string, got AccountSnapshot, lockup AdditionalLockup, deposit *big.Int, allNew bool) {
+				t.Helper()
+				assertBigIntEquals(t, label+" available funds", got.AvailableFunds, tc.wantAvailable)
+				assertBigIntEquals(t, label+" debt", got.Debt, tc.wantDebt)
+				assertBigIntEquals(t, label+" runway", got.RunwayInEpochs, wantRunway)
+				assertBigIntEquals(t, label+" deposit", deposit, CalculateDepositNeeded(DepositCalculation{
+					AdditionalLockup:  lockup.Total,
+					RateDelta:         lockup.RateDeltaPerEpoch,
+					CurrentLockupRate: tc.account.LockupRate,
+					Debt:              got.Debt,
+					AvailableFunds:    got.AvailableFunds,
+					RunwayInEpochs:    got.RunwayInEpochs,
+					BufferEpochs:      DefaultBufferEpochs,
+					IsNewDataSet:      allNew,
+				}))
+			}
+
+			single, err := svc.GetUploadCosts(context.Background(), common.Address{}, []uint64{1024}, &UploadCostOptions{IsNewDataSet: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			check("single", single.Account, single.Lockup, single.DepositNeeded, true)
+
+			multi, err := svc.CalculateMultiContextCosts(
+				context.Background(), common.Address{}, []uint64{1024}, []MultiContextRef{{IsNewDataSet: true}, existing}, nil,
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			check("multi", multi.Account, multi.Lockup, multi.DepositNeeded, false)
+		})
+	}
+}
+
 func TestGetUploadCosts_BufferEpochOptions(t *testing.T) {
 	account := &payments.AccountState{
 		Funds:         new(big.Int),

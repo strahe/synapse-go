@@ -66,6 +66,23 @@ type AdditionalLockup struct {
 	Total                *big.Int
 }
 
+// AccountSnapshot is the payer account state a cost estimate used to compute
+// DepositNeeded, projected to the chain epoch of the estimate. The balance
+// available after depositing DepositNeeded is
+// AvailableFunds + DepositNeeded - Debt.
+type AccountSnapshot struct {
+	// AvailableFunds is the balance available for new commitments, as
+	// resolved by [payments.AccountState.ResolveAt].
+	AvailableFunds *big.Int
+	// Debt is the amount owed beyond the account's funds, as returned by
+	// [payments.AccountState.DebtAt]. It is zero unless the account is in
+	// deficit.
+	Debt *big.Int
+	// RunwayInEpochs is the number of epochs until the account enters deficit,
+	// as resolved by [payments.AccountState.ResolveAt].
+	RunwayInEpochs *big.Int
+}
+
 // UploadCosts is the result of GetUploadCosts.
 type UploadCosts struct {
 	Rate                 EffectiveRate
@@ -75,6 +92,8 @@ type UploadCosts struct {
 	RequiredLockupPeriod *big.Int
 	NeedsFWSSMaxApproval bool
 	Ready                bool
+	// Account is the payer account state used to compute DepositNeeded.
+	Account AccountSnapshot
 }
 
 // UploadCostOptions customises the GetUploadCosts calculation.
