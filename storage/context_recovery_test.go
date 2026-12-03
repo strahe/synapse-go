@@ -256,10 +256,6 @@ func TestProviderContextFindDataSetByClientDataSetIDRejectsStableIdentityConflic
 			info.ProviderID = types.NewBigInt(2)
 			return info
 		}},
-		{name: "wrong service provider", mutate: func(info *warmstorage.DataSetInfo) *warmstorage.DataSetInfo {
-			info.ServiceProvider = common.HexToAddress("0x8888")
-			return info
-		}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -277,6 +273,27 @@ func TestProviderContextFindDataSetByClientDataSetIDRejectsStableIdentityConflic
 				t.Fatalf("reader calls=%d want initial read plus one confirmation", reader.findCalls)
 			}
 		})
+	}
+}
+
+func TestProviderContextFindDataSetByClientDataSetIDMatchesFormerWorker(t *testing.T) {
+	provider := testProvider()
+	clientDataSetID := types.NewBigInt(7)
+	dataSetID := types.NewBigInt(42)
+	info := matchingRecoveryDataSetInfo(provider, dataSetID, clientDataSetID)
+	info.ServiceProvider = common.HexToAddress("0x8888")
+	reader := &fakeFWSSDataSetReader{findInfo: info}
+	ctx := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(reader))
+
+	ref, found, err := ctx.FindDataSetByClientDataSetID(context.Background(), clientDataSetID)
+	if err != nil || !found {
+		t.Fatalf("Find=(%+v, %t, %v), want the data set created by a former worker", ref, found, err)
+	}
+	if !ref.ProviderID().Equal(provider.ID) || !ref.DataSetID().Equal(dataSetID) || !ref.ClientDataSetID().Equal(clientDataSetID) {
+		t.Fatalf("recovered ref=%+v", ref)
+	}
+	if reader.findCalls != 1 {
+		t.Fatalf("reader calls=%d want 1", reader.findCalls)
 	}
 }
 
