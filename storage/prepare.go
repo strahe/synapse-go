@@ -246,6 +246,9 @@ func (s *Service) readDataSetCostState(ctx context.Context, op string, refs []Co
 	if s.dsReader == nil {
 		return nil, fmt.Errorf("%s: %w: no FWSSDataSetReader configured", op, ErrUninitialized)
 	}
+	// An error returns before every read has finished; cancel the rest.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	type dataSetStateResult struct {
 		pos     int

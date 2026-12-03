@@ -249,7 +249,8 @@ type Options struct {
 	// built-in PDPVerifier adapter.
 	DataSetLeafCountReader DataSetLeafCountReader
 
-	// FWSSDataSetReader reads existing data-set state for those cost estimates,
+	// FWSSDataSetReader reads existing data-set state for Service.Prepare and
+	// for Service.CalculateMultiContextCosts refs that carry only a DataSetID,
 	// reads the on-chain ClientDataSetID during explicit data-set resolution,
 	// and checks existing data sets before uploads. A custom context resolver
 	// must separately pass the same reader to its contexts to support

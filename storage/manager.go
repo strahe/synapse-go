@@ -81,12 +81,13 @@ func (s *Service) GetStorageInfo(ctx context.Context, opts *GetStorageInfoOption
 // A ref that carries a DataSetID and no state fields is priced from the data
 // set's current on-chain state. This needs [Options.DataSetLeafCountReader]
 // and [Options.FWSSDataSetReader] and returns [ErrUninitialized] without
-// them. Read errors keep their cause, so a data set that is missing or no
-// longer live returns [ErrDataSetUnavailable]. An ended data set returns
-// [DataSetPDPPaymentTerminatedError], and one owned by another payer
-// [ErrInvalidArgument]. A ref that carries a DataSetID and any state field
-// must also set a non-negative leaf count and lifecycle reserve balance, plus
-// a zero PDP end epoch.
+// them. Read errors keep their cause: a data set that is missing from
+// PDPVerifier or no longer live there returns [ErrDataSetUnavailable], and
+// one the configured FWSS has no record of returns [warmstorage.ErrNotFound].
+// An ended data set returns [DataSetPDPPaymentTerminatedError], and one owned
+// by another payer [ErrInvalidArgument]. A ref that carries a DataSetID and
+// any state field must also set a non-negative leaf count and lifecycle
+// reserve balance, plus a zero PDP end epoch.
 func (s *Service) CalculateMultiContextCosts(ctx context.Context, pieceSizes []uint64, refs []ContextCostRef, opts MultiCostOptions, payer common.Address) (*costs.MultiContextCosts, error) {
 	if err := s.checkInit(); err != nil {
 		return nil, err

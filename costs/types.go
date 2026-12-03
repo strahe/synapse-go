@@ -78,8 +78,8 @@ type AccountSnapshot struct {
 	// [payments.AccountState.DebtAt]. It is zero unless the account is in
 	// deficit.
 	Debt *big.Int
-	// RunwayInEpochs is the number of epochs until the account enters deficit,
-	// as resolved by [payments.AccountState.ResolveAt].
+	// RunwayInEpochs is the number of epochs until the account enters deficit;
+	// [payments.AccountStateResolution] defines its special values.
 	RunwayInEpochs *big.Int
 }
 
