@@ -124,6 +124,35 @@ func retryIntegrationRead[T any](ctx context.Context, fn func(context.Context) (
 	)
 }
 
+// sameMultiContextCosts reports whether two estimates agree on every value.
+func sameMultiContextCosts(a, b *costs.MultiContextCosts) bool {
+	amounts := [][2]*big.Int{
+		{a.RatePerEpoch, b.RatePerEpoch},
+		{a.RatePerMonth, b.RatePerMonth},
+		{a.Fees.CreateDataSetFee, b.Fees.CreateDataSetFee},
+		{a.Fees.AddPiecesFee, b.Fees.AddPiecesFee},
+		{a.Fees.Total, b.Fees.Total},
+		{a.Lockup.RateDeltaPerEpoch, b.Lockup.RateDeltaPerEpoch},
+		{a.Lockup.StreamingLockup, b.Lockup.StreamingLockup},
+		{a.Lockup.LifecycleLockup, b.Lockup.LifecycleLockup},
+		{a.Lockup.ReserveReplenishment, b.Lockup.ReserveReplenishment},
+		{a.Lockup.CDNLockup, b.Lockup.CDNLockup},
+		{a.Lockup.CacheMissLockup, b.Lockup.CacheMissLockup},
+		{a.Lockup.Total, b.Lockup.Total},
+		{a.DepositNeeded, b.DepositNeeded},
+		{a.RequiredLockupPeriod, b.RequiredLockupPeriod},
+		{a.Account.AvailableFunds, b.Account.AvailableFunds},
+		{a.Account.Debt, b.Account.Debt},
+		{a.Account.RunwayInEpochs, b.Account.RunwayInEpochs},
+	}
+	for _, pair := range amounts {
+		if pair[0] == nil || pair[1] == nil || pair[0].Cmp(pair[1]) != 0 {
+			return false
+		}
+	}
+	return a.NeedsFWSSMaxApproval == b.NeedsFWSSMaxApproval && a.Ready == b.Ready
+}
+
 type recordedFilBeamRequest struct {
 	Method string
 	Host   string
@@ -1458,6 +1487,61 @@ func TestIntegration(t *testing.T) {
 			if mc == nil || mc.RatePerEpoch == nil {
 				t.Fatal("MultiContextCosts missing RatePerEpoch")
 			}
+			if mc.Account.AvailableFunds == nil || mc.Account.Debt == nil || mc.Account.RunwayInEpochs == nil {
+				t.Fatalf("MultiContextCosts.Account incomplete: %+v", mc.Account)
+			}
+
+			t.Run("ByDataSetID", func(t *testing.T) {
+				dataSetID := uploadedDataSetID
+				if dataSetID.IsZero() {
+					sets, err := retryIntegrationRead(cctx, func(ctx context.Context) ([]*storage.DataSetDetails, error) {
+						return sm.FindDataSets(ctx, &storage.FindDataSetsOptions{OnlyManaged: true})
+					})
+					checkRead(t, "FindDataSets(by-ID prerequisite)", err)
+					for _, set := range sets {
+						if set.IsLive && set.PDPEndEpoch == 0 {
+							dataSetID = set.DataSetID
+							break
+						}
+					}
+				}
+				if dataSetID.IsZero() {
+					t.Skip("the test account owns no active data set to price by ID")
+				}
+
+				// The two estimates read the chain separately, so an epoch
+				// boundary or a concurrent write to the data set can make one
+				// round differ. A real mismatch differs in every round.
+				sizes := []uint64{64 * 1024}
+				var byID, explicit *costs.MultiContextCosts
+				for range 3 {
+					record, err := retryIntegrationRead(cctx, func(ctx context.Context) (*warmstorage.DataSetInfo, error) {
+						return client.WarmStorage().GetDataSet(ctx, dataSetID)
+					})
+					checkRead(t, "GetDataSet(by-ID prerequisite)", err)
+					leaves := readDataSetLeafCount(t, cctx, client, dataSetID)
+					endEpoch := record.PDPEndEpoch
+					explicit, err = retryIntegrationRead(cctx, func(ctx context.Context) (*costs.MultiContextCosts, error) {
+						return sm.CalculateMultiContextCosts(ctx, sizes, []storage.ContextCostRef{{
+							DataSetID:                      &dataSetID,
+							CurrentDataSetLeafCount:        leaves,
+							CurrentLifecycleReserveBalance: record.LifecycleReserveBalance,
+							PendingOneTimePayments:         record.PendingOneTimePayments,
+							PDPEndEpoch:                    &endEpoch,
+						}}, storage.MultiCostOptions{}, addr)
+					})
+					checkRead(t, "CalculateMultiContextCosts(explicit state)", err)
+					byID, err = retryIntegrationRead(cctx, func(ctx context.Context) (*costs.MultiContextCosts, error) {
+						return sm.CalculateMultiContextCosts(ctx, sizes, []storage.ContextCostRef{{DataSetID: &dataSetID}}, storage.MultiCostOptions{}, addr)
+					})
+					checkRead(t, "CalculateMultiContextCosts(by ID)", err)
+					if sameMultiContextCosts(byID, explicit) {
+						t.Logf("data set %s: by-ID estimate matches explicit state: rate/epoch=%s deposit=%s", dataSetID, byID.RatePerEpoch, byID.DepositNeeded)
+						return
+					}
+				}
+				t.Fatalf("data set %s: by-ID estimate %+v differs from explicit-state estimate %+v", dataSetID, byID, explicit)
+			})
 		})
 
 		t.Run("SelectProviderContext", func(t *testing.T) {

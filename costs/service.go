@@ -152,6 +152,8 @@ func (s *Service) readPriceList(ctx context.Context) (*warmstorage.PriceList, er
 // and chain.MaxUploadSize. New datasets require opts.IsNewDataSet=true;
 // existing datasets require a non-negative leaf count and complete lifecycle
 // reserve state. Nil or empty opts therefore returns ErrInvalidArgument.
+// To price an existing data set without supplying that state, use
+// [github.com/strahe/synapse-go/storage.Service.CalculateMultiContextCosts].
 func (s *Service) GetUploadCosts(
 	ctx context.Context,
 	payer common.Address,

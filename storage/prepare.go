@@ -210,20 +210,12 @@ func validatePrepareCosts(summary *costs.MultiContextCosts) error {
 	return nil
 }
 
-// prepareRefs builds storage cost refs from the user-supplied contexts.
-// For existing-dataset contexts, the current on-chain leaf count and FWSS data
-// set state are fetched in parallel so the cost calculator can account for
-// real storage usage and lifecycle reserve funding.
+// prepareRefs builds storage cost refs from the user-supplied contexts and
+// reads the on-chain cost state of every existing data set.
 func (s *Service) prepareRefs(ctx context.Context, opts *PrepareOptions) ([]ContextCostRef, error) {
-	contexts := opts.Contexts
-
-	refs := make([]ContextCostRef, len(contexts))
-	type leafCountJob struct {
-		idx int
-		id  types.BigInt
-	}
-	var jobs []leafCountJob
-	for i, uploadCtx := range contexts {
+	refs := make([]ContextCostRef, len(opts.Contexts))
+	var existing []int
+	for i, uploadCtx := range opts.Contexts {
 		refs[i] = ContextCostRef{
 			Provider: uploadCtx.GetProviderInfo(),
 			WithCDN:  uploadCtx.CDNEnabled(),
@@ -231,88 +223,96 @@ func (s *Service) prepareRefs(ctx context.Context, opts *PrepareOptions) ([]Cont
 		if dataSet, ok := uploadCtx.DataSetRef(); ok {
 			id := dataSet.DataSetID()
 			refs[i].DataSetID = &id
-			if s.leafCountReader == nil {
-				return nil, fmt.Errorf("storage.Service.Prepare: %w: no DataSetLeafCountReader configured", ErrUninitialized)
-			}
-			if s.dsReader == nil {
-				return nil, fmt.Errorf("storage.Service.Prepare: %w: no FWSSDataSetReader configured", ErrUninitialized)
-			}
-			jobs = append(jobs, leafCountJob{idx: i, id: id})
+			existing = append(existing, i)
 		}
 	}
-
-	if len(jobs) > 0 {
-		type dataSetStateResult struct {
-			idx     int
-			leaves  *big.Int
-			leafErr error
-			dataSet *warmstorage.DataSetInfo
-			dataErr error
-		}
-		results := make(chan dataSetStateResult, len(jobs))
-		for _, j := range jobs {
-			go func(j leafCountJob) {
-				var result dataSetStateResult
-				result.idx = j.idx
-				var wg sync.WaitGroup
-				wg.Add(2)
-				go func() {
-					defer wg.Done()
-					result.leaves, result.leafErr = s.leafCountReader.GetDataSetLeafCount(ctx, j.id)
-				}()
-				go func() {
-					defer wg.Done()
-					result.dataSet, result.dataErr = s.dsReader.GetDataSet(ctx, j.id)
-				}()
-				wg.Wait()
-				results <- result
-			}(j)
-		}
-		for range jobs {
-			r := <-results
-			if r.leafErr != nil {
-				return nil, fmt.Errorf("storage.Service.Prepare: GetDataSetLeafCount for data set %s: %w", refs[r.idx].DataSetID, r.leafErr)
-			}
-			if r.leaves == nil {
-				return nil, fmt.Errorf("storage.Service.Prepare: reader returned nil leaf count for data set %s", refs[r.idx].DataSetID)
-			}
-			if r.leaves.Sign() < 0 {
-				return nil, fmt.Errorf("storage.Service.Prepare: reader returned negative leaf count for data set %s", refs[r.idx].DataSetID)
-			}
-			if r.dataErr != nil {
-				return nil, fmt.Errorf("storage.Service.Prepare: GetDataSet for data set %s: %w", refs[r.idx].DataSetID, r.dataErr)
-			}
-			if r.dataSet == nil {
-				return nil, fmt.Errorf("storage.Service.Prepare: FWSS reader returned nil data set %s", refs[r.idx].DataSetID)
-			}
-			if !r.dataSet.DataSetID.Equal(*refs[r.idx].DataSetID) {
-				return nil, fmt.Errorf(
-					"storage.Service.Prepare: FWSS reader returned data set %s for requested data set %s",
-					r.dataSet.DataSetID,
-					refs[r.idx].DataSetID,
-				)
-			}
-			if err := validateDataSetAcceptsUploads(*refs[r.idx].DataSetID, r.dataSet.PDPEndEpoch); err != nil {
-				return nil, fmt.Errorf("storage.Service.Prepare: %w", err)
-			}
-			if r.dataSet.LifecycleReserveBalance == nil {
-				return nil, fmt.Errorf("storage.Service.Prepare: FWSS reader returned nil lifecycle reserve balance for data set %s", refs[r.idx].DataSetID)
-			}
-			if r.dataSet.LifecycleReserveBalance.Sign() < 0 {
-				return nil, fmt.Errorf("storage.Service.Prepare: FWSS reader returned negative lifecycle reserve balance for data set %s", refs[r.idx].DataSetID)
-			}
-			if r.dataSet.PendingOneTimePayments != nil && r.dataSet.PendingOneTimePayments.Sign() < 0 {
-				return nil, fmt.Errorf("storage.Service.Prepare: FWSS reader returned negative pending one-time payments for data set %s", refs[r.idx].DataSetID)
-			}
-			refs[r.idx].CurrentDataSetLeafCount = new(big.Int).Set(r.leaves)
-			refs[r.idx].CurrentLifecycleReserveBalance = new(big.Int).Set(r.dataSet.LifecycleReserveBalance)
-			if r.dataSet.PendingOneTimePayments != nil {
-				refs[r.idx].PendingOneTimePayments = new(big.Int).Set(r.dataSet.PendingOneTimePayments)
-			}
-			endEpoch := r.dataSet.PDPEndEpoch
-			refs[r.idx].PDPEndEpoch = &endEpoch
-		}
+	if _, err := s.readDataSetCostState(ctx, "storage.Service.Prepare", refs, existing); err != nil {
+		return nil, err
 	}
-
 	return refs, nil
+}
+
+// readDataSetCostState reads, for every refs[i] with i in idxs, the data set's
+// leaf count and FWSS record in parallel and stores the validated cost state
+// in the ref, so estimates reflect real storage usage and lifecycle reserve
+// funding. It returns the FWSS records in idxs order. op prefixes errors.
+func (s *Service) readDataSetCostState(ctx context.Context, op string, refs []ContextCostRef, idxs []int) ([]*warmstorage.DataSetInfo, error) {
+	if len(idxs) == 0 {
+		return nil, nil
+	}
+	if s.leafCountReader == nil {
+		return nil, fmt.Errorf("%s: %w: no DataSetLeafCountReader configured", op, ErrUninitialized)
+	}
+	if s.dsReader == nil {
+		return nil, fmt.Errorf("%s: %w: no FWSSDataSetReader configured", op, ErrUninitialized)
+	}
+
+	type dataSetStateResult struct {
+		pos     int
+		leaves  *big.Int
+		leafErr error
+		dataSet *warmstorage.DataSetInfo
+		dataErr error
+	}
+	results := make(chan dataSetStateResult, len(idxs))
+	for pos, idx := range idxs {
+		id := *refs[idx].DataSetID
+		go func() {
+			result := dataSetStateResult{pos: pos}
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				result.leaves, result.leafErr = s.leafCountReader.GetDataSetLeafCount(ctx, id)
+			})
+			wg.Go(func() {
+				result.dataSet, result.dataErr = s.dsReader.GetDataSet(ctx, id)
+			})
+			wg.Wait()
+			results <- result
+		}()
+	}
+
+	records := make([]*warmstorage.DataSetInfo, len(idxs))
+	for range idxs {
+		r := <-results
+		ref := &refs[idxs[r.pos]]
+		if r.leafErr != nil {
+			return nil, fmt.Errorf("%s: GetDataSetLeafCount for data set %s: %w", op, ref.DataSetID, r.leafErr)
+		}
+		if r.leaves == nil {
+			return nil, fmt.Errorf("%s: reader returned nil leaf count for data set %s", op, ref.DataSetID)
+		}
+		if r.leaves.Sign() < 0 {
+			return nil, fmt.Errorf("%s: reader returned negative leaf count for data set %s", op, ref.DataSetID)
+		}
+		if r.dataErr != nil {
+			return nil, fmt.Errorf("%s: GetDataSet for data set %s: %w", op, ref.DataSetID, r.dataErr)
+		}
+		if r.dataSet == nil {
+			return nil, fmt.Errorf("%s: FWSS reader returned nil data set %s", op, ref.DataSetID)
+		}
+		if !r.dataSet.DataSetID.Equal(*ref.DataSetID) {
+			return nil, fmt.Errorf("%s: FWSS reader returned data set %s for requested data set %s", op, r.dataSet.DataSetID, ref.DataSetID)
+		}
+		if err := validateDataSetAcceptsUploads(*ref.DataSetID, r.dataSet.PDPEndEpoch); err != nil {
+			return nil, fmt.Errorf("%s: %w", op, err)
+		}
+		if r.dataSet.LifecycleReserveBalance == nil {
+			return nil, fmt.Errorf("%s: FWSS reader returned nil lifecycle reserve balance for data set %s", op, ref.DataSetID)
+		}
+		if r.dataSet.LifecycleReserveBalance.Sign() < 0 {
+			return nil, fmt.Errorf("%s: FWSS reader returned negative lifecycle reserve balance for data set %s", op, ref.DataSetID)
+		}
+		if r.dataSet.PendingOneTimePayments != nil && r.dataSet.PendingOneTimePayments.Sign() < 0 {
+			return nil, fmt.Errorf("%s: FWSS reader returned negative pending one-time payments for data set %s", op, ref.DataSetID)
+		}
+		ref.CurrentDataSetLeafCount = new(big.Int).Set(r.leaves)
+		ref.CurrentLifecycleReserveBalance = new(big.Int).Set(r.dataSet.LifecycleReserveBalance)
+		if r.dataSet.PendingOneTimePayments != nil {
+			ref.PendingOneTimePayments = new(big.Int).Set(r.dataSet.PendingOneTimePayments)
+		}
+		endEpoch := r.dataSet.PDPEndEpoch
+		ref.PDPEndEpoch = &endEpoch
+		records[r.pos] = r.dataSet
+	}
+	return records, nil
 }
