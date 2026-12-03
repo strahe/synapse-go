@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1714,14 +1715,23 @@ func TestWaitForCreateAndAddConfirmsFromVerifiedRecord(t *testing.T) {
 	t.Parallel()
 	statusURL := "https://sp.example.com/pdp/data-sets/created/" + chainCheckTx
 	tests := []struct {
-		name                string
-		recordClientID      uint64
-		wantConflict        bool
-		wantDataSetID       uint64
-		wantNewDataSet      bool
-		wantClientDataSetID uint64
+		name                  string
+		recordClientID        uint64
+		recordServiceProvider common.Address
+		wantConflict          bool
+		wantDataSetID         uint64
+		wantNewDataSet        bool
+		wantClientDataSetID   uint64
 	}{
 		{name: "matching data set", recordClientID: 7, wantDataSetID: 55, wantNewDataSet: true, wantClientDataSetID: 7},
+		{
+			name:                  "data set created by a former worker",
+			recordClientID:        7,
+			recordServiceProvider: common.HexToAddress("0x8888"),
+			wantDataSetID:         55,
+			wantNewDataSet:        true,
+			wantClientDataSetID:   7,
+		},
 		{name: "data set with another client data-set ID", recordClientID: 8, wantConflict: true},
 	}
 	for _, tc := range tests {
@@ -1735,7 +1745,7 @@ func TestWaitForCreateAndAddConfirmsFromVerifiedRecord(t *testing.T) {
 					Payer:           testPayer(),
 					ClientDataSetID: types.NewBigInt(tc.recordClientID),
 					ProviderID:      provider.ID,
-					ServiceProvider: provider.ServiceProvider,
+					ServiceProvider: cmp.Or(tc.recordServiceProvider, provider.ServiceProvider),
 				},
 			}
 			client := &fakePDPProviderClient{getCreateAndAddFn: func(context.Context, string) (*pdp.CreateAndAddPiecesStatus, error) {

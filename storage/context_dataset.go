@@ -106,7 +106,9 @@ func (c *ProviderContext) FindDataSetByClientDataSetID(
 
 // dataSetIdentityMismatch describes how a data-set record differs from the
 // identity this context would create with clientDataSetID. It returns "" when
-// the record matches.
+// the record matches. The record keeps the worker that created the data set,
+// which the provider may have replaced since, so the provider ID alone
+// identifies the provider.
 func (c *contextCore) dataSetIdentityMismatch(info *warmstorage.DataSetInfo, clientDataSetID types.BigInt) string {
 	switch {
 	case info.DataSetID.IsZero():
@@ -124,12 +126,6 @@ func (c *contextCore) dataSetIdentityMismatch(info *warmstorage.DataSetInfo, cli
 			"record providerID %s does not match context providerID %s",
 			info.ProviderID.String(),
 			c.provider.ID.String(),
-		)
-	case c.provider.ServiceProvider != (common.Address{}) && info.ServiceProvider != c.provider.ServiceProvider:
-		return fmt.Sprintf(
-			"record service provider %s does not match context service provider %s",
-			info.ServiceProvider.Hex(),
-			c.provider.ServiceProvider.Hex(),
 		)
 	}
 	return ""
@@ -162,8 +158,7 @@ func sameRecoveryCorrelation(left, right *warmstorage.DataSetInfo) bool {
 	return left.DataSetID.Equal(right.DataSetID) &&
 		left.Payer == right.Payer &&
 		left.ClientDataSetID.Equal(right.ClientDataSetID) &&
-		left.ProviderID.Equal(right.ProviderID) &&
-		left.ServiceProvider == right.ServiceProvider
+		left.ProviderID.Equal(right.ProviderID)
 }
 
 func (c *ProviderContext) submitCreateDataSet(ctx context.Context, requestedClientDataSetID *types.BigInt) (CreateDataSetSubmission, error) {
