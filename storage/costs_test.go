@@ -477,6 +477,40 @@ func TestServiceCalculateMultiContextCosts_RejectsUnusableDataSetID(t *testing.T
 	}
 }
 
+func TestServiceCalculateMultiContextCosts_ChecksDataSetOwnerAgainstGivenPayer(t *testing.T) {
+	owner := common.HexToAddress("0x2002")
+	dataSetID := types.NewBigInt(7)
+	state := &dataSetStateReader{
+		leaves: map[string]*big.Int{dataSetID.String(): new(big.Int)},
+		records: map[string]*warmstorage.DataSetInfo{dataSetID.String(): {
+			DataSetID: dataSetID, Payer: owner, LifecycleReserveBalance: new(big.Int),
+		}},
+	}
+	calc := &trackingCostCalculator{}
+	svc, err := storage.New(storage.Options{
+		CostCalculator:         calc,
+		PayerAddress:           common.HexToAddress("0x1001"),
+		DataSetLeafCountReader: state,
+		FWSSDataSetReader:      state,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A new target comes first, so the by-ID ref is not at index 0.
+	refs := []storage.ContextCostRef{{}, {DataSetID: &dataSetID}}
+	sizes := []uint64{chain.MinUploadSize}
+
+	_, err = svc.CalculateMultiContextCosts(context.Background(), sizes, refs, storage.MultiCostOptions{}, owner)
+	if err != nil || !calc.called {
+		t.Fatalf("owner as payer: error=%v calculator called=%v, want priced", err, calc.called)
+	}
+	calc.called = false
+	_, err = svc.CalculateMultiContextCosts(context.Background(), sizes, refs, storage.MultiCostOptions{}, common.Address{})
+	if !errors.Is(err, storage.ErrInvalidArgument) || calc.called {
+		t.Fatalf("default payer: error=%v calculator called=%v, want ErrInvalidArgument before pricing", err, calc.called)
+	}
+}
+
 // dataSetStateReader serves PDPVerifier leaf counts and FWSS records by data
 // set ID, reporting unknown IDs the way the root client's readers do.
 type dataSetStateReader struct {
