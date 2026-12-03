@@ -220,10 +220,13 @@
 // Otherwise, supply each piece's raw payload size in [PrepareOptions.PieceSizes].
 // Every size must be between chain.MinUploadSize and chain.MaxUploadSize. The
 // same plan applies to each context; piece count is derived from the list.
-// Existing contexts require [Options.DataSetLeafCountReader]. The root client
-// assembles it when the resolved contract topology includes PDPVerifier.
-// Services without that reader return [ErrUninitialized] instead of estimating
-// existing usage as zero. New contexts and precomputed costs do not need it.
+// Existing contexts, and [ContextCostRef] values that carry only a data set
+// ID, are priced from on-chain state and require
+// [Options.DataSetLeafCountReader] and [Options.FWSSDataSetReader]. The root
+// client assembles the leaf count reader when the resolved contract topology
+// includes PDPVerifier. Services without either reader return
+// [ErrUninitialized] instead of estimating existing usage as zero. New
+// targets, refs with explicit state, and precomputed costs do not need them.
 // Reader results must be non-nil and non-negative; zero means known empty.
 // Read errors retain their original cause and unavailable datasets retain
 // [ErrDataSetUnavailable]. Invalid successful reader results return ordinary

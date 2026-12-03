@@ -152,6 +152,8 @@ func (s *Service) readPriceList(ctx context.Context) (*warmstorage.PriceList, er
 // and chain.MaxUploadSize. New datasets require opts.IsNewDataSet=true;
 // existing datasets require a non-negative leaf count and complete lifecycle
 // reserve state. Nil or empty opts therefore returns ErrInvalidArgument.
+// To price an existing data set without supplying that state, use
+// [github.com/strahe/synapse-go/storage.Service.CalculateMultiContextCosts].
 func (s *Service) GetUploadCosts(
 	ctx context.Context,
 	payer common.Address,
@@ -204,6 +206,7 @@ func (s *Service) GetUploadCosts(
 		RequiredLockupPeriod: totals.requiredLockupPeriod,
 		NeedsFWSSMaxApproval: totals.needsApproval,
 		Ready:                totals.ready(),
+		Account:              totals.account,
 	}, nil
 }
 
@@ -224,6 +227,7 @@ type uploadCostTotals struct {
 	depositNeeded        *big.Int
 	requiredLockupPeriod *big.Int
 	needsApproval        bool
+	account              AccountSnapshot
 }
 
 func (t uploadCostTotals) ready() bool {
@@ -312,6 +316,11 @@ func (s *Service) calculateUploadCosts(
 		return uploadCostTotals{}, err
 	}
 	resolved := account.ResolveAt(currentEpoch)
+	snapshot := AccountSnapshot{
+		AvailableFunds: resolved.AvailableFunds,
+		Debt:           account.DebtAt(currentEpoch),
+		RunwayInEpochs: resolved.RunwayInEpochs,
+	}
 	currentRate := account.LockupRate
 	if currentRate == nil {
 		currentRate = new(big.Int)
@@ -320,9 +329,9 @@ func (s *Service) calculateUploadCosts(
 		AdditionalLockup:  totalLockup,
 		RateDelta:         rateDelta,
 		CurrentLockupRate: currentRate,
-		Debt:              account.DebtAt(currentEpoch),
-		AvailableFunds:    resolved.AvailableFunds,
-		RunwayInEpochs:    resolved.RunwayInEpochs,
+		Debt:              snapshot.Debt,
+		AvailableFunds:    snapshot.AvailableFunds,
+		RunwayInEpochs:    snapshot.RunwayInEpochs,
 		ExtraRunwayEpochs: extraRunwayEpochs,
 		BufferEpochs:      bufferEpochs,
 		IsNewDataSet:      allNewDataSets,
@@ -355,6 +364,7 @@ func (s *Service) calculateUploadCosts(
 		depositNeeded:        depositNeeded,
 		requiredLockupPeriod: requiredLockupPeriod,
 		needsApproval:        needsApproval,
+		account:              snapshot,
 	}, nil
 }
 

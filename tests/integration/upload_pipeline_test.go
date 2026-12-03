@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/url"
 	"path"
@@ -771,6 +772,27 @@ func TestIntegration_UploadCommitStatusOutage(t *testing.T) {
 		t.Fatalf("submissions=%d failed status responses=%d, want one add-pieces confirmed while status failed", submissions, failed)
 	}
 	t.Logf("add-pieces confirmed during status outage: dataSet=%s piece=%s failedStatus=%d", added.DataSetID, added.PieceID, transport.failedStatusResponses())
+}
+
+// readDataSetLeafCount reads the data set's leaf count from PDPVerifier.
+func readDataSetLeafCount(t *testing.T, ctx context.Context, client *synapse.Client, dataSetID types.BigInt) *big.Int {
+	t.Helper()
+	eth, err := ethclient.DialContext(ctx, integrationtest.RPCURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eth.Close()
+	verifier, err := pdpverifier.NewPDPVerifierCaller(client.ResolvedAddresses().PDPVerifier, eth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaves, err := retryIntegrationRead(ctx, func(ctx context.Context) (*big.Int, error) {
+		return verifier.GetDataSetLeafCount(&bind.CallOpts{Context: ctx}, dataSetID.Big())
+	})
+	if err != nil {
+		t.Fatalf("PDPVerifier leaf count for data set %s: %v", dataSetID, err)
+	}
+	return leaves
 }
 
 // requirePieceAt fails unless the data set stores pieceCID under pieceID on

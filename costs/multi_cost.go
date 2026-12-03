@@ -64,6 +64,8 @@ type MultiContextCosts struct {
 	NeedsFWSSMaxApproval bool
 	// Ready is true when DepositNeeded is zero and FWSS approval is set.
 	Ready bool
+	// Account is the payer account state used to compute DepositNeeded.
+	Account AccountSnapshot
 }
 
 // CalculateMultiContextCosts aggregates upload costs across multiple
@@ -132,5 +134,6 @@ func (s *Service) CalculateMultiContextCosts(
 		RequiredLockupPeriod: totals.requiredLockupPeriod,
 		NeedsFWSSMaxApproval: totals.needsApproval,
 		Ready:                totals.ready(),
+		Account:              totals.account,
 	}, nil
 }
