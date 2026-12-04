@@ -37,3 +37,9 @@ linters:
 formatters:
   enable:
     - gofumpt
+  exclusions:
+    paths:
+      # Local reference repositories, see .gitignore
+      - ^synapse-sdk/
+      - ^lotus/
+      - ^curio/

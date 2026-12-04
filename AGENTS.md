@@ -12,7 +12,7 @@ Most callers start from the root client. `synapse.New` connects to the chain, re
 
 ## Package layering
 
-Imports only point down this list, never sideways or up:
+A package imports only from lower-numbered layers, never from its own layer or a higher one:
 
 1. `chain`, `signer`, `piece`
 2. `types`

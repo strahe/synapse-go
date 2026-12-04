@@ -80,9 +80,9 @@ lint:
 vet:
 	go vet -tags=integration ./...
 
-# Format Go files with the lint config; generated and git-ignored files are skipped
+# Format Go files with the lint config
 fmt:
-	golangci-lint fmt $$(git ls-files -co --exclude-standard '*.go')
+	golangci-lint fmt
 
 # Tidy modules
 tidy:
