@@ -27,9 +27,6 @@ go.work.sum
 # env file
 .env
 
-# Local reference repositories
-synapse-sdk/
-
 # Editor/IDE
 # .idea/
 # .vscode/

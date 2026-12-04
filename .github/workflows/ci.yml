@@ -41,7 +41,7 @@ jobs:
         run: go build ./...
 
       - name: Vet
-        run: go vet ./...
+        run: go vet -tags=integration ./...
 
       - name: Test
         run: go test ./...
@@ -91,3 +91,25 @@ jobs:
 
       - name: Run govulncheck
         run: govulncheck ./...
+
+  generated:
+    name: generated bindings
+    runs-on: ${{ vars.RUNS_ON || 'ubuntu-latest' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.9'
+          check-latest: true
+          cache: true
+
+      - name: Install abigen
+        run: |
+          version=$(go list -m -f '{{.Version}}' github.com/ethereum/go-ethereum)
+          go install "github.com/ethereum/go-ethereum/cmd/abigen@${version}"
+
+      - name: Check generated bindings
+        run: make check-generated

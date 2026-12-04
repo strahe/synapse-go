@@ -43,7 +43,7 @@ func mustABIArguments(typeNames ...string) abi.Arguments {
 	for i, typeName := range typeNames {
 		t, err := abi.NewType(typeName, "", nil)
 		if err != nil {
-			panic("storage: failed to parse " + typeName + " ABI type: " + err.Error())
+			panic("storage: failed to parse " + typeName + " ABI type: " + err.Error()) //nolint:forbidigo // init-time ABI parse: error implies a build/codegen bug, not a runtime condition
 		}
 		args[i] = abi.Argument{Type: t}
 	}

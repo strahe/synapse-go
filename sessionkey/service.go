@@ -363,7 +363,7 @@ var uint256Args = mustABIArguments("uint256")
 func mustABIArguments(typeName string) abi.Arguments {
 	t, err := abi.NewType(typeName, "", nil)
 	if err != nil {
-		panic("sessionkey: failed to parse " + typeName + " ABI type: " + err.Error())
+		panic("sessionkey: failed to parse " + typeName + " ABI type: " + err.Error()) //nolint:forbidigo // init-time ABI parse: error implies a build/codegen bug, not a runtime condition
 	}
 	return abi.Arguments{{Type: t}}
 }

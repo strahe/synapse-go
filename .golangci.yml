@@ -1,5 +1,9 @@
 version: "2"
 
+run:
+  build-tags:
+    - integration
+
 linters:
   enable:
     - gocritic
@@ -10,8 +14,8 @@ linters:
   settings:
     forbidigo:
       forbid:
-        - pattern: '^panic\('
-          msg: "panic should not be used in library code; return error instead (use //nolint:forbidigo for init-time ABI parsing)"
+        - pattern: '^panic$'
+          msg: "panic should not be used in library code; return error instead (only init-time parsing and re-raising a user callback's panic may use //nolint:forbidigo)"
         - pattern: '^log\.Fatal'
           msg: "log.Fatal* exits the process; return error instead"
         - pattern: '^os\.Exit'
