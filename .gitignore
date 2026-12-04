@@ -28,7 +28,9 @@ go.work.sum
 .env
 
 # Local reference repositories
-synapse-sdk/
+/synapse-sdk/
+/lotus/
+/curio/
 
 # Editor/IDE
 # .idea/

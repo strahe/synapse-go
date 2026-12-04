@@ -128,7 +128,7 @@ func (c *Client) UploadPieceStreaming(
 			c.logger.Error("pdp.UploadPieceStreaming: callback panicked",
 				"callback", "OnProgress", "panic", fmt.Sprint(progressPanic.value), "stack", string(progressPanic.stack))
 		}
-		panic(progressPanic.value)
+		panic(progressPanic.value) //nolint:forbidigo // re-raise the caller's own callback panic on its goroutine
 	}
 	if putErr != nil {
 		return nil, fmt.Errorf("pdp.UploadPieceStreaming: PUT: %w", putErr)

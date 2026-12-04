@@ -48,6 +48,7 @@ func validateAddPiecesMessageSize(op string, pieces []AddPieceInput, extraData [
 	return nil
 }
 
+//nolint:forbidigo // init-time ABI parse: error implies a build/codegen bug, not a runtime condition
 func mustAddPiecesCalldataArguments() abi.Arguments {
 	types := make([]abi.Type, 4)
 	var err error

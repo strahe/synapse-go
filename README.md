@@ -69,8 +69,6 @@ so concurrent uploads can share a transaction; see
 
 ## Testing
 
-CI covers build, vet, lint, tests, and govulncheck.
-
 Integration tests require `INTEGRATION_PRIVATE_KEY` in `.env` (needs **tFIL** for gas + **5 USDFC**).
 
 `INTEGRATION_RPC_URL` is optional.

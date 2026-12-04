@@ -83,7 +83,7 @@ func (g *uploadCallbackGuard) rethrow() {
 	g.mu.Unlock()
 	g.cancel(nil)
 	if panicValue != nil {
-		panic(panicValue)
+		panic(panicValue) //nolint:forbidigo // re-raise the caller's own callback panic on its goroutine
 	}
 }
 

@@ -1,4 +1,4 @@
-.PHONY: build test test-cover test-cover-public test-race bench lint vet generate generate-contracts clean fmt tidy check check-ts-baseline test-integration test-integration-readonly test-integration-fast test-integration-cross
+.PHONY: build test test-cover test-cover-public test-race bench lint vet generate generate-contracts check-generated clean fmt tidy check test-integration test-integration-readonly test-integration-fast test-integration-cross
 
 INTEGRATION_PKGS := ./costs ./payments ./sessionkey ./spregistry ./storage ./tests/integration ./warmstorage
 INTEGRATION_READONLY_PKGS := ./costs ./spregistry ./warmstorage
@@ -16,10 +16,9 @@ build:
 test:
 	go test ./...
 
-# Run benchmarks — auto-discovers packages containing *_bench_test.go files.
-# Skip hidden dirs (worktrees, .git) and local reference checkouts.
+# Run benchmarks only; -run '^$$' skips unit tests
 bench:
-	go test -bench=. -benchmem $(shell find . \( -path '*/.*' -o -path './lotus' -o -path './curio' -o -path './synapse-sdk' -o -path './go-synapse' \) -prune -o -name '*_bench_test.go' -print | sed 's|/[^/]*$$||' | sort -u)
+	go test -run '^$$' -bench=. -benchmem ./...
 
 # Run tests with race detector
 test-race:
@@ -77,13 +76,13 @@ test-integration-cross:
 lint:
 	golangci-lint run ./...
 
-# Run go vet
+# Run go vet, including integration-tagged files so they always compile
 vet:
-	go vet ./...
+	go vet -tags=integration ./...
 
-# Format code
+# Format Go files with the lint config
 fmt:
-	gofumpt -extra -w .
+	golangci-lint fmt
 
 # Tidy modules
 tidy:
@@ -97,9 +96,10 @@ generate-contracts:
 generate:
 	$(MAKE) generate-contracts
 
-# Check the ignored local synapse-sdk/ checkout, package layering, and ABI ref.
-check-ts-baseline:
-	CHECK_TS_SDK_BASELINE=1 go test ./internal/upstream -run '^TestLocalTSSDKBaseline$$' -count=1
+# Regenerate contract bindings and fail if they differ from the committed files.
+# Needs network access and abigen at the go-ethereum version in go.mod.
+check-generated: generate-contracts
+	git diff --exit-code -- internal/contracts
 
 # Run all checks (build + vet + lint + test)
 check: build vet lint test
