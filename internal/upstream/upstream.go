@@ -4,6 +4,6 @@ package upstream
 const (
 	// FilecoinServicesRepo is the upstream contract ABI repository.
 	FilecoinServicesRepo = "FilOzone/filecoin-services"
-	// FilecoinServicesRef is the pinned contract ABI commit (Filecoin services v1.5.0).
-	FilecoinServicesRef = "649e23f3329abf6a24d01c30359958ee7d0e0948"
+	// FilecoinServicesRef is the pinned contract ABI commit (Filecoin services v1.7.0).
+	FilecoinServicesRef = "121d4ce2234230992b72f4b8a8b8f29ffe9b9faf"
 )
