@@ -19,6 +19,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/strahe/synapse-go/signer"
+	"github.com/strahe/synapse-go/types"
 )
 
 // mockWriteBackend extends the read-only mockCaller with the
@@ -259,6 +260,10 @@ func TestRequireSigner_ReadOnlyService(t *testing.T) {
 	_, err = s.RemoveProvider(context.Background())
 	if !errors.Is(err, ErrWriteNotConfigured) {
 		t.Errorf("RemoveProvider: got %v", err)
+	}
+	_, err = s.RemoveProviderByID(context.Background(), types.NewBigInt(1))
+	if !errors.Is(err, ErrWriteNotConfigured) {
+		t.Errorf("RemoveProviderByID: got %v", err)
 	}
 	_, err = s.AddPDPProduct(context.Background(), sampleOffering(), nil)
 	if !errors.Is(err, ErrWriteNotConfigured) {
@@ -561,6 +566,31 @@ func TestRemoveProvider_Broadcasts(t *testing.T) {
 	}
 }
 
+func TestRemoveProviderByID_EncodesCalldata(t *testing.T) {
+	s, backend := newWriteTestService(t)
+	if _, err := s.RemoveProviderByID(context.Background(), types.NewBigInt(7)); err != nil {
+		t.Fatalf("RemoveProviderByID: %v", err)
+	}
+	name, args := decodeLastSentCalldata(t, backend)
+	if name != "removeProvider0" {
+		t.Fatalf("called %s, want removeProvider(uint256,bytes)", name)
+	}
+	if id, ok := args[0].(*big.Int); !ok || id.Cmp(big.NewInt(7)) != 0 {
+		t.Fatalf("providerId = %v, want 7", args[0])
+	}
+	if sig, ok := args[1].([]byte); !ok || len(sig) != 0 {
+		t.Fatalf("signature = %v, want empty", args[1])
+	}
+}
+
+func TestRemoveProviderByID_RejectsZeroID(t *testing.T) {
+	s, backend := newWriteTestService(t)
+	_, err := s.RemoveProviderByID(context.Background(), types.BigInt{})
+	if !errors.Is(err, ErrInvalidArgument) || len(backend.sent) != 0 {
+		t.Fatalf("err = %v, sent = %d; want ErrInvalidArgument and no broadcast", err, len(backend.sent))
+	}
+}
+
 func TestAddPDPProduct_EncodesCalldata(t *testing.T) {
 	s, backend := newWriteTestService(t)
 	if _, err := s.AddPDPProduct(context.Background(), sampleOffering(), nil); err != nil {
@@ -695,6 +725,9 @@ func TestWriteMethods_BroadcastErrorPreservesTransaction(t *testing.T) {
 		}},
 		{"RemoveProvider", func(s *Service) (*WriteResult, error) {
 			return s.RemoveProvider(context.Background(), WithWait(time.Second))
+		}},
+		{"RemoveProviderByID", func(s *Service) (*WriteResult, error) {
+			return s.RemoveProviderByID(context.Background(), types.NewBigInt(1), WithWait(time.Second))
 		}},
 		{"AddPDPProduct", func(s *Service) (*WriteResult, error) {
 			return s.AddPDPProduct(context.Background(), sampleOffering(), nil, WithWait(time.Second))

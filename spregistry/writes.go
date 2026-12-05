@@ -10,6 +10,7 @@ import (
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
 
 	spr "github.com/strahe/synapse-go/internal/contracts/spregistry"
+	"github.com/strahe/synapse-go/types"
 )
 
 // RegisterProvider registers the caller as a storage provider and, in the
@@ -121,9 +122,11 @@ func (s *Service) UpdateProviderInfo(ctx context.Context, name, description stri
 	return s.finalize(ctx, tx, opts)
 }
 
-// RemoveProvider deregisters the caller from the registry. Existing data
-// sets on the provider continue to settle; the registry merely flags the
-// provider inactive for discovery purposes.
+// RemoveProvider deregisters the caller from the registry. The Signer must be
+// both the provider's registered address and its payee; when they differ, the
+// payee calls [Service.RemoveProviderByID]. Existing data sets on the provider
+// continue to settle; the registry merely flags the provider inactive for
+// discovery purposes.
 func (s *Service) RemoveProvider(ctx context.Context, opts ...WriteOption) (*WriteResult, error) {
 	if err := s.checkInit(); err != nil {
 		return nil, err
@@ -142,6 +145,36 @@ func (s *Service) RemoveProvider(ctx context.Context, opts ...WriteOption) (*Wri
 	release()
 	if err != nil {
 		return nil, fmt.Errorf("spregistry.RemoveProvider: broadcast: %w", err)
+	}
+	return s.finalize(ctx, tx, opts)
+}
+
+// RemoveProviderByID deregisters providerID. The Signer must be the
+// provider's payee. Existing data sets continue to settle, as with
+// [Service.RemoveProvider].
+func (s *Service) RemoveProviderByID(ctx context.Context, providerID types.BigInt, opts ...WriteOption) (*WriteResult, error) {
+	if err := s.checkInit(); err != nil {
+		return nil, err
+	}
+	if err := s.requireSigner(); err != nil {
+		return nil, fmt.Errorf("spregistry.RemoveProviderByID: %w", err)
+	}
+	if providerID.IsZero() {
+		return nil, fmt.Errorf("spregistry.RemoveProviderByID: %w: zero providerID", ErrInvalidArgument)
+	}
+	topts, release, err := s.newTransactOpts(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("spregistry.RemoveProviderByID: %w", err)
+	}
+	defer release()
+	tx, err := s.signAndSend(ctx, topts, func(opts *bind.TransactOpts) (*ethtypes.Transaction, error) {
+		// The optional payee signature adds no authority when the payee sends
+		// the transaction itself, so it is always empty.
+		return s.write.RemoveProvider0(opts, providerID.Big(), nil)
+	})
+	release()
+	if err != nil {
+		return nil, fmt.Errorf("spregistry.RemoveProviderByID: broadcast: %w", err)
 	}
 	return s.finalize(ctx, tx, opts)
 }

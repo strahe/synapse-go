@@ -247,11 +247,11 @@ func TestIntegration_SPRegistry(t *testing.T) {
 		t.Fatal("IterateAllPDPProviders yielded zero providers")
 	}
 
-	// The six write methods require provider-owner authority and mutable
+	// The write methods require provider-owner authority and mutable
 	// provider/product fixtures. Each subtest records that external condition;
 	// their calldata, receipt and failure contracts are covered by unit tests.
 	writeMethods := []string{
-		"RegisterProvider", "UpdateProviderInfo", "RemoveProvider",
+		"RegisterProvider", "UpdateProviderInfo", "RemoveProvider", "RemoveProviderByID",
 		"AddPDPProduct", "UpdatePDPProduct", "RemoveProduct",
 	}
 	for _, m := range writeMethods {
