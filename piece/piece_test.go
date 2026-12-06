@@ -13,6 +13,7 @@ import (
 	"github.com/ipfs/go-cid"
 	"github.com/multiformats/go-multicodec"
 	mh "github.com/multiformats/go-multihash"
+	"github.com/multiformats/go-varint"
 )
 
 // zeroPieceCidFixtures maps raw input sizes to their expected PieceCID outcomes.
@@ -187,11 +188,10 @@ func TestParseV2_RejectsWrongCodec(t *testing.T) {
 	}
 }
 
-// v2CIDWithHeight builds a PieceCIDv2 with zero padding, the given tree height
-// and a zero root.
-func v2CIDWithHeight(t *testing.T, height uint8) cid.Cid {
+// v2CIDFromDigest wraps a raw PieceCIDv2 digest (padding varint, height byte,
+// 32-byte root) in a CID.
+func v2CIDFromDigest(t *testing.T, digest []byte) cid.Cid {
 	t.Helper()
-	digest := append([]byte{0, height}, make([]byte, 32)...)
 	m, err := mh.Encode(digest, uint64(multicodec.Fr32Sha256Trunc254Padbintree))
 	if err != nil {
 		t.Fatalf("multihash.Encode: %v", err)
@@ -199,20 +199,27 @@ func v2CIDWithHeight(t *testing.T, height uint8) cid.Cid {
 	return cid.NewCidV1(uint64(multicodec.Raw), m)
 }
 
+func v2Digest(padding uint64, height uint8) []byte {
+	digest := append(varint.ToUvarint(padding), height)
+	return append(digest, make([]byte, 32)...)
+}
+
 func TestParseV2_TreeHeightBounds(t *testing.T) {
 	for _, tc := range []struct {
-		height uint8
-		ok     bool
+		padding uint64
+		height  uint8
+		ok      bool
 	}{
-		{0, false},
-		{1, false},
-		{2, true},
-		{49, true},
-		{50, false},
-		{58, false}, // go-fil-commcid's size arithmetic overflows here
+		{0, 0, false},
+		{0, 1, false},
+		{0, 2, true},
+		{0, 52, true},
+		{0, 53, false}, // go-fil-commcid's size arithmetic overflows from here
+		{256, 52, true},
+		{256, 53, false}, // two-byte padding varint
 	} {
-		t.Run(fmt.Sprintf("height %d", tc.height), func(t *testing.T) {
-			info, err := ParseV2(v2CIDWithHeight(t, tc.height))
+		t.Run(fmt.Sprintf("padding %d height %d", tc.padding, tc.height), func(t *testing.T) {
+			info, err := ParseV2(v2CIDFromDigest(t, v2Digest(tc.padding, tc.height)))
 			if !tc.ok {
 				if !errors.Is(err, ErrInvalidV2Height) {
 					t.Fatalf("ParseV2 error = %v, want ErrInvalidV2Height", err)
@@ -223,8 +230,22 @@ func TestParseV2_TreeHeightBounds(t *testing.T) {
 				t.Fatalf("ParseV2: %v", err)
 			}
 			// A full tree of height h holds 127 * 2^(h-2) payload bytes.
-			if want := uint64(127) << (tc.height - 2); info.RawSize != want {
+			if want := uint64(127)<<(tc.height-2) - tc.padding; info.RawSize != want {
 				t.Fatalf("RawSize = %d, want %d", info.RawSize, want)
+			}
+		})
+	}
+}
+
+func TestParseV2_MalformedDigestIsNotHeightError(t *testing.T) {
+	for name, digest := range map[string][]byte{
+		"truncated":     {0, 0},
+		"trailing byte": append(v2Digest(0, 0), 0),
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := ParseV2(v2CIDFromDigest(t, digest))
+			if err == nil || errors.Is(err, ErrInvalidV2Height) {
+				t.Fatalf("ParseV2 error = %v, want a non-height decode error", err)
 			}
 		})
 	}
