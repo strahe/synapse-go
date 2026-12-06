@@ -59,9 +59,9 @@ func TestIntegration_Endorsements(t *testing.T) {
 }
 
 // TestIntegration_SPRegistry directly exercises every read-only method on
-// spregistry.Service against calibration. The six write methods are external-
-// condition coverage: they require a disposable provider-owner wallet, which
-// this shared-account suite intentionally does not accept.
+// spregistry.Service against calibration. The write methods are external-
+// condition coverage: they require a disposable provider-owner or payee wallet,
+// which this shared-account suite intentionally does not accept.
 func TestIntegration_SPRegistry(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -247,7 +247,7 @@ func TestIntegration_SPRegistry(t *testing.T) {
 		t.Fatal("IterateAllPDPProviders yielded zero providers")
 	}
 
-	// The write methods require provider-owner authority and mutable
+	// The write methods require provider-owner or payee authority and mutable
 	// provider/product fixtures. Each subtest records that external condition;
 	// their calldata, receipt and failure contracts are covered by unit tests.
 	writeMethods := []string{
