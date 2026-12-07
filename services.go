@@ -329,7 +329,7 @@ func (c *Client) GetProviderInfoByID(ctx context.Context, id types.BigInt) (*spr
 }
 
 // GetProviderInfoByAddress looks up a storage provider on [Client.SPRegistry] by
-// its service-provider [common.Address].
+// its current or a former service-provider [common.Address].
 func (c *Client) GetProviderInfoByAddress(ctx context.Context, addr common.Address) (*spregistry.ProviderInfo, error) {
 	return c.spRegistry.GetProviderByAddress(ctx, addr)
 }
