@@ -11,7 +11,7 @@ import (
 )
 
 // The contract oracle is FilecoinServicesRef's
-// PriceListUSDFC.calculateStorageRate and its pinned Cids dependency. Recheck
+// StoragePricing.calculateStorageRate and its pinned Cids dependency. Recheck
 // these vectors when the contract baseline changes.
 func TestPDPSize_RealPieceCIDs(t *testing.T) {
 	for _, tc := range []struct{ raw, leaves, billed uint64 }{

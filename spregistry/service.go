@@ -283,8 +283,9 @@ func (s *Service) GetProvider(ctx context.Context, providerID types.BigInt) (*Pr
 	return info, nil
 }
 
-// GetProviderByAddress returns the provider record whose serviceProvider
-// matches addr. Returns an error wrapping ErrNotFound when no provider is
+// GetProviderByAddress returns the provider whose current or former
+// serviceProvider is addr; compare the returned ServiceProvider with addr to
+// tell them apart. Returns an error wrapping ErrNotFound when no provider is
 // registered for that address.
 func (s *Service) GetProviderByAddress(ctx context.Context, addr common.Address) (*ProviderInfo, error) {
 	if err := s.checkInit(); err != nil {
@@ -348,7 +349,8 @@ func (s *Service) IsProviderActive(ctx context.Context, providerID types.BigInt)
 	return ok, nil
 }
 
-// IsRegisteredProvider returns true if addr is registered as a provider.
+// IsRegisteredProvider reports whether addr is the current or a former
+// serviceProvider of an active provider.
 func (s *Service) IsRegisteredProvider(ctx context.Context, addr common.Address) (bool, error) {
 	if err := s.checkInit(); err != nil {
 		return false, err
@@ -419,8 +421,8 @@ func (s *Service) GetPDPProvider(ctx context.Context, providerID types.BigInt) (
 	return provider, nil
 }
 
-// GetPDPProviderByAddress returns the PDP provider whose service-provider
-// address matches addr.
+// GetPDPProviderByAddress returns the PDP provider whose current or former
+// service-provider address is addr.
 func (s *Service) GetPDPProviderByAddress(ctx context.Context, addr common.Address) (*PDPProvider, error) {
 	if err := s.checkInit(); err != nil {
 		return nil, err

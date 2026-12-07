@@ -11,6 +11,7 @@ import (
 	"github.com/ipfs/go-cid"
 	"github.com/multiformats/go-multicodec"
 	"github.com/multiformats/go-multihash"
+	"github.com/multiformats/go-varint"
 )
 
 const (
@@ -36,6 +37,10 @@ var (
 
 	// ErrNotV2 is returned when ParseV2 receives a CID that is not PieceCIDv2.
 	ErrNotV2 = errors.New("CID is not PieceCIDv2 (fr32-sha256-trunc254-padbintree)")
+
+	// ErrInvalidV2Height is returned when ParseV2 receives a PieceCIDv2 whose
+	// tree height it does not accept.
+	ErrInvalidV2Height = errors.New("PieceCIDv2 tree height out of range")
 
 	// ErrZeroRawSize is returned when PieceInfoFromV1 is called with rawSize == 0.
 	ErrZeroRawSize = errors.New("rawSize must be non-zero to construct PieceInfo from v1 CID")
@@ -93,13 +98,17 @@ func CalculateFromBytes(data []byte) (PieceInfo, error) {
 }
 
 // ParseV2 decodes a PieceCIDv2 and returns the fully-populated PieceInfo.
-// Returns ErrNotV2 if c is a v1 piece CID or any other non-v2 CID.
+// Returns ErrNotV2 if c is a v1 piece CID or any other non-v2 CID, and
+// ErrInvalidV2Height if its tree height is outside 2..52.
 func ParseV2(c cid.Cid) (PieceInfo, error) {
 	if c.Type() != uint64(multicodec.Raw) {
 		return PieceInfo{}, fmt.Errorf("piece.ParseV2: %w", ErrNotV2)
 	}
 	if c.Prefix().MhType != uint64(multicodec.Fr32Sha256Trunc254Padbintree) {
 		return PieceInfo{}, fmt.Errorf("piece.ParseV2: %w", ErrNotV2)
+	}
+	if h, ok := v2Height(c); ok && (h < minV2Height || h > maxV2Height) {
+		return PieceInfo{}, fmt.Errorf("piece.ParseV2: %w: %d", ErrInvalidV2Height, h)
 	}
 
 	v1, rawSize, err := commcid.PieceCidV1FromV2(c)
@@ -112,6 +121,29 @@ func ParseV2(c cid.Cid) (PieceInfo, error) {
 		CIDv2:   c,
 		RawSize: rawSize,
 	}, nil
+}
+
+const (
+	// minV2Height is the height of the smallest piece (128 padded bytes).
+	minV2Height = 2
+	// maxV2Height is the largest height go-fil-commcid sizes correctly; from
+	// 53 its uint64 size arithmetic overflows.
+	maxV2Height = 52
+)
+
+// v2Height reads the tree height from a PieceCIDv2 digest: a padding varint,
+// one height byte, then the 32-byte root. ok is false when the digest does not
+// have that shape; go-fil-commcid then reports the error.
+func v2Height(c cid.Cid) (height uint8, ok bool) {
+	decoded, err := multihash.Decode(c.Hash())
+	if err != nil {
+		return 0, false
+	}
+	_, n, err := varint.FromUvarint(decoded.Digest)
+	if err != nil || len(decoded.Digest) != n+1+32 {
+		return 0, false
+	}
+	return decoded.Digest[n], true
 }
 
 // PieceInfoFromV1 constructs a PieceInfo from a v1 piece CID and the known raw size.

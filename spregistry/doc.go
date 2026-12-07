@@ -37,7 +37,8 @@
 //     same transaction, registers a PDP product. Reads REGISTRATION_FEE
 //     from the contract unless WithValue overrides.
 //   - UpdateProviderInfo: changes the caller's display name / description.
-//   - RemoveProvider: deregisters the caller.
+//   - RemoveProvider: deregisters the caller; the caller must also be its payee.
+//   - RemoveProviderByID: deregisters a provider; the caller must be its payee.
 //   - AddPDPProduct / UpdatePDPProduct: registers or replaces the PDP
 //     product's capability set.
 //   - RemoveProduct: removes the caller's product for the given type.
