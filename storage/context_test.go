@@ -148,16 +148,16 @@ func testDataSetRef(dataSetID, clientDataSetID types.BigInt) DataSetRef {
 	return ref
 }
 
-func mustProviderContext(t *testing.T, client PDPProviderClient, opts ...ContextOption) *ProviderContext {
+func mustProviderContext(t *testing.T, client pdpProviderClient, opts ...ContextOption) *ProviderContext {
 	t.Helper()
-	c, err := NewProviderContext(testProvider(), client, mustTestSigner(t), opts...)
+	c, err := newProviderContext(testProvider(), client, mustTestSigner(t), opts...)
 	if err != nil {
 		t.Fatalf("NewProviderContext: %v", err)
 	}
 	return c
 }
 
-func mustWritableProviderContext(t *testing.T, client PDPProviderClient, opts ...ContextOption) *ProviderContext {
+func mustWritableProviderContext(t *testing.T, client pdpProviderClient, opts ...ContextOption) *ProviderContext {
 	t.Helper()
 	base := []ContextOption{
 		WithPayer(testPayer()),
@@ -167,16 +167,16 @@ func mustWritableProviderContext(t *testing.T, client PDPProviderClient, opts ..
 	return mustProviderContext(t, client, append(base, opts...)...)
 }
 
-func mustDataSetContext(t *testing.T, client PDPProviderClient, ref DataSetRef, opts ...ContextOption) *DataSetContext {
+func mustDataSetContext(t *testing.T, client pdpProviderClient, ref DataSetRef, opts ...ContextOption) *DataSetContext {
 	t.Helper()
-	c, err := NewDataSetContext(testProvider(), client, mustTestSigner(t), ref, opts...)
+	c, err := newDataSetContext(testProvider(), client, mustTestSigner(t), ref, opts...)
 	if err != nil {
 		t.Fatalf("NewDataSetContext: %v", err)
 	}
 	return c
 }
 
-func mustWritableDataSetContext(t *testing.T, client PDPProviderClient, ref DataSetRef, opts ...ContextOption) *DataSetContext {
+func mustWritableDataSetContext(t *testing.T, client pdpProviderClient, ref DataSetRef, opts ...ContextOption) *DataSetContext {
 	t.Helper()
 	base := []ContextOption{
 		WithPayer(testPayer()),
@@ -186,10 +186,10 @@ func mustWritableDataSetContext(t *testing.T, client PDPProviderClient, ref Data
 	return mustDataSetContext(t, client, ref, append(base, opts...)...)
 }
 
-func newTestContextForSelection(t *testing.T, provider Provider, factoryOpts ContextFactoryOptions, client PDPProviderClient, opts ...ContextOption) (*ProviderContext, error) {
+func newTestContextForSelection(t *testing.T, provider Provider, factoryOpts ContextFactoryOptions, client pdpProviderClient, opts ...ContextOption) (*ProviderContext, error) {
 	t.Helper()
 	opts = append(opts, WithDataSetMetadata(factoryOpts.DataSetMetadata), WithCDN(factoryOpts.WithCDN), WithLegacyPieceStorageIDLimit(factoryOpts.LegacyPieceStorageIDLimit))
-	return NewProviderContext(provider, client, mustTestSigner(t), opts...)
+	return newProviderContext(provider, client, mustTestSigner(t), opts...)
 }
 
 type fakePDPProviderClient struct {
@@ -388,7 +388,7 @@ func (f *fakePDPProviderClient) WaitForTerminateService(ctx context.Context, dat
 func TestDataSetContextConstructionAndDefensiveCopies(t *testing.T) {
 	provider := testProvider()
 	metadata := map[string]string{"job": "original"}
-	providerCtx, err := NewProviderContext(provider, &fakePDPProviderClient{}, mustTestSigner(t), WithDataSetMetadata(metadata))
+	providerCtx, err := newProviderContext(provider, &fakePDPProviderClient{}, mustTestSigner(t), WithDataSetMetadata(metadata))
 	if err != nil {
 		t.Fatalf("NewProviderContext: %v", err)
 	}
@@ -705,7 +705,7 @@ func TestProviderContextCreateDataSetRecoversOriginalZeroClientDataSetIDForSigni
 		},
 	}
 	newContext := func() *ProviderContext {
-		providerContext, err := NewProviderContext(
+		providerContext, err := newProviderContext(
 			testProvider(),
 			client,
 			storageSigner,
@@ -1233,7 +1233,7 @@ func TestContextPullRequiresEveryPieceComplete(t *testing.T) {
 func TestContextPresignWireShapesRemainStable(t *testing.T) {
 	info := mustPieceInfo(t)
 	storageSigner := mustTestSigner(t)
-	providerCtx, err := NewProviderContext(testProvider(), &fakePDPProviderClient{}, storageSigner,
+	providerCtx, err := newProviderContext(testProvider(), &fakePDPProviderClient{}, storageSigner,
 		WithPayer(testPayer()),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
@@ -1289,7 +1289,7 @@ func TestContextPresignWireShapesRemainStable(t *testing.T) {
 		t.Fatalf("AddPieces signer=%s want %s", recovered, storageSigner.EVMAddress())
 	}
 
-	dataSetCtx, err := NewDataSetContext(
+	dataSetCtx, err := newDataSetContext(
 		testProvider(),
 		&fakePDPProviderClient{},
 		storageSigner,
@@ -1328,7 +1328,7 @@ func TestContextPresignWireShapesRemainStable(t *testing.T) {
 func TestContextPresignCompactsEmptyPieceMetadata(t *testing.T) {
 	info := mustPieceInfo(t)
 	storageSigner := mustTestSigner(t)
-	providerCtx, err := NewProviderContext(
+	providerCtx, err := newProviderContext(
 		testProvider(),
 		&fakePDPProviderClient{},
 		storageSigner,
@@ -1339,7 +1339,7 @@ func TestContextPresignCompactsEmptyPieceMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewProviderContext: %v", err)
 	}
-	dataSetCtx, err := NewDataSetContext(
+	dataSetCtx, err := newDataSetContext(
 		testProvider(),
 		&fakePDPProviderClient{},
 		storageSigner,
@@ -1433,7 +1433,7 @@ func TestContextPresignChecksMessageSizeBeforeSigning(t *testing.T) {
 		{
 			name: "new data set",
 			new: func(storageSigner signer.StorageSigner) func(context.Context, []PieceInput) ([]byte, error) {
-				ctx, err := NewProviderContext(
+				ctx, err := newProviderContext(
 					testProvider(),
 					&fakePDPProviderClient{},
 					storageSigner,
@@ -1450,7 +1450,7 @@ func TestContextPresignChecksMessageSizeBeforeSigning(t *testing.T) {
 		{
 			name: "existing data set",
 			new: func(storageSigner signer.StorageSigner) func(context.Context, []PieceInput) ([]byte, error) {
-				ctx, err := NewDataSetContext(
+				ctx, err := newDataSetContext(
 					testProvider(),
 					&fakePDPProviderClient{},
 					storageSigner,
@@ -1616,28 +1616,17 @@ func TestContextStoreUploadsAndWaits(t *testing.T) {
 }
 
 func TestContextValidationErrors(t *testing.T) {
-	_, err := NewProviderContext(Provider{}, &fakePDPProviderClient{}, nil)
+	_, err := newProviderContext(Provider{}, &fakePDPProviderClient{}, nil)
 	if !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("zero provider error=%v", err)
 	}
-	var typedNil *pdp.Client
-	for _, tt := range []struct {
-		name   string
-		client PDPProviderClient
-	}{
-		{"nil client", nil},
-		{"typed-nil client", typedNil},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			providerCtx, err := NewProviderContext(testProvider(), tt.client, nil)
-			if providerCtx != nil || !errors.Is(err, ErrInvalidArgument) {
-				t.Fatalf("NewProviderContext() = (%v, %v), want nil context and ErrInvalidArgument", providerCtx, err)
-			}
-			dataSetCtx, err := NewDataSetContext(testProvider(), tt.client, nil, testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)))
-			if dataSetCtx != nil || !errors.Is(err, ErrInvalidArgument) {
-				t.Fatalf("NewDataSetContext() = (%v, %v), want nil context and ErrInvalidArgument", dataSetCtx, err)
-			}
-		})
+	providerCtx, err := NewProviderContext(testProvider(), nil, nil)
+	if providerCtx != nil || !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("NewProviderContext() = (%v, %v), want nil context and ErrInvalidArgument", providerCtx, err)
+	}
+	dataSetCtx, err := NewDataSetContext(testProvider(), nil, nil, testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)))
+	if dataSetCtx != nil || !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("NewDataSetContext() = (%v, %v), want nil context and ErrInvalidArgument", dataSetCtx, err)
 	}
 	c := mustProviderContext(t, &fakePDPProviderClient{})
 	_, err = c.CreateAndAdd(context.Background(), CreateAndAddRequest{})
@@ -1745,7 +1734,7 @@ func TestContextRejectsPieceCIDsOutsideUploadBounds(t *testing.T) {
 
 func TestNewProviderContextNormalizesTypedNilSigner(t *testing.T) {
 	var typedNil *signer.Secp256k1Signer
-	c, err := NewProviderContext(
+	c, err := newProviderContext(
 		testProvider(),
 		&fakePDPProviderClient{},
 		typedNil,

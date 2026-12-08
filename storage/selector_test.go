@@ -1561,7 +1561,7 @@ func providerIDs(contexts []StorageContext) []string {
 }
 
 func newResolvedTestContext(provider Provider, opts ContextFactoryOptions) (*ProviderContext, error) {
-	return NewProviderContext(
+	return newProviderContext(
 		provider,
 		&fakePDPProviderClient{},
 		nil,
@@ -1777,7 +1777,7 @@ func TestServiceResolverRejectsFactoryTargetMismatch(t *testing.T) {
 		WarmStorage: &fakeDataSetCatalog{fixture: fixture},
 		NewContext: func(provider Provider, _ ContextFactoryOptions) (*ProviderContext, error) {
 			provider.ID = testID(999)
-			return NewProviderContext(provider, &fakePDPProviderClient{}, nil)
+			return newProviderContext(provider, &fakePDPProviderClient{}, nil)
 		},
 	})
 	if err != nil {

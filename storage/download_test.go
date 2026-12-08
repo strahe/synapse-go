@@ -40,11 +40,11 @@ func TestContextDownload_UsesPDPProviderClientAndValidatesPiece(t *testing.T) {
 			return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
 		},
 	}
-	providerCtx, err := NewProviderContext(testProvider(), fake, mustTestSigner(t))
+	providerCtx, err := newProviderContext(testProvider(), fake, mustTestSigner(t))
 	if err != nil {
 		t.Fatalf("NewProviderContext: %v", err)
 	}
-	dataSetCtx, err := NewDataSetContext(testProvider(), fake, mustTestSigner(t), testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)))
+	dataSetCtx, err := newDataSetContext(testProvider(), fake, mustTestSigner(t), testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)))
 	if err != nil {
 		t.Fatalf("NewDataSetContext: %v", err)
 	}
@@ -109,7 +109,7 @@ func TestContextDownload_EnforcesPieceCIDV2RawSize(t *testing.T) {
 					}),
 				)
 			}
-			ctx, err := NewProviderContext(testProvider(), fake, mustTestSigner(t), options...)
+			ctx, err := newProviderContext(testProvider(), fake, mustTestSigner(t), options...)
 			if err != nil {
 				t.Fatalf("NewProviderContext: %v", err)
 			}
@@ -145,7 +145,7 @@ func TestContextDownload_RejectsOversizedDeclaredLength(t *testing.T) {
 			return body, int64(info.RawSize) + 1, nil
 		},
 	}
-	ctx, err := NewProviderContext(testProvider(), fake, mustTestSigner(t))
+	ctx, err := newProviderContext(testProvider(), fake, mustTestSigner(t))
 	if err != nil {
 		t.Fatalf("NewProviderContext: %v", err)
 	}
@@ -173,7 +173,7 @@ func TestContextDownload_RejectsNilProviderBody(t *testing.T) {
 			return nil, int64(info.RawSize) + 1, nil
 		},
 	}
-	ctx, err := NewProviderContext(testProvider(), fake, mustTestSigner(t))
+	ctx, err := newProviderContext(testProvider(), fake, mustTestSigner(t))
 	if err != nil {
 		t.Fatalf("NewProviderContext: %v", err)
 	}
@@ -199,7 +199,7 @@ func TestContextDownload_TruncatedStreamStillFailsIntegrityValidation(t *testing
 			return io.NopCloser(bytes.NewReader(truncated)), -1, nil
 		},
 	}
-	ctx, err := NewProviderContext(testProvider(), fake, mustTestSigner(t))
+	ctx, err := newProviderContext(testProvider(), fake, mustTestSigner(t))
 	if err != nil {
 		t.Fatalf("NewProviderContext: %v", err)
 	}
@@ -237,7 +237,7 @@ func TestContextDownload_ValidationFailureSurfacesAtEOF(t *testing.T) {
 			return io.NopCloser(bytes.NewReader(bad)), int64(len(bad)), nil
 		},
 	}
-	ctx, err := NewProviderContext(testProvider(), fake, mustTestSigner(t))
+	ctx, err := newProviderContext(testProvider(), fake, mustTestSigner(t))
 	if err != nil {
 		t.Fatalf("NewContext: %v", err)
 	}
@@ -290,7 +290,7 @@ func TestContextDownload_WithCDNUsesRetrieverFirst(t *testing.T) {
 			return nil, 0, nil
 		},
 	}
-	ctx, err := NewProviderContext(testProvider(), fake, mustTestSigner(t),
+	ctx, err := newProviderContext(testProvider(), fake, mustTestSigner(t),
 		WithCDN(true),
 		WithCDNRetriever(cdn),
 	)
@@ -342,7 +342,7 @@ func TestContextDownload_WithCDNFallbacksToPDPOnRetrieverError(t *testing.T) {
 			return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
 		},
 	}
-	ctx, err := NewProviderContext(testProvider(), fake, mustTestSigner(t),
+	ctx, err := newProviderContext(testProvider(), fake, mustTestSigner(t),
 		WithCDN(true),
 		WithCDNRetriever(cdn),
 	)
@@ -446,7 +446,7 @@ func TestContextDownload_WithCDNFalseSkipsRetriever(t *testing.T) {
 			return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
 		},
 	}
-	ctx, err := NewProviderContext(testProvider(), fake, mustTestSigner(t),
+	ctx, err := newProviderContext(testProvider(), fake, mustTestSigner(t),
 		WithCDN(false),
 		WithCDNRetriever(cdn),
 	)
@@ -636,7 +636,7 @@ func TestContextDownload_RejectsPieceCIDv1(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CalculateFromBytes: %v", err)
 	}
-	ctx, err := NewProviderContext(testProvider(), &fakePDPProviderClient{}, mustTestSigner(t))
+	ctx, err := newProviderContext(testProvider(), &fakePDPProviderClient{}, mustTestSigner(t))
 	if err != nil {
 		t.Fatalf("NewContext: %v", err)
 	}
@@ -697,7 +697,7 @@ func TestContextDownload_RejectsNonPieceCID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cid.Parse: %v", err)
 	}
-	ctx, err := NewProviderContext(testProvider(), &fakePDPProviderClient{}, mustTestSigner(t))
+	ctx, err := newProviderContext(testProvider(), &fakePDPProviderClient{}, mustTestSigner(t))
 	if err != nil {
 		t.Fatalf("NewContext: %v", err)
 	}
@@ -1249,7 +1249,7 @@ func TestManagerDownload_DataSetID(t *testing.T) {
 					if opts.WithCDN {
 						t.Fatal("provider fallback must not retry CDN")
 					}
-					return NewProviderContext(provider, &fakePDPProviderClient{downloadPieceFn: func(context.Context, cid.Cid) (io.ReadCloser, int64, error) {
+					return newProviderContext(provider, &fakePDPProviderClient{downloadPieceFn: func(context.Context, cid.Cid) (io.ReadCloser, int64, error) {
 						pdpCalls++
 						return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
 					}}, nil, WithPayer(testPayer()))

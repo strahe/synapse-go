@@ -68,7 +68,7 @@ func mustPieceStatusContext(t *testing.T, pdp *fakePDPReader, cfg PDPConfigReade
 		WithPDPConfigReader(cfg),
 	}
 	options = append(options, opts...)
-	c, err := NewDataSetContext(testProvider(), &fakePDPProviderClient{}, mustTestSigner(t), testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)), options...)
+	c, err := newDataSetContext(testProvider(), &fakePDPProviderClient{}, mustTestSigner(t), testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)), options...)
 	if err != nil {
 		t.Fatalf("NewContext: %v", err)
 	}
@@ -130,7 +130,7 @@ func TestContext_GetScheduledRemovals(t *testing.T) {
 }
 
 func TestContext_GetScheduledRemovals_NotConfigured(t *testing.T) {
-	c, err := NewDataSetContext(testProvider(), &fakePDPProviderClient{}, mustTestSigner(t), testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)),
+	c, err := newDataSetContext(testProvider(), &fakePDPProviderClient{}, mustTestSigner(t), testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)),
 		WithPayer(testPayer()),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),

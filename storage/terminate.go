@@ -59,7 +59,7 @@ type terminationTarget struct {
 	dataSetID   types.BigInt
 	providerID  types.BigInt
 	direct      bool
-	client      PDPProviderClient
+	client      pdpProviderClient
 	extraData   []byte
 	terminator  FWSSTerminator
 	reader      FWSSDataSetReader
@@ -250,7 +250,7 @@ func (c *DataSetContext) prepareTermination(ctx context.Context, opts *Terminate
 	return target, err
 }
 
-func (s *Service) terminationProviderClient(ctx context.Context, providerID types.BigInt) (PDPProviderClient, error) {
+func (s *Service) terminationProviderClient(ctx context.Context, providerID types.BigInt) (pdpProviderClient, error) {
 	if s.providers == nil {
 		return nil, fmt.Errorf("%w: no ProviderResolver configured", ErrUninitialized)
 	}

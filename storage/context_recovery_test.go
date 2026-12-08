@@ -45,7 +45,7 @@ func TestProviderContextSubmitCreateAndAddUsesRequestedClientDataSetIDInBothSign
 			}, nil
 		},
 	}
-	ctx, err := NewProviderContext(
+	ctx, err := newProviderContext(
 		testProvider(),
 		client,
 		storageSigner,

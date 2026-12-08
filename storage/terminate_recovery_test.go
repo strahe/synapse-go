@@ -21,9 +21,9 @@ import (
 	"github.com/strahe/synapse-go/warmstorage"
 )
 
-func terminationRecoveryContext(t *testing.T, client PDPProviderClient, opts ...ContextOption) *DataSetContext {
+func terminationRecoveryContext(t *testing.T, client pdpProviderClient, opts ...ContextOption) *DataSetContext {
 	t.Helper()
-	c, err := NewDataSetContext(testProvider(), client, nil, testDataSetRef(types.NewBigInt(7), types.BigInt{}), opts...)
+	c, err := newDataSetContext(testProvider(), client, nil, testDataSetRef(types.NewBigInt(7), types.BigInt{}), opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
