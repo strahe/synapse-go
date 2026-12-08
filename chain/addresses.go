@@ -48,7 +48,7 @@ var knownAddresses = [chainCount]ContractAddresses{
 // consumers should resolve current dependent addresses from FWSS. It returns a
 // zero-value struct for chains without known addresses.
 func (c Chain) Addresses() ContractAddresses {
-	if c < chainCount {
+	if c.known() {
 		return knownAddresses[c]
 	}
 	return ContractAddresses{}

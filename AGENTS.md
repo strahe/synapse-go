@@ -15,7 +15,7 @@ Most callers start from the root client. `synapse.New` connects to the chain, re
 A package imports only from lower-numbered layers, never from its own layer or a higher one:
 
 1. `chain`, `signer`, `piece`
-2. `types`
+2. `types`, `signer/bls`
 3. `payments`, `warmstorage`, `spregistry`, `sessionkey`, `filbeam`, `pdp`
 4. `costs`
 5. `storage`

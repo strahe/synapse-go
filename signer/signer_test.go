@@ -1,6 +1,7 @@
 package signer
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"encoding/hex"
@@ -15,7 +16,6 @@ import (
 	"github.com/filecoin-project/go-address"
 	"github.com/filecoin-project/go-state-types/crypto"
 	blake2b "github.com/minio/blake2b-simd"
-	blst "github.com/supranational/blst/bindings/go"
 )
 
 func makeTestLotusExport(t *testing.T, keyType string, raw []byte) string {
@@ -274,94 +274,6 @@ func TestSecp256k1Signer_InvalidInputs(t *testing.T) {
 	}
 }
 
-func TestBLSSigner_Sign(t *testing.T) {
-	var ikm [32]byte
-	copy(ikm[:], []byte("test-bls-key-seed-for-unit-test!"))
-
-	sk := blst.KeyGen(ikm[:])
-	if sk == nil {
-		t.Fatal("failed to generate BLS key")
-	}
-	raw := sk.Serialize()
-
-	s, err := NewBLSSigner(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if s.FilecoinAddress().Protocol() != address.BLS {
-		t.Errorf("expected BLS address, got protocol %d", s.FilecoinAddress().Protocol())
-	}
-
-	msg := []byte("test message")
-	sig, err := s.Sign(msg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sig.Type != crypto.SigTypeBLS {
-		t.Errorf("signature type = %d, want %d", sig.Type, crypto.SigTypeBLS)
-	}
-	if len(sig.Data) != 96 { // compressed G2 point
-		t.Errorf("signature length = %d, want 96", len(sig.Data))
-	}
-}
-
-func TestBLSSigner_SignatureVerify(t *testing.T) {
-	var ikm [32]byte
-	copy(ikm[:], []byte("test-bls-key-seed-for-unit-test!"))
-	sk := blst.KeyGen(ikm[:])
-	raw := sk.Serialize()
-
-	s, err := NewBLSSigner(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	msg := []byte("verify this BLS message")
-	sig, err := s.Sign(msg)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Verify the signature using blst
-	pk := new(blst.P1Affine).From(sk)
-	sigPoint := new(blst.P2Affine).Uncompress(sig.Data)
-	if sigPoint == nil {
-		t.Fatal("failed to uncompress BLS signature")
-	}
-	if !sigPoint.Verify(true, pk, false, msg, []byte(blsDST)) {
-		t.Error("BLS signature verification failed")
-	}
-
-	// Verify with wrong message should fail
-	if sigPoint.Verify(true, pk, false, []byte("wrong message"), []byte(blsDST)) {
-		t.Error("BLS signature should not verify with wrong message")
-	}
-}
-
-func TestBLSSigner_NotEVM(t *testing.T) {
-	var ikm [32]byte
-	copy(ikm[:], []byte("test-bls-key-seed-for-unit-test!"))
-	sk := blst.KeyGen(ikm[:])
-	raw := sk.Serialize()
-
-	s, err := NewBLSSigner(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	_, ok := AsEVM(s)
-	if ok {
-		t.Error("BLS signer should not satisfy EVMSigner")
-	}
-}
-
-func TestBLSSigner_InvalidKey(t *testing.T) {
-	if _, err := NewBLSSigner([]byte("too-short")); err == nil {
-		t.Error("expected error for invalid BLS key")
-	}
-}
-
 func TestFromLotusExport_Secp256k1(t *testing.T) {
 	key, err := ethcrypto.GenerateKey()
 	if err != nil {
@@ -389,49 +301,14 @@ func TestFromLotusExport_Secp256k1(t *testing.T) {
 	}
 }
 
-func TestFromLotusExport_BLS(t *testing.T) {
-	var ikm [32]byte
-	copy(ikm[:], []byte("test-bls-key-seed-for-unit-test!"))
-	sk := blst.KeyGen(ikm[:])
-	raw := sk.Serialize() // big-endian (blst native)
-
-	// Simulate Lotus export: little-endian byte order
-	lotusBytes := make([]byte, len(raw))
-	for i, b := range raw {
-		lotusBytes[len(lotusBytes)-1-i] = b
-	}
-
-	exported := makeTestLotusExport(t, "bls", lotusBytes)
-	s, err := FromLotusExport(exported)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if s.FilecoinAddress().Protocol() != address.BLS {
-		t.Error("expected BLS signer")
-	}
-
-	_, ok := AsEVM(s)
-	if ok {
-		t.Error("BLS signer should not satisfy EVMSigner")
-	}
-
-	// The derived address should match what we'd get from the original key
-	directSigner, err := NewBLSSigner(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s.FilecoinAddress() != directSigner.FilecoinAddress() {
-		t.Errorf("Lotus import address = %s, direct address = %s; should match",
-			s.FilecoinAddress(), directSigner.FilecoinAddress())
-	}
-}
-
 func TestFromLotusExport_UnsupportedType(t *testing.T) {
-	exported := makeTestLotusExport(t, "ed25519", []byte("dummy"))
-	_, err := FromLotusExport(exported)
-	if err == nil {
-		t.Error("expected error for unsupported key type")
+	// The bytes are a valid BLS key, so only the key type can reject them.
+	key := bytes.Repeat([]byte{1}, 32)
+	for _, keyType := range []string{"ed25519", "bls"} {
+		exported := makeTestLotusExport(t, keyType, key)
+		if _, err := FromLotusExport(exported); err == nil {
+			t.Errorf("expected error for %s key type", keyType)
+		}
 	}
 }
 

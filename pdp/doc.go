@@ -48,17 +48,16 @@
 // legacy data sets also have an 80-piece limit, MaxLegacyAddPiecesBatchSize.
 // Configure WithLegacyPieceStorageIDLimit with the chain's first compact data
 // set ID; zero (the standalone default) skips the legacy count check. New and
-// compact data sets have no fixed piece-count limit. MaxAddPiecesBatchSize is
-// deprecated and no longer enforced. Use EstimateAddPiecesMessageSize when
-// constructing a batch; these methods do not split oversized requests.
+// compact data sets have no fixed piece-count limit. Use
+// EstimateAddPiecesMessageSize when constructing a batch; these methods do not
+// split oversized requests.
 //
 // # Deletion requests
 //
 // SchedulePieceDeletions has no fixed piece-count limit. Contract, gas, and
 // transaction-size limits still apply. Each request is sent once and is not
-// split or retried. MaxDeletePiecesBatchSize is deprecated and unused by SDK
-// validation. Piece IDs must be unique and within 0..math.MaxInt64; callers
-// provide extraData signed for the complete ordered batch.
+// split or retried. Piece IDs must be unique and within 0..math.MaxInt64;
+// callers provide extraData signed for the complete ordered batch.
 //
 // # Status URLs
 //

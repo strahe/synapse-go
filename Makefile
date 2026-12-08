@@ -3,7 +3,7 @@
 INTEGRATION_PKGS := ./costs ./payments ./sessionkey ./spregistry ./storage ./tests/integration ./warmstorage
 INTEGRATION_READONLY_PKGS := ./costs ./spregistry ./warmstorage
 INTEGRATION_FAST_RUN := ^TestIntegration$$/(Costs|Payments|Upload|Download|ClientSmoke|StorageManagerSurface|ContextInspection|WarmStorageInspection|StorageLifecycle)$$
-PUBLIC_PKGS := . ./chain ./signer ./piece ./types ./payments ./warmstorage ./spregistry ./sessionkey ./filbeam ./pdp ./costs ./storage
+PUBLIC_PKGS := . ./chain ./signer ./signer/bls ./piece ./types ./payments ./warmstorage ./spregistry ./sessionkey ./filbeam ./pdp ./costs ./storage
 
 # Default target
 all: check

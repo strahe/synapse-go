@@ -826,36 +826,34 @@ func TestNew_LoggerViaOptions(t *testing.T) {
 	}
 }
 
-// TestNew_ChainZeroValueIsMainnet guards the documented contract that an
-// omitted Options.Chain (zero value) is equivalent to chain.Mainnet. A
-// future refactor that starts treating zero as "unset/invalid" would break
-// this and should be caught here.
-func TestNew_ChainZeroValueIsMainnet(t *testing.T) {
+func TestNew_ExplicitAddressesWithoutChain(t *testing.T) {
+	token := common.HexToAddress("0x1001")
+	operator := common.HexToAddress("0x1002")
 	svc, err := New(Options{
-		WarmStorage: &mockWS{},
-		Payments:    &mockPay{},
-		Caller:      &mockCaller{},
+		USDFCTokenAddress:  token,
+		WarmStorageAddress: operator,
+		WarmStorage:        &mockWS{},
+		Payments:           &mockPay{},
+		Caller:             &mockCaller{},
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	mainnetAddrs := chain.Mainnet.Addresses()
-	if svc.fwss != mainnetAddrs.FWSS {
-		t.Errorf("expected mainnet FWSS address for zero-value Chain, got %s", svc.fwss)
+	if svc.usdfc != token || svc.fwss != operator {
+		t.Errorf("usdfc = %s, fwss = %s; want %s, %s", svc.usdfc, svc.fwss, token, operator)
 	}
 }
 
 func TestNew_UnsupportedChain(t *testing.T) {
-	_, err := New(Options{
-		Chain:       chain.Chain(255),
-		WarmStorage: &mockWS{},
-		Payments:    &mockPay{},
-		Caller:      &mockCaller{},
-	})
-	if err == nil {
-		t.Fatal("expected error for unsupported chain")
-	}
-	if !errors.Is(err, chain.ErrUnknownChain) {
-		t.Fatalf("expected wrapped ErrUnknownChain, got %v", err)
+	for _, c := range []chain.Chain{0, 255} {
+		_, err := New(Options{
+			Chain:       c,
+			WarmStorage: &mockWS{},
+			Payments:    &mockPay{},
+			Caller:      &mockCaller{},
+		})
+		if !errors.Is(err, chain.ErrUnknownChain) {
+			t.Errorf("New with %v: expected wrapped ErrUnknownChain, got %v", c, err)
+		}
 	}
 }

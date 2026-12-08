@@ -8,7 +8,7 @@ var defaultRPCURLs = [chainCount]string{
 // DefaultRPCURL returns the default public RPC endpoint for this chain.
 // Returns an empty string for chains without a known RPC URL.
 func (c Chain) DefaultRPCURL() string {
-	if c < chainCount {
+	if c.known() {
 		return defaultRPCURLs[c]
 	}
 	return ""

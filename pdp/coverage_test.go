@@ -135,17 +135,17 @@ func TestHTTPError_WithoutBody(t *testing.T) {
 	}
 }
 
-func TestHTTPError_RedactedURL(t *testing.T) {
+func TestHTTPError_URLIsRedacted(t *testing.T) {
 	req, err := http.NewRequest(http.MethodGet, "https://user:secret@example.com/piece?token=private&part=1", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	he := newHTTPError(req, &http.Response{StatusCode: http.StatusUnauthorized, Header: make(http.Header)}, nil)
-	if got := he.RedactedURL(); strings.Contains(got, "secret") || strings.Contains(got, "private") {
-		t.Fatalf("RedactedURL leaked credentials: %q", got)
+	if strings.Contains(he.URL, "secret") || strings.Contains(he.URL, "private") {
+		t.Fatalf("URL leaked credentials: %q", he.URL)
 	}
-	if !strings.Contains(he.RedactedURL(), "part=1") {
-		t.Fatalf("RedactedURL removed non-sensitive query value: %q", he.RedactedURL())
+	if !strings.Contains(he.URL, "part=1") {
+		t.Fatalf("URL lost non-sensitive query value: %q", he.URL)
 	}
 }
 

@@ -9,14 +9,14 @@ import (
 // ErrUnknownChain is returned when an unrecognized chain or chain ID is used.
 var ErrUnknownChain = errors.New("chain: unknown chain")
 
-// Chain identifies a Filecoin network.
+// Chain identifies a Filecoin network. The zero value is not a valid chain.
 type Chain uint8
 
 const (
-	// Mainnet is the Filecoin production network (chain ID 314).
-	Mainnet Chain = iota
 	// Calibration is the Filecoin test network (chain ID 314159).
-	Calibration
+	Calibration Chain = iota + 1
+	// Mainnet is the Filecoin production network (chain ID 314).
+	Mainnet
 
 	chainCount // sentinel for array sizing; unexported
 )
@@ -31,9 +31,13 @@ var chainNames = [chainCount]string{
 	Calibration: "calibration",
 }
 
+func (c Chain) known() bool {
+	return c != 0 && c < chainCount
+}
+
 // ChainID returns the EIP-155 chain ID for this chain.
 func (c Chain) ChainID() int64 {
-	if c < chainCount {
+	if c.known() {
 		return chainIDs[c]
 	}
 	return 0
@@ -59,7 +63,7 @@ func (c Chain) LegacyPieceStorageIDLimit() uint64 {
 
 // String returns the human-readable network name.
 func (c Chain) String() string {
-	if c < chainCount {
+	if c.known() {
 		return chainNames[c]
 	}
 	return fmt.Sprintf("chain(%d)", c)
@@ -67,9 +71,9 @@ func (c Chain) String() string {
 
 // FromID returns the Chain for the given EIP-155 chain ID.
 func FromID(id int64) (Chain, error) {
-	for i := range chainCount {
-		if chainIDs[i] == id {
-			return i, nil
+	for c := Chain(1); c < chainCount; c++ {
+		if chainIDs[c] == id {
+			return c, nil
 		}
 	}
 	return 0, fmt.Errorf("%w: chain ID %d", ErrUnknownChain, id)

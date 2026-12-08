@@ -29,6 +29,7 @@ type Secp256k1Signer struct {
 }
 
 var (
+	_ Signer        = (*Secp256k1Signer)(nil)
 	_ EVMSigner     = (*Secp256k1Signer)(nil)
 	_ StorageSigner = (*Secp256k1Signer)(nil)
 )

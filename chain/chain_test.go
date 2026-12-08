@@ -85,6 +85,29 @@ func TestFromID_Unknown(t *testing.T) {
 	}
 }
 
+// Callers persist Chain as a number, so the values must not change.
+func TestChainValuesAreStable(t *testing.T) {
+	if Calibration != 1 || Mainnet != 2 {
+		t.Errorf("Calibration = %d, Mainnet = %d; want 1, 2", Calibration, Mainnet)
+	}
+}
+
+func TestZeroChainIsUnknown(t *testing.T) {
+	var c Chain
+	if got := c.String(); got != "chain(0)" {
+		t.Errorf("String() = %q, want %q", got, "chain(0)")
+	}
+	if got := c.ChainID(); got != 0 {
+		t.Errorf("ChainID() = %d, want 0", got)
+	}
+	if c.Addresses() != (ContractAddresses{}) {
+		t.Error("Addresses() should be empty")
+	}
+	if got, err := FromID(0); !errors.Is(err, ErrUnknownChain) {
+		t.Errorf("FromID(0) = %v, %v; want ErrUnknownChain", got, err)
+	}
+}
+
 func TestFromID_RoundTrip(t *testing.T) {
 	for _, c := range []Chain{Mainnet, Calibration} {
 		got, err := FromID(c.ChainID())

@@ -62,7 +62,8 @@ so concurrent uploads can share a transaction; see
 | `spregistry` | Storage provider registry discovery and provider/product management |
 | `sessionkey` | Delegated session key authorization for FWSS EIP-712 operations |
 | `chain` | Filecoin chain IDs, contract addresses, epochs, and token units |
-| `signer` | Secp256k1 and BLS signing abstractions |
+| `signer` | Signing interfaces and the secp256k1 signer |
+| `signer/bls` | BLS signer for native Filecoin messages; requires cgo |
 | `piece` | PieceCID v1/v2 calculation, parsing, and validation |
 | `filbeam` | FilBeam egress quota, usage stats, and CDN retrieval for FWSS datasets |
 | `pdp` | Low-level Curio-compatible PDP provider HTTP client |

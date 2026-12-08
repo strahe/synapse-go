@@ -20,21 +20,11 @@ import (
 )
 
 const (
-	// MaxAddPiecesBatchSize is the former temporary piece-count limit.
-	//
-	// Deprecated: use MaxLegacyAddPiecesBatchSize for legacy data sets and
-	// MaxAddPiecesMessageSize for all requests.
-	MaxAddPiecesBatchSize = 40
 	// MaxLegacyAddPiecesBatchSize is the piece-count limit for legacy data sets.
 	MaxLegacyAddPiecesBatchSize = 80
 	// MaxAddPiecesMessageSize is the maximum encoded PDPVerifier.addPieces
 	// calldata size accepted by the Filecoin message path.
 	MaxAddPiecesMessageSize = 64*1024 - 288
-	// MaxDeletePiecesBatchSize is the former deletion request count limit.
-	//
-	// Deprecated: deletion requests have no fixed count limit. Contract and
-	// transaction limits still apply.
-	MaxDeletePiecesBatchSize = 35
 )
 
 // AddPieceInput mirrors one entry of the pieces array for

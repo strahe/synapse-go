@@ -40,6 +40,9 @@ jobs:
       - name: Build
         run: go build ./...
 
+      - name: Build without cgo
+        run: CGO_ENABLED=0 go build ./...
+
       - name: Vet
         run: go vet -tags=integration ./...
 

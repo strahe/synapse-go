@@ -19,12 +19,10 @@ type Signer interface {
 	Sign(msg []byte) (*crypto.Signature, error)
 }
 
-// EVMSigner extends Signer with Ethereum/FEVM transaction signing. External
-// transaction signers can implement it for standalone services. The built-in
-// implementation supports secp256k1 keys.
+// EVMSigner signs Ethereum/FEVM transactions. External transaction signers can
+// implement it for standalone services. The built-in implementation supports
+// secp256k1 keys.
 type EVMSigner interface {
-	Signer
-
 	// EVMAddress returns the Ethereum address derived from this key.
 	EVMAddress() common.Address
 

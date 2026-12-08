@@ -125,13 +125,6 @@ func parseRetryAfter(v string) time.Duration {
 	return 0
 }
 
-// RedactedURL returns the log-safe URL stored in e.URL. Retained for
-// backwards compatibility; new code can simply read e.URL directly as it
-// is always pre-redacted.
-func (e *HTTPError) RedactedURL() string {
-	return e.URL
-}
-
 // Error implements the error interface using the pre-redacted URL.
 func (e *HTTPError) Error() string {
 	if e.Body == "" {

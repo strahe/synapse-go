@@ -8,8 +8,6 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
 	ethcrypto "github.com/ethereum/go-ethereum/crypto"
-	"github.com/filecoin-project/go-address"
-	"github.com/filecoin-project/go-state-types/crypto"
 )
 
 // stubEVMSigner satisfies EVMSigner but not HashSigner.
@@ -69,9 +67,7 @@ func (d *hashSignerDecorator) SignHash(hash []byte) ([]byte, error) {
 	return d.delegate.SignHash(hash)
 }
 
-func (w *wrappedEVMSigner) FilecoinAddress() address.Address           { return w.inner.FilecoinAddress() }
-func (w *wrappedEVMSigner) Sign(msg []byte) (*crypto.Signature, error) { return w.inner.Sign(msg) }
-func (w *wrappedEVMSigner) EVMAddress() common.Address                 { return w.inner.EVMAddress() }
+func (w *wrappedEVMSigner) EVMAddress() common.Address { return w.inner.EVMAddress() }
 
 func (w *wrappedEVMSigner) Transactor(chainID *big.Int) (*bind.TransactOpts, error) {
 	return w.inner.Transactor(chainID)
