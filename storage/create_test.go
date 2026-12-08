@@ -53,7 +53,7 @@ func testProviderContextWithID(t *testing.T, id types.BigInt, identity ContextId
 	t.Helper()
 	provider := testProvider()
 	provider.ID = id
-	ctx, err := NewProviderContext(
+	ctx, err := newProviderContext(
 		provider,
 		&fakePDPProviderClient{},
 		mustTestSigner(t),

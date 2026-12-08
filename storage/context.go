@@ -63,9 +63,8 @@ const (
 	secp256k1SignatureSize = 65
 )
 
-// PDPProviderClient is the provider HTTP API surface required by storage contexts.
-// The root Client supplies [pdp.Client].
-type PDPProviderClient interface {
+// pdpProviderClient is the provider HTTP API surface required by storage contexts.
+type pdpProviderClient interface {
 	UploadPieceStreaming(context.Context, io.Reader, pdp.UploadPieceStreamingOptions) (*pdp.UploadStreamingResult, error)
 	DownloadPiece(context.Context, cid.Cid) (io.ReadCloser, int64, error)
 	WaitForPieceParked(context.Context, cid.Cid, time.Duration) error
@@ -119,7 +118,7 @@ type contextCore struct {
 	legacyPieceStorageIDLimit    uint64
 	legacyPieceStorageIDLimitSet bool
 	provider                     Provider
-	client                       PDPProviderClient
+	client                       pdpProviderClient
 	signer                       signer.StorageSigner
 	payer                        common.Address
 	chainID                      types.ChainID
@@ -154,13 +153,17 @@ type contextCore struct {
 
 // NewProviderContext creates an immutable context for the given provider and
 // PDP client. CreateAndAdd creates a data set; Pull stages pieces for Commit.
-// provider.ID and provider.ServiceURL are validated here; client must not be nil
-// or typed-nil. storageSigner may be nil or typed-nil; signing prerequisites
+// provider.ID and provider.ServiceURL are validated here; client must not be
+// nil. storageSigner may be nil or typed-nil; signing prerequisites
 // (such as a non-nil signer plus
 // chain/payer/record-keeper options) are validated by the write paths that need
 // them, e.g. PresignForCommit. [WithPayer] configures the payer independently
 // from storageSigner.
-func NewProviderContext(provider Provider, client PDPProviderClient, storageSigner signer.StorageSigner, opts ...ContextOption) (*ProviderContext, error) {
+func NewProviderContext(provider Provider, client *pdp.Client, storageSigner signer.StorageSigner, opts ...ContextOption) (*ProviderContext, error) {
+	return newProviderContext(provider, client, storageSigner, opts...)
+}
+
+func newProviderContext(provider Provider, client pdpProviderClient, storageSigner signer.StorageSigner, opts ...ContextOption) (*ProviderContext, error) {
 	client = ifaceutil.NormalizeNil(client)
 	if provider.ID.IsZero() {
 		return nil, fmt.Errorf("storage.NewProviderContext: %w: zero provider ID", ErrInvalidArgument)
@@ -212,8 +215,12 @@ func (c *DataSetContext) legacyPieceStorageLimit() uint64 { return c.core.legacy
 // NewDataSetContext creates an immutable context bound to ref. storageSigner
 // and [WithPayer] have the same independent signer and payer semantics as
 // [NewProviderContext].
-func NewDataSetContext(provider Provider, client PDPProviderClient, storageSigner signer.StorageSigner, ref DataSetRef, opts ...ContextOption) (*DataSetContext, error) {
-	providerCtx, err := NewProviderContext(provider, client, storageSigner, opts...)
+func NewDataSetContext(provider Provider, client *pdp.Client, storageSigner signer.StorageSigner, ref DataSetRef, opts ...ContextOption) (*DataSetContext, error) {
+	return newDataSetContext(provider, client, storageSigner, ref, opts...)
+}
+
+func newDataSetContext(provider Provider, client pdpProviderClient, storageSigner signer.StorageSigner, ref DataSetRef, opts ...ContextOption) (*DataSetContext, error) {
+	providerCtx, err := newProviderContext(provider, client, storageSigner, opts...)
 	if err != nil {
 		return nil, err
 	}

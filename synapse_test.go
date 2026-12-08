@@ -75,8 +75,8 @@ func (fn roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) 
 	return fn(req)
 }
 
-type pullConcurrencyProviderClient struct {
-	storage.PDPProviderClient
+type pullConcurrencyProvider struct {
+	t        *testing.T
 	pieceCID cid.Cid
 	started  chan<- []byte
 	release  <-chan struct{}
@@ -84,19 +84,59 @@ type pullConcurrencyProviderClient struct {
 	peak     atomic.Int32
 }
 
-func (p *pullConcurrencyProviderClient) UploadPieceStreaming(_ context.Context, r io.Reader, _ pdp.UploadPieceStreamingOptions) (*pdp.UploadStreamingResult, error) {
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return nil, err
+func (p *pullConcurrencyProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	const uploadPath = "/pdp/piece/uploads/pull-concurrency"
+	switch {
+	case r.Method == http.MethodPost && r.URL.Path == "/pdp/piece/uploads":
+		w.Header().Set("Location", uploadPath)
+		w.WriteHeader(http.StatusCreated)
+	case r.Method == http.MethodPut && r.URL.Path == uploadPath:
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			p.t.Errorf("read upload: %v", err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	case r.Method == http.MethodPost && r.URL.Path == uploadPath:
+		w.WriteHeader(http.StatusOK)
+	case r.Method == http.MethodGet && r.URL.Path == "/pdp/piece":
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := fmt.Fprintf(w, `{"pieceCid":%q}`, p.pieceCID.String()); err != nil {
+			p.t.Errorf("write find-piece response: %v", err)
+		}
+	case r.Method == http.MethodPost && r.URL.Path == "/pdp/piece/pull":
+		p.servePull(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/pdp/data-sets/create-and-add":
+		http.Error(w, "commit unavailable in pull concurrency fixture", http.StatusBadRequest)
+	default:
+		p.t.Errorf("unexpected provider request: %s %s", r.Method, r.URL.Path)
+		http.Error(w, "unexpected provider request", http.StatusBadRequest)
 	}
-	return &pdp.UploadStreamingResult{PieceCID: p.pieceCID, Size: int64(len(data))}, nil
 }
 
-func (p *pullConcurrencyProviderClient) WaitForPieceParked(context.Context, cid.Cid, time.Duration) error {
-	return nil
+func (p *pullConcurrencyProvider) servePull(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		p.t.Errorf("read pull request: %v", err)
+		http.Error(w, "unreadable pull request", http.StatusBadRequest)
+		return
+	}
+	var req struct {
+		ExtraData hexutil.Bytes `json:"extraData"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		p.t.Errorf("decode pull request: %v", err)
+		http.Error(w, "malformed pull request", http.StatusBadRequest)
+		return
+	}
+	if !p.holdPull(r.Context(), req.ExtraData) {
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if _, err := fmt.Fprintf(w, `{"status":"complete","pieces":[{"pieceCid":%q,"status":"complete"}]}`, p.pieceCID.String()); err != nil {
+		p.t.Errorf("write pull response: %v", err)
+	}
 }
 
-func (p *pullConcurrencyProviderClient) WaitForPullComplete(ctx context.Context, req pdp.PullRequest, _ time.Duration, _ func(*pdp.PullResult)) (*pdp.PullResult, error) {
+func (p *pullConcurrencyProvider) holdPull(ctx context.Context, extraData []byte) bool {
 	active := p.active.Add(1)
 	defer p.active.Add(-1)
 	for previous := p.peak.Load(); active > previous; previous = p.peak.Load() {
@@ -104,25 +144,31 @@ func (p *pullConcurrencyProviderClient) WaitForPullComplete(ctx context.Context,
 			break
 		}
 	}
-	p.started <- append([]byte(nil), req.ExtraData...)
+	p.started <- extraData
 	select {
 	case <-p.release:
-		return &pdp.PullResult{
-			Status: "complete",
-			Pieces: []pdp.PullPieceStatus{{PieceCID: p.pieceCID.String(), Status: "complete"}},
-		}, nil
+		return true
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return false
 	}
-}
-
-func (p *pullConcurrencyProviderClient) CreateDataSetAndAddPieces(context.Context, common.Address, []pdp.AddPieceInput, []byte) (*pdp.CreateDataSetResult, error) {
-	return nil, errors.New("commit unavailable in pull concurrency fixture")
 }
 
 func TestNewUploadPullConcurrencyReachesStorage(t *testing.T) {
 	for _, limit := range []int{0, 1, 2} {
 		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+			data := bytes.Repeat([]byte("upload"), 128)
+			info, err := piece.CalculateFromBytes(data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			started, release := make(chan []byte, 5), make(chan struct{}, 5)
+			provider := &pullConcurrencyProvider{t: t, pieceCID: info.CIDv2, started: started, release: release}
+			providerServer := httptest.NewServer(provider)
+			defer providerServer.Close()
+			providerClient, err := pdp.New(providerServer.URL, pdp.WithHTTPClient(providerServer.Client()), pdp.WithMaxRetries(0))
+			if err != nil {
+				t.Fatalf("pdp.New: %v", err)
+			}
 			srv, ec := fakeRPCServer(t, "0x4cb2f")
 			defer srv.Close()
 			defer ec.Close()
@@ -137,13 +183,6 @@ func TestNewUploadPullConcurrencyReachesStorage(t *testing.T) {
 					t.Errorf("Close: %v", err)
 				}
 			}()
-			data := bytes.Repeat([]byte("upload"), 128)
-			info, err := piece.CalculateFromBytes(data)
-			if err != nil {
-				t.Fatal(err)
-			}
-			started, release := make(chan []byte, 5), make(chan struct{}, 5)
-			providerClient := &pullConcurrencyProviderClient{pieceCID: info.CIDv2, started: started, release: release}
 			contexts := make([]storage.StorageContext, 6)
 			for i := range contexts {
 				target, err := storage.NewProviderContext(storage.Provider{
@@ -221,7 +260,7 @@ func TestNewUploadPullConcurrencyReachesStorage(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatalf("upload did not finish: %v", ctx.Err())
 			}
-			if peak := providerClient.peak.Load(); peak != int32(want) {
+			if peak := provider.peak.Load(); peak != int32(want) {
 				t.Fatalf("peak pulls=%d, want root option %d", peak, want)
 			}
 		})

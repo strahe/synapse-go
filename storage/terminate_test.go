@@ -74,7 +74,7 @@ func TestContext_TerminateService_SkipProviderNotConfigured(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c, err := NewDataSetContext(testProvider(), &fakePDPProviderClient{}, nil, testDataSetRef(types.NewBigInt(1), types.BigInt{}),
+			c, err := newDataSetContext(testProvider(), &fakePDPProviderClient{}, nil, testDataSetRef(types.NewBigInt(1), types.BigInt{}),
 				WithFWSSTerminator(tt.terminator),
 			)
 			if err != nil {
@@ -93,7 +93,7 @@ func TestContext_TerminateService_SkipProviderPropagatesError(t *testing.T) {
 		res: &types.WriteResult{Hash: common.HexToHash("0xdead")},
 		err: want,
 	}
-	c, err := NewDataSetContext(testProvider(), &fakePDPProviderClient{}, mustTestSigner(t), testDataSetRef(types.NewBigInt(1), types.BigInt{}),
+	c, err := newDataSetContext(testProvider(), &fakePDPProviderClient{}, mustTestSigner(t), testDataSetRef(types.NewBigInt(1), types.BigInt{}),
 		WithPayer(testPayer()),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
@@ -164,7 +164,7 @@ func TestTerminateService_DirectSubmissionNotification(t *testing.T) {
 							return svc.TerminateService(ctx, dataSetID, opts)
 						}
 					} else {
-						c, err := NewDataSetContext(testProvider(), &fakePDPProviderClient{}, nil, testDataSetRef(dataSetID, types.BigInt{}), WithFWSSTerminator(term))
+						c, err := newDataSetContext(testProvider(), &fakePDPProviderClient{}, nil, testDataSetRef(dataSetID, types.BigInt{}), WithFWSSTerminator(term))
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -265,7 +265,7 @@ func TestContext_TerminateService_ProviderRelay(t *testing.T) {
 			}, nil
 		},
 	}
-	c, err := NewDataSetContext(testProvider(), client, s, testDataSetRef(dataSetID, types.BigInt{}),
+	c, err := newDataSetContext(testProvider(), client, s, testDataSetRef(dataSetID, types.BigInt{}),
 		WithPayer(payer),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
@@ -308,7 +308,7 @@ func TestContext_TerminateService_ProviderWaitTimeout(t *testing.T) {
 			return nil, ctx.Err()
 		},
 	}
-	c, err := NewDataSetContext(testProvider(), client, s, testDataSetRef(dataSetID, types.BigInt{}),
+	c, err := newDataSetContext(testProvider(), client, s, testDataSetRef(dataSetID, types.BigInt{}),
 		WithPayer(s.EVMAddress()),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
@@ -329,7 +329,7 @@ func TestContext_TerminateService_ProviderWaitTimeout(t *testing.T) {
 func TestContext_TerminateService_DebtPrecheckSkipsProvider(t *testing.T) {
 	s := mustTestSigner(t)
 	calledProvider := false
-	c, err := NewDataSetContext(testProvider(), &fakePDPProviderClient{
+	c, err := newDataSetContext(testProvider(), &fakePDPProviderClient{
 		terminateServiceFn: func(context.Context, pdp.TerminateServiceRequest) (*pdp.TerminateServiceResult, error) {
 			calledProvider = true
 			return nil, nil
@@ -370,7 +370,7 @@ func TestContext_TerminateService_ResumesPendingRequest(t *testing.T) {
 			return &pdp.TerminateServiceStatus{FWSSTerminated: true, ServiceTerminationEpoch: 99}, nil
 		},
 	}
-	c, err := NewDataSetContext(testProvider(), client, s, testDataSetRef(dataSetID, types.BigInt{}),
+	c, err := newDataSetContext(testProvider(), client, s, testDataSetRef(dataSetID, types.BigInt{}),
 		WithPayer(s.EVMAddress()),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
@@ -400,7 +400,7 @@ func TestContext_TerminateService_SkipProviderPreservesSubmittedAndConfirmedHash
 		Hash:    submittedHash,
 		Receipt: terminateReceipt(t, dataSetID, confirmedHash, 456, 99),
 	}}
-	c, err := NewDataSetContext(testProvider(), &fakePDPProviderClient{}, mustTestSigner(t), testDataSetRef(dataSetID, types.BigInt{}),
+	c, err := newDataSetContext(testProvider(), &fakePDPProviderClient{}, mustTestSigner(t), testDataSetRef(dataSetID, types.BigInt{}),
 		WithPayer(testPayer()),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
@@ -431,7 +431,7 @@ func TestContext_TerminateService_SkipProviderFallsBackFromZeroReceiptHash(t *te
 		Hash:    submittedHash,
 		Receipt: terminateReceipt(t, dataSetID, common.Hash{}, 456, 99),
 	}}
-	c, err := NewDataSetContext(testProvider(), &fakePDPProviderClient{}, mustTestSigner(t), testDataSetRef(dataSetID, types.BigInt{}),
+	c, err := newDataSetContext(testProvider(), &fakePDPProviderClient{}, mustTestSigner(t), testDataSetRef(dataSetID, types.BigInt{}),
 		WithPayer(testPayer()),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),

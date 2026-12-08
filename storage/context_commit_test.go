@@ -82,7 +82,7 @@ func TestAddCommitLifecycleCanResumeFromStatusURL(t *testing.T) {
 		},
 	}
 
-	ctx, err := NewDataSetContext(testProvider(), client, nil, ref)
+	ctx, err := newDataSetContext(testProvider(), client, nil, ref)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestAddCommitLifecycleCanResumeFromStatusURL(t *testing.T) {
 	}
 
 	validator := &fakeDataSetValidator{}
-	fresh, err := NewDataSetContext(testProvider(), client, nil, ref, WithDataSetValidator(validator))
+	fresh, err := newDataSetContext(testProvider(), client, nil, ref, WithDataSetValidator(validator))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +194,7 @@ func TestSynchronousCommitRejectsConfirmedPieceCountMismatch(t *testing.T) {
 				}, nil
 			},
 		}
-		ctx, err := NewDataSetContext(testProvider(), client, nil, ref)
+		ctx, err := newDataSetContext(testProvider(), client, nil, ref)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -254,7 +254,7 @@ func TestURLOnlyCommitRecoveryAcceptsSelfConsistentPieceCount(t *testing.T) {
 			}, nil
 		},
 	}
-	ctx, err := NewDataSetContext(testProvider(), client, nil, ref)
+	ctx, err := newDataSetContext(testProvider(), client, nil, ref)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,11 +329,11 @@ func TestSubmitCommitRejectsDuplicatePieceCIDBeforeDependencies(t *testing.T) {
 			return nil, errors.New("unexpected create")
 		},
 	}
-	dataSetContext, err := NewDataSetContext(testProvider(), client, nil, ref)
+	dataSetContext, err := newDataSetContext(testProvider(), client, nil, ref)
 	if err != nil {
 		t.Fatal(err)
 	}
-	providerContext, err := NewProviderContext(testProvider(), client, nil)
+	providerContext, err := newProviderContext(testProvider(), client, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -570,7 +570,7 @@ func TestWaitForCommitReturnsTypedRejectionWithDefensiveSnapshots(t *testing.T) 
 			}, pdp.ErrTxRejected
 		},
 	}
-	ctx, err := NewDataSetContext(testProvider(), client, nil, ref)
+	ctx, err := newDataSetContext(testProvider(), client, nil, ref)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -616,7 +616,7 @@ func TestRejectedCommitDoesNotRequireOriginalPieceCount(t *testing.T) {
 			}, pdp.ErrTxRejected
 		},
 	}
-	ctx, err := NewDataSetContext(testProvider(), client, nil, ref)
+	ctx, err := newDataSetContext(testProvider(), client, nil, ref)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -641,7 +641,7 @@ func TestWaitForCommitTreatsReorgedSuccessSnapshotAsRejected(t *testing.T) {
 			}, pdp.ErrTxRejected
 		},
 	}
-	ctx, err := NewDataSetContext(testProvider(), client, nil, ref)
+	ctx, err := newDataSetContext(testProvider(), client, nil, ref)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -748,7 +748,7 @@ func TestWaitForCommitCanResumeAfterCancellationWithoutResubmitting(t *testing.T
 			return status, nil
 		},
 	}
-	ctx, err := NewDataSetContext(testProvider(), client, nil, ref)
+	ctx, err := newDataSetContext(testProvider(), client, nil, ref)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -806,7 +806,7 @@ func TestCommitStatusSeparatesCallerAndProviderValidationErrors(t *testing.T) {
 			}, nil
 		},
 	}
-	ctx, err := NewDataSetContext(testProvider(), client, nil, ref)
+	ctx, err := newDataSetContext(testProvider(), client, nil, ref)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -908,7 +908,7 @@ func TestSubmitCommitDoesNotInvokeCallbackWithoutValidProviderHandle(t *testing.
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
 			callbackCalls := 0
-			ctx, err := NewDataSetContext(testProvider(), &fakePDPProviderClient{addPiecesFn: test.addPieces}, nil, ref)
+			ctx, err := newDataSetContext(testProvider(), &fakePDPProviderClient{addPiecesFn: test.addPieces}, nil, ref)
 			if err != nil {
 				t.Fatal(err)
 			}

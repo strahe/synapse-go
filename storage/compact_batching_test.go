@@ -83,7 +83,7 @@ func TestContextBatchLimitsBeforeSideEffects(t *testing.T) {
 				},
 			}
 			tracking := &trackingStorageSigner{inner: mustTestSigner(t)}
-			bound, err := NewDataSetContext(testProvider(), client, tracking, ref,
+			bound, err := newDataSetContext(testProvider(), client, tracking, ref,
 				WithChainID(314159), WithPayer(testPayer()), WithRecordKeeper(testRecordKeeper()), WithLegacyPieceStorageIDLimit(test.limit))
 			if err != nil {
 				t.Fatal(err)
@@ -258,7 +258,7 @@ func TestUploadBatcherAccountsForLegalMetadata(t *testing.T) {
 	}
 	dataSetMetadata := metadata(maxDataSetMetadataKeys, "d")
 	tracking := &trackingStorageSigner{inner: mustTestSigner(t)}
-	provider, err := NewProviderContext(testProvider(), &fakePDPProviderClient{}, tracking, WithChainID(314159), WithPayer(testPayer()), WithRecordKeeper(testRecordKeeper()), WithDataSetMetadata(dataSetMetadata))
+	provider, err := newProviderContext(testProvider(), &fakePDPProviderClient{}, tracking, WithChainID(314159), WithPayer(testPayer()), WithRecordKeeper(testRecordKeeper()), WithDataSetMetadata(dataSetMetadata))
 	if err != nil {
 		t.Fatal(err)
 	}

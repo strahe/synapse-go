@@ -74,7 +74,7 @@ func TestValidateUploadContextsWritable_DoesNotMutateImmutableTarget(t *testing.
 			ClientDataSetID: clientDataSetID,
 		},
 	}
-	dataSetCtx, err := NewDataSetContext(
+	dataSetCtx, err := newDataSetContext(
 		testProvider(),
 		&fakePDPProviderClient{},
 		mustTestSigner(t),

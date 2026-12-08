@@ -16,7 +16,7 @@ import (
 	"github.com/strahe/synapse-go/types"
 )
 
-func mustDeleteContext(t *testing.T, client PDPProviderClient, opts ...ContextOption) *DataSetContext {
+func mustDeleteContext(t *testing.T, client pdpProviderClient, opts ...ContextOption) *DataSetContext {
 	t.Helper()
 	return mustDataSetContext(t, client, testDataSetRef(types.NewBigInt(77), types.NewBigInt(3)), opts...)
 }
