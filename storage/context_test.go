@@ -1289,9 +1289,13 @@ func TestContextPresignWireShapesRemainStable(t *testing.T) {
 		t.Fatalf("AddPieces signer=%s want %s", recovered, storageSigner.EVMAddress())
 	}
 
-	dataSetCtx, err := newDataSetContext(
+	pdpClient, err := pdp.New(testProvider().ServiceURL)
+	if err != nil {
+		t.Fatalf("pdp.New: %v", err)
+	}
+	dataSetCtx, err := NewDataSetContext(
 		testProvider(),
-		&fakePDPProviderClient{},
+		pdpClient,
 		storageSigner,
 		testDataSetRef(types.NewBigInt(42), types.NewBigInt(99)),
 		WithPayer(testPayer()),
