@@ -558,12 +558,10 @@ func TestNew_RetrievalDomainOverrideRejectsURL(t *testing.T) {
 }
 
 func TestNew_UnsupportedChain(t *testing.T) {
-	_, err := New(Options{Chain: chain.Chain(255)})
-	if err == nil {
-		t.Fatal("expected error for unsupported chain")
-	}
-	if !errors.Is(err, chain.ErrUnknownChain) {
-		t.Errorf("expected wrapped chain.ErrUnknownChain, got %v", err)
+	for _, c := range []chain.Chain{0, 255} {
+		if _, err := New(Options{Chain: c}); !errors.Is(err, chain.ErrUnknownChain) {
+			t.Errorf("New with %v: expected wrapped chain.ErrUnknownChain, got %v", c, err)
+		}
 	}
 }
 
@@ -585,19 +583,5 @@ func TestNew_LoggerViaOptions(t *testing.T) {
 	}
 	if svc.logger != logger {
 		t.Error("expected logger to be set")
-	}
-}
-
-// TestNew_ChainZeroValueIsMainnet guards the documented contract that an
-// omitted Options.Chain (zero value) is equivalent to chain.Mainnet. A
-// future refactor that starts treating zero as "unset/invalid" would break
-// this and should be caught here.
-func TestNew_ChainZeroValueIsMainnet(t *testing.T) {
-	svc, err := New(Options{})
-	if err != nil {
-		t.Fatalf("New: %v", err)
-	}
-	if svc.baseURL != "https://stats.filbeam.com" {
-		t.Errorf("expected mainnet baseURL for zero-value Chain, got %s", svc.baseURL)
 	}
 }

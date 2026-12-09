@@ -36,7 +36,7 @@ var genesisTimestamps = [chainCount]int64{
 // GenesisTimestamp returns the genesis Unix timestamp for this chain.
 // Returns 0 for chains without a known genesis.
 func (c Chain) GenesisTimestamp() int64 {
-	if c < chainCount {
+	if c.known() {
 		return genesisTimestamps[c]
 	}
 	return 0

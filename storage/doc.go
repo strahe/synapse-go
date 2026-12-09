@@ -160,7 +160,7 @@
 // DataSetContext.DeletePieces and DeletePiecesByID have no fixed count limit.
 // They submit one deletion request without splitting or retrying; contract,
 // gas, and transaction limits still apply. Deletion schedules removal rather
-// than immediately erasing the pieces. MaxDeletePiecesBatchSize is deprecated.
+// than immediately erasing the pieces.
 //
 // # Provider selection
 //

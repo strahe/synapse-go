@@ -33,10 +33,9 @@ type Service struct {
 
 // Options configures a [Service].
 type Options struct {
-	// Chain selects the FilBeam environment. Only chain.Mainnet and
-	// chain.Calibration are supported; any other value causes New to
+	// Chain selects the FilBeam environment. Required. Only chain.Mainnet
+	// and chain.Calibration are supported; any other value causes New to
 	// return an error wrapping chain.ErrUnknownChain.
-	// Zero value is chain.Mainnet.
 	Chain chain.Chain
 
 	// HTTPClient is the HTTP client used for API requests.

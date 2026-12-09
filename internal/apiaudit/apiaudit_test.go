@@ -386,8 +386,6 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
 	ethcrypto "github.com/ethereum/go-ethereum/crypto"
-	"github.com/filecoin-project/go-address"
-	filcrypto "github.com/filecoin-project/go-state-types/crypto"
 
 	synapse "github.com/strahe/synapse-go"
 	"github.com/strahe/synapse-go/pdp"
@@ -404,12 +402,6 @@ type kmsStorageSigner struct {
 
 type externalEVMSigner struct{}
 
-func (externalEVMSigner) FilecoinAddress() address.Address { return address.Undef }
-
-func (externalEVMSigner) Sign([]byte) (*filcrypto.Signature, error) {
-	return &filcrypto.Signature{}, nil
-}
-
 func (externalEVMSigner) EVMAddress() common.Address { return common.Address{} }
 
 func (externalEVMSigner) Transactor(*big.Int) (*bind.TransactOpts, error) {
@@ -418,7 +410,6 @@ func (externalEVMSigner) Transactor(*big.Int) (*bind.TransactOpts, error) {
 
 var _ signer.HashSigner = (*kmsStorageSigner)(nil)
 var _ signer.StorageSigner = (*kmsStorageSigner)(nil)
-var _ signer.Signer = externalEVMSigner{}
 var _ signer.EVMSigner = externalEVMSigner{}
 
 func (s *kmsStorageSigner) EVMAddress() common.Address {

@@ -51,8 +51,8 @@ type Service struct {
 
 // Options configures a [Service].
 type Options struct {
-	// Chain selects the network whose contract addresses are used.
-	// Zero value is chain.Mainnet. Explicit addresses below override the
+	// Chain selects the network whose contract addresses are used. Required
+	// unless both addresses below are set. Explicit addresses override the
 	// chain registry for callers that resolve current contracts dynamically.
 	Chain chain.Chain
 

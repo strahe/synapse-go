@@ -6,16 +6,15 @@
 // authorizations:
 //
 //   - [Signer] signs native Filecoin messages.
-//   - [EVMSigner] adds Ethereum transaction signing.
+//   - [EVMSigner] signs Ethereum transactions.
 //   - [HashSigner] signs pre-computed 32-byte digests.
 //   - [StorageSigner] combines an EVM address with HashSigner without requiring
 //     native message or transaction signing.
 //
-// The package provides concrete implementations:
-//
-//   - [Secp256k1Signer]: dual-protocol signer using a single secp256k1 key
-//     for both Filecoin (blake2b) and Ethereum (keccak256) signing.
-//   - [BLSSigner]: Filecoin-only BLS signature support.
+// The package provides one concrete implementation, [Secp256k1Signer]: a
+// dual-protocol signer using a single secp256k1 key for both Filecoin
+// (blake2b) and Ethereum (keccak256) signing. Package signer/bls provides a
+// Filecoin-only BLS signer and requires cgo.
 //
 // Consumers should accept the interface types; this package returns concrete
 // types per Go convention.
