@@ -82,6 +82,39 @@ func HasConfirmations(blockNumber *big.Int, head, confirmations uint64) bool {
 	return head >= inclusion && head-inclusion >= confirmations-1
 }
 
+// PollReceipt checks once for a receipt at the requested confirmation depth.
+// A nil receipt with no error means no receipt at that depth was observed.
+// A confirmed revert returns both the receipt and ErrTxFailed.
+func PollReceipt(ctx context.Context, client ReceiptClient, txHash common.Hash, confirmations uint64) (*types.Receipt, error) {
+	receipt, err := client.TransactionReceipt(ctx, txHash)
+	if err != nil {
+		if errors.Is(err, ethereum.NotFound) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if receipt == nil {
+		return nil, nil
+	}
+	var head uint64
+	if confirmations > 0 {
+		if receipt.BlockNumber == nil || !receipt.BlockNumber.IsUint64() {
+			return nil, nil
+		}
+		head, err = client.BlockNumber(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !HasConfirmations(receipt.BlockNumber, head, confirmations) {
+		return nil, nil
+	}
+	if receipt.Status != types.ReceiptStatusSuccessful {
+		return receipt, fmt.Errorf("%w: status=%d tx=%s", ErrTxFailed, receipt.Status, txHash.Hex())
+	}
+	return receipt, nil
+}
+
 func waitForReceipt(ctx context.Context, client ReceiptClient, txHash common.Hash, cfg ReceiptWaitConfig, confirmations uint64) (*types.Receipt, error) {
 	if cfg.Timeout == 0 {
 		cfg.Timeout = 5 * time.Minute
@@ -116,43 +149,13 @@ func waitForReceipt(ctx context.Context, client ReceiptClient, txHash common.Has
 		return fmt.Errorf("%w after %d polls: %w", ErrReceiptTimeout, polls, ctx.Err())
 	}
 
-	tryPoll := func() (*types.Receipt, bool, error) {
-		receipt, err := client.TransactionReceipt(ctx, txHash)
-		if err != nil {
-			if errors.Is(err, ethereum.NotFound) {
-				return nil, false, nil
-			}
-			return nil, false, err
-		}
-		if receipt == nil {
-			return nil, false, nil
-		}
-		var head uint64
-		if confirmations > 0 {
-			if receipt.BlockNumber == nil || !receipt.BlockNumber.IsUint64() {
-				return nil, false, nil
-			}
-			head, err = client.BlockNumber(ctx)
-			if err != nil {
-				return nil, false, err
-			}
-		}
-		if !HasConfirmations(receipt.BlockNumber, head, confirmations) {
-			return nil, false, nil
-		}
-		if receipt.Status != types.ReceiptStatusSuccessful {
-			return receipt, true, fmt.Errorf("%w: status=%d tx=%s", ErrTxFailed, receipt.Status, txHash.Hex())
-		}
-		return receipt, true, nil
-	}
-
 	for {
 		if ctx.Err() != nil {
 			return nil, waitError()
 		}
 		polls++
-		receipt, done, err := tryPoll()
-		if done {
+		receipt, err := PollReceipt(ctx, client, txHash, confirmations)
+		if receipt != nil {
 			return receipt, err
 		}
 		if err != nil && ctx.Err() != nil {

@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/strahe/synapse-go/costs"
+	"github.com/strahe/synapse-go/internal/txutil"
 	"github.com/strahe/synapse-go/payments"
 	"github.com/strahe/synapse-go/types"
 	"github.com/strahe/synapse-go/warmstorage"
@@ -27,7 +28,8 @@ type PrepareOptions struct {
 	// It is required when Costs is nil.
 	Contexts []StorageContext
 	// Costs short-circuits cost calculation. When set, no other
-	// PrepareOptions fields are accepted.
+	// PrepareOptions fields are accepted. Funding that includes FWSS
+	// approval requires a positive uint256 RequiredLockupPeriod.
 	Costs *costs.MultiContextCosts
 	// ExtraRunwayEpochs is additional runway (epochs) above the
 	// minimum lockup period passed through to the cost calculator. It is
@@ -53,9 +55,8 @@ type PrepareTransaction struct {
 	// Execute performs the funding operation. Prepare fixes the deposit
 	// amount, approval decision, and max lockup period when it returns; later
 	// changes to DepositAmount, PrepareResult.Costs, or PrepareOptions.Costs
-	// do not affect Execute. Caller-provided payments.WriteOption values
-	// should be limited to write controls such as wait, confirmations, or
-	// precheck behavior.
+	// do not affect Execute. Write controls such as wait, confirmations, and
+	// prechecks apply, but funding options cannot override the preview.
 	Execute func(ctx context.Context, opts ...payments.WriteOption) (*types.WriteResult, error)
 }
 
@@ -125,12 +126,10 @@ func (s *Service) Prepare(ctx context.Context, opts *PrepareOptions) (*PrepareRe
 	// Costs, DepositAmount, or caller-owned opts.Costs cannot alter the payment.
 	deposit := new(big.Int).Set(summary.DepositNeeded)
 	needsApproval := summary.NeedsFWSSMaxApproval
-	var approvalOpts []payments.WriteOption
+	approvalOpts := []payments.WriteOption{payments.WithFundNeedsFwssApproval(needsApproval)}
 	if needsApproval {
-		approvalOpts = append(approvalOpts, payments.WithFundNeedsFwssApproval(true))
-		if summary.RequiredLockupPeriod != nil {
-			approvalOpts = append(approvalOpts, payments.WithFundApprovalLockupPeriod(new(big.Int).Set(summary.RequiredLockupPeriod)))
-		}
+		period := new(big.Int).Set(summary.RequiredLockupPeriod)
+		approvalOpts = append(approvalOpts, payments.WithFundApprovalLockupPeriod(period))
 	}
 	funder := s.funder
 
@@ -206,6 +205,12 @@ func validatePrepareCosts(summary *costs.MultiContextCosts) error {
 	}
 	if summary.DepositNeeded.Sign() < 0 {
 		return fmt.Errorf("%w: DepositNeeded must be non-negative", ErrInvalidArgument)
+	}
+	if summary.NeedsFWSSMaxApproval {
+		period := summary.RequiredLockupPeriod
+		if txutil.ValidateUint256(period) != nil || period.Sign() == 0 {
+			return fmt.Errorf("%w: RequiredLockupPeriod must be a positive uint256 for FWSS approval", ErrInvalidArgument)
+		}
 	}
 	return nil
 }

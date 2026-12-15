@@ -17,6 +17,7 @@ import (
 	"github.com/ipfs/go-cid"
 
 	"github.com/strahe/synapse-go/chain"
+	"github.com/strahe/synapse-go/internal/contracts/filpay"
 	"github.com/strahe/synapse-go/internal/integrationtest"
 	"github.com/strahe/synapse-go/internal/txutil"
 	"github.com/strahe/synapse-go/payments"
@@ -642,32 +643,51 @@ func TestIntegration_ContextCreateDataSetStagedFlow(t *testing.T) {
 	assertMatureRail("provider termination", providerRail)
 	assertMatureRail("settlement fixture", settlementRail)
 
-	directSettle, err := client.Payments().SettleTerminatedRail(
-		ctx,
-		secondaryInfo.PDPRailID,
-		payments.WithWait(contextIntegrationTxWait),
-	)
+	pay := client.Payments()
+	events, err := filpay.NewFilPayFilterer(pay.Address(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkSettlement := func(result *types.WriteResult, id types.BigInt, end *big.Int) *big.Int {
+		t.Helper()
+		if result == nil || result.Receipt == nil || result.Receipt.Status != 1 {
+			t.Fatalf("settlement failed for rail %s: %+v", id, result)
+		}
+		for _, log := range result.Receipt.Logs {
+			if log == nil || log.Address != pay.Address() {
+				continue
+			}
+			event, err := events.ParseRailSettled(*log)
+			if err != nil || event.RailId.Cmp(id.Big()) != 0 {
+				continue
+			}
+			if event.SettledUpTo.Cmp(end) != 0 {
+				t.Fatalf("rail %s settled through %s, want %s", id, event.SettledUpTo, end)
+			}
+			total := new(big.Int).Add(event.TotalNetPayeeAmount, event.OperatorCommission)
+			total.Add(total, event.NetworkFee)
+			if event.TotalSettledAmount.Cmp(total) != 0 {
+				t.Fatalf("rail %s settled %s, payouts and fees total %s", id, event.TotalSettledAmount, total)
+			}
+			return event.TotalSettledAmount
+		}
+		t.Fatalf("no RailSettled event for rail %s in %s", id, result.Hash)
+		return nil
+	}
+
+	emergency, err := pay.SettleTerminatedRail(ctx, secondaryInfo.PDPRailID, payments.WithWait(contextIntegrationTxWait))
 	if err != nil {
 		t.Fatalf("SettleTerminatedRail(%s): %v", secondaryInfo.PDPRailID, err)
 	}
-	if directSettle == nil || directSettle.Receipt == nil || directSettle.Receipt.Status != 1 {
-		t.Fatalf("SettleTerminatedRail(%s) receipt = %+v", secondaryInfo.PDPRailID, directSettle.Receipt)
-	}
-	t.Logf("SettleTerminatedRail succeeded for provider-terminated rail %s: tx=%s", secondaryInfo.PDPRailID, directSettle.Hash)
+	checkSettlement(emergency, secondaryInfo.PDPRailID, providerRail.EndEpoch)
 
-	autoSettle, err := client.Payments().SettleAuto(
-		ctx,
-		settlementInfo.PDPRailID,
-		nil,
-		payments.WithWait(contextIntegrationTxWait),
-	)
+	regular, err := pay.Settle(ctx, settlementInfo.PDPRailID, settlementRail.EndEpoch, payments.WithWait(contextIntegrationTxWait))
 	if err != nil {
-		t.Fatalf("SettleAuto(terminated rail %s): %v", settlementInfo.PDPRailID, err)
+		t.Fatalf("Settle(%s): %v", settlementInfo.PDPRailID, err)
 	}
-	if autoSettle == nil || autoSettle.Receipt == nil || autoSettle.Receipt.Status != 1 {
-		t.Fatalf("SettleAuto(terminated rail %s) receipt = %+v", settlementInfo.PDPRailID, autoSettle.Receipt)
+	if amount := checkSettlement(regular, settlementInfo.PDPRailID, settlementRail.EndEpoch); amount.Sign() != 0 {
+		t.Fatalf("settled %s for empty data set, want zero", amount)
 	}
-	t.Logf("SettleAuto routed settlement fixture rail %s: tx=%s", settlementInfo.PDPRailID, autoSettle.Hash)
 }
 
 func waitForCalibrationReceipt(t *testing.T, ctx context.Context, hash common.Hash) {

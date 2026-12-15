@@ -292,8 +292,8 @@ func (s *Service) AuthorizationExpiry(ctx context.Context, rootAddr, sessionKeyA
 	return raw.Uint64(), nil
 }
 
-// IsExpired returns true when the given permission for a session key has
-// expired (i.e., the on-chain expiry is in the past).
+// IsExpired reports whether the permission is missing, revoked, or past
+// its on-chain expiry second.
 func (s *Service) IsExpired(ctx context.Context, rootAddr, sessionKeyAddr common.Address, permission Permission) (bool, error) {
 	if err := s.checkInit(); err != nil {
 		return false, err
@@ -306,7 +306,7 @@ func (s *Service) IsExpired(ctx context.Context, rootAddr, sessionKeyAddr common
 }
 
 func authorizationExpired(exp, now uint64) bool {
-	return exp < now
+	return exp == 0 || exp < now
 }
 
 // GetExpirations queries the on-chain authorization expiry for each of the

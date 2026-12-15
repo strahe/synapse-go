@@ -105,8 +105,9 @@ type Options struct {
 	// leave this nil to create one for this Service. A typed-nil value is treated
 	// as nil.
 	NonceManager NonceManager
-	// PermitReceiptWait limits background receipt tracking for permit writes.
-	// Non-positive values use five minutes. It is independent of WithWait.
+	// PermitReceiptWait limits background receipt tracking. Its timer starts
+	// after any submission callback, in-flight poll cleanup, and foreground
+	// wait. Non-positive values use five minutes.
 	PermitReceiptWait time.Duration
 	// Lifecycle is checked before service operations that can touch configured
 	// backends. Any error returned by CheckClosed is returned without touching
@@ -193,9 +194,9 @@ func (s *Service) Account() common.Address {
 // the balance projected by settlement are read separately at latest; they are
 // not an atomic snapshot. AvailableFunds returns the observed settled balance.
 //
-// When token is ZeroAddress, one BalanceAt call supplies Funds and the observed
-// available balance. All lockup fields are zero because FilPay does not track
-// native FIL accounts.
+// For the zero token address, Funds and AvailableFunds report the owner's
+// native FIL wallet balance from BalanceAt. Lockup fields are zero.
+// This query does not read the separate native FIL account in Filecoin Pay.
 func (s *Service) AccountInfo(ctx context.Context, token, owner common.Address) (*AccountState, error) {
 	if err := s.checkInit(); err != nil {
 		return nil, err

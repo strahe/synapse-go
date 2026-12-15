@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
@@ -257,17 +256,20 @@ func (s *Service) depositWithPermit(
 	release()
 	if err != nil {
 		if tx != nil {
-			confirmations := uint64(0)
-			if cfg.waitTimeout > 0 {
-				confirmations = cfg.confirmations
-			}
 			permitOwned = false
-			s.watchPermitReceiptAndRelease(tx.Hash(), confirmations, releasePermit)
+			go s.watchPermitReceiptAndRelease(ctx, tx.Hash(), cfg.permitConfirmations(), releasePermit)
 		}
 		return nil, fmt.Errorf("payments.%s: %w", method, err)
 	}
 	permitOwned = false
 	return s.finalizePermitWrite(ctx, tx, cfg, releasePermit)
+}
+
+func (cfg writeConfig) permitConfirmations() uint64 {
+	if cfg.waitTimeout <= 0 {
+		return 0
+	}
+	return cfg.confirmations
 }
 
 func (s *Service) finalizePermitWrite(
@@ -277,95 +279,121 @@ func (s *Service) finalizePermitWrite(
 	releasePermit func(),
 ) (*sdktypes.WriteResult, error) {
 	res := &sdktypes.WriteResult{Hash: tx.Hash()}
-	if cfg.onSubmitted != nil {
-		func() {
-			returned := false
-			defer func() {
-				if !returned {
-					confirmations := uint64(0)
-					if cfg.waitTimeout > 0 {
-						confirmations = cfg.confirmations
-					}
-					s.watchPermitReceiptAndRelease(tx.Hash(), confirmations, releasePermit)
-				}
-			}()
-			cfg.onSubmitted(res.Hash)
-			returned = true
-		}()
+	var observed permitReceipt
+	switch {
+	case cfg.onSubmitted != nil:
+		observed = s.notifyPermitSubmission(ctx, res.Hash, cfg, releasePermit)
+	case cfg.waitTimeout > 0:
+		observed = s.waitForPermitReceipt(ctx, res.Hash, cfg, releasePermit)
+	default:
+		go s.watchPermitReceiptAndRelease(ctx, res.Hash, 0, releasePermit)
 	}
-	if cfg.waitTimeout <= 0 {
-		s.watchPermitReceiptAndRelease(tx.Hash(), 0, releasePermit)
-		return res, nil
+	res.Receipt = observed.receipt
+	if observed.err != nil {
+		return res, fmt.Errorf("wait receipt: %w", observed.err)
 	}
-	receipt, err := s.waitForWriteReceipt(ctx, tx.Hash(), cfg)
-	if err != nil {
-		if errors.Is(err, txutil.ErrTxFailed) {
-			res.Receipt = receipt
-			releasePermit()
-		} else {
-			s.watchPermitReceiptAndRelease(tx.Hash(), cfg.confirmations, releasePermit)
-		}
-		return res, fmt.Errorf("wait receipt: %w", err)
-	}
-	res.Receipt = receipt
-	releasePermit()
 	return res, nil
 }
 
-func (s *Service) watchPermitReceiptAndRelease(txHash common.Hash, confirmations uint64, releasePermit func()) {
-	go func() {
-		defer releasePermit()
-		cfg := txutil.DefaultReceiptWaitConfig()
-		if s.permitReceiptWait > 0 {
-			cfg.Timeout = s.permitReceiptWait
-		}
-		if cfg.Timeout <= 0 {
-			cfg.Timeout = txutil.DefaultReceiptWaitConfig().Timeout
-		}
-		if cfg.PollInterval <= 0 {
-			cfg.PollInterval = txutil.DefaultReceiptWaitConfig().PollInterval
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), cfg.Timeout)
-		defer cancel()
-		ticker := time.NewTicker(cfg.PollInterval)
-		defer ticker.Stop()
+type permitReceipt struct {
+	receipt *ethtypes.Receipt
+	err     error
+}
 
-		var lastErr error
-		for {
-			receipt, err := s.backend.TransactionReceipt(ctx, txHash)
-			if err == nil {
-				switch {
-				case receipt == nil:
-					// Keep polling; some clients may return nil, nil while pending.
-				case confirmations == 0:
-					return
-				case receipt.BlockNumber != nil && receipt.BlockNumber.IsUint64():
-					head, err := s.backend.BlockNumber(ctx)
-					if err == nil {
-						if txutil.HasConfirmations(receipt.BlockNumber, head, confirmations) {
-							return
-						}
-					} else {
-						lastErr = err
-					}
-				}
-			} else if !errors.Is(err, ethereum.NotFound) {
-				lastErr = err
-			}
-			select {
-			case <-ctx.Done():
-				if s.logger != nil {
-					err := lastErr
-					if err == nil {
-						err = ctx.Err()
-					}
-					s.logger.Warn("permit receipt watcher released lock before terminal receipt or confirmations", "tx", txHash.Hex(), "err", err)
-				}
-				return
-			case <-ticker.C:
-			}
+func (s *Service) waitForPermitReceipt(ctx context.Context, hash common.Hash, cfg writeConfig, releasePermit func()) permitReceipt {
+	receipt, err := s.waitForWriteReceipt(ctx, hash, cfg)
+	if receipt != nil {
+		releasePermit()
+	} else {
+		go s.watchPermitReceiptAndRelease(ctx, hash, cfg.confirmations, releasePermit)
+	}
+	return permitReceipt{receipt, err}
+}
+
+// The callback poller keeps the permit until confirmation or an explicit
+// handoff. Closing the handoff channel leaves it responsible for tracking.
+func (s *Service) notifyPermitSubmission(ctx context.Context, hash common.Hash, cfg writeConfig, releasePermit func()) permitReceipt {
+	pollCtx, stop := context.WithCancel(context.WithoutCancel(ctx))
+	defer stop()
+	handoff := make(chan struct{})
+	defer close(handoff)
+	result := make(chan permitReceipt, 1)
+	go func() {
+		confirmations := cfg.permitConfirmations()
+		receipt, err := s.trackPermitReceipt(pollCtx, hash, confirmations)
+		if receipt != nil {
+			result <- permitReceipt{receipt, err}
+			releasePermit()
+			return
+		}
+		if _, claimed := <-handoff; !claimed {
+			s.watchPermitReceiptAndRelease(ctx, hash, confirmations, releasePermit)
 		}
 	}()
+
+	cfg.onSubmitted(hash)
+	if cfg.waitTimeout <= 0 {
+		return permitReceipt{}
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, cfg.waitTimeout)
+	defer cancel()
+	stop()
+	select {
+	case observed := <-result:
+		return observed
+	case handoff <- struct{}{}:
+		return s.waitForPermitReceipt(waitCtx, hash, cfg, releasePermit)
+	case <-waitCtx.Done():
+		// Prefer a result already confirmed during the callback.
+		select {
+		case observed := <-result:
+			return observed
+		default:
+		}
+		err := waitCtx.Err()
+		if errors.Is(err, context.DeadlineExceeded) {
+			err = fmt.Errorf("%w: %w", txutil.ErrReceiptTimeout, err)
+		}
+		return permitReceipt{err: err}
+	}
+}
+
+func (s *Service) watchPermitReceiptAndRelease(ctx context.Context, txHash common.Hash, confirmations uint64, releasePermit func()) {
+	defer releasePermit()
+	timeout := s.permitReceiptWait
+	if timeout <= 0 {
+		timeout = txutil.DefaultReceiptWaitConfig().Timeout
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+	receipt, err := s.trackPermitReceipt(ctx, txHash, confirmations)
+	if receipt == nil && s.logger != nil {
+		s.logger.Warn("permit receipt watcher released lock before terminal receipt or confirmations", "tx", txHash.Hex(), "err", err)
+	}
+}
+
+func (s *Service) trackPermitReceipt(ctx context.Context, hash common.Hash, confirmations uint64) (*ethtypes.Receipt, error) {
+	ticker := time.NewTicker(txutil.DefaultReceiptWaitConfig().PollInterval)
+	defer ticker.Stop()
+	var lastErr error
+	for ctx.Err() == nil {
+		receipt, err := txutil.PollReceipt(ctx, s.backend, hash, confirmations)
+		if receipt != nil {
+			return receipt, err
+		}
+		if err != nil {
+			lastErr = err
+		}
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, ctx.Err()
 }
 
 func validatePositive(name string, v *big.Int) error {

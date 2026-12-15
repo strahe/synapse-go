@@ -10,12 +10,17 @@ import (
 	"testing"
 	"time"
 
+	ethereum "github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
+	ethtypes "github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/strahe/synapse-go/chain"
 	"github.com/strahe/synapse-go/costs"
+	"github.com/strahe/synapse-go/internal/contracts/filpay"
 	"github.com/strahe/synapse-go/internal/lifecycle"
 	"github.com/strahe/synapse-go/payments"
+	"github.com/strahe/synapse-go/signer"
 	sdktypes "github.com/strahe/synapse-go/types"
 	"github.com/strahe/synapse-go/warmstorage"
 )
@@ -39,12 +44,6 @@ func (s *stubCostCalc) CalculateMultiContextCosts(_ context.Context, payer commo
 		pieceSizes[0] = 999
 	}
 	return s.out, s.err
-}
-
-type stubFunder struct {
-	called bool
-	gotAmt *big.Int
-	gotOpt int
 }
 
 type stubDataSetLeafCountReader struct {
@@ -104,13 +103,6 @@ func activePrepareDataSetInfo(dataSetID sdktypes.BigInt) *warmstorage.DataSetInf
 		LifecycleReserveBalance: big.NewInt(17),
 		PendingOneTimePayments:  big.NewInt(3),
 	}
-}
-
-func (s *stubFunder) FundSync(_ context.Context, amount *big.Int, opts ...payments.WriteOption) (*sdktypes.WriteResult, error) {
-	s.called = true
-	s.gotAmt = amount
-	s.gotOpt = len(opts)
-	return &sdktypes.WriteResult{Hash: common.HexToHash("0xdeadbeef")}, nil
 }
 
 func newTestService() *Service {
@@ -491,85 +483,157 @@ func TestPrepare_RejectsInvalidOptions(t *testing.T) {
 	}
 }
 
-func TestPrepare_BuildsExecuteWhenNotReady(t *testing.T) {
-	funder := &stubFunder{}
-	svc := newTestService()
-	svc.funder = funder
-	svc.payerAddr = testPayer()
+type prepareBackend struct {
+	payments.Backend
+	sent        []*ethtypes.Transaction
+	checkedHead bool
+}
 
-	res, err := svc.Prepare(context.Background(), &PrepareOptions{
-		Costs: &costs.MultiContextCosts{
-			Ready:                false,
-			DepositNeeded:        big.NewInt(1234),
-			NeedsFWSSMaxApproval: true,
-		},
-	})
-	if err != nil {
-		t.Fatalf("Prepare: %v", err)
-	}
-	if res.Transaction == nil {
-		t.Fatal("want non-nil Transaction when Ready=false")
-	}
-	if res.Transaction.DepositAmount.Int64() != 1234 {
-		t.Fatalf("DepositAmount: got %s want 1234", res.Transaction.DepositAmount)
-	}
-	if !res.Transaction.IncludesApproval {
-		t.Fatal("IncludesApproval should be true")
-	}
-	if _, err := res.Transaction.Execute(context.Background()); err != nil {
-		t.Fatalf("Execute: %v", err)
-	}
-	if !funder.called {
-		t.Fatal("funder.FundSync not invoked")
-	}
-	if funder.gotAmt.Int64() != 1234 {
-		t.Fatalf("funder got amount %s", funder.gotAmt)
-	}
-	if funder.gotOpt != 1 {
-		t.Fatalf("funder got %d opts, want 1 (approval)", funder.gotOpt)
+func (*prepareBackend) CallContract(_ context.Context, call ethereum.CallMsg, _ *big.Int) ([]byte, error) {
+	switch [4]byte(call.Data) {
+	case [4]byte(crypto.Keccak256([]byte("name()"))):
+		return mustABIArguments("string").Pack("USDFC")
+	case [4]byte(crypto.Keccak256([]byte("version()"))):
+		return mustABIArguments("string").Pack("1")
+	case [4]byte(crypto.Keccak256([]byte("nonces(address)"))):
+		return mustABIArguments("uint256").Pack(new(big.Int))
+	default:
+		return nil, errors.New("unexpected contract read during prepared funding")
 	}
 }
 
-func TestPrepareExecute_UsesComputedApprovalOptionsWithCallerWriteOptions(t *testing.T) {
-	funder := &stubFunder{}
-	svc := newTestService()
-	svc.funder = funder
-	svc.payerAddr = testPayer()
+func (*prepareBackend) PendingNonceAt(context.Context, common.Address) (uint64, error) {
+	return 0, nil
+}
 
-	res, err := svc.Prepare(context.Background(), &PrepareOptions{
-		Costs: &costs.MultiContextCosts{
-			Ready:                false,
-			DepositNeeded:        big.NewInt(1234),
-			NeedsFWSSMaxApproval: true,
-			RequiredLockupPeriod: big.NewInt(456),
-		},
-	})
+func (*prepareBackend) HeaderByNumber(context.Context, *big.Int) (*ethtypes.Header, error) {
+	return &ethtypes.Header{BaseFee: big.NewInt(1)}, nil
+}
+
+func (*prepareBackend) SuggestGasTipCap(context.Context) (*big.Int, error) {
+	return big.NewInt(1), nil
+}
+
+func (*prepareBackend) PendingCodeAt(context.Context, common.Address) ([]byte, error) {
+	return []byte{1}, nil
+}
+
+func (*prepareBackend) EstimateGas(context.Context, ethereum.CallMsg) (uint64, error) {
+	return 100_000, nil
+}
+
+func (b *prepareBackend) SendTransaction(_ context.Context, tx *ethtypes.Transaction) error {
+	b.sent = append(b.sent, tx)
+	return nil
+}
+
+func (*prepareBackend) TransactionReceipt(_ context.Context, hash common.Hash) (*ethtypes.Receipt, error) {
+	return &ethtypes.Receipt{TxHash: hash, Status: ethtypes.ReceiptStatusSuccessful, BlockNumber: big.NewInt(9)}, nil
+}
+
+func (b *prepareBackend) BlockNumber(context.Context) (uint64, error) {
+	b.checkedHead = true
+	return 10, nil
+}
+
+func TestPrepareExecute_FundingDecision(t *testing.T) {
+	payABI, err := filpay.FilPayMetaData.GetAbi()
 	if err != nil {
-		t.Fatalf("Prepare: %v", err)
+		t.Fatal(err)
 	}
-	if _, err := res.Transaction.Execute(
-		context.Background(),
-		payments.WithWait(time.Second),
-		payments.WithConfirmations(2),
-	); err != nil {
-		t.Fatalf("Execute: %v", err)
-	}
-	if !funder.called {
-		t.Fatal("funder.FundSync not invoked")
-	}
-	if funder.gotOpt != 4 {
-		t.Fatalf("funder got %d opts, want 4 (2 caller + approval decision + lockup period)", funder.gotOpt)
+	addresses := chain.Calibration.Addresses()
+	maxAllowance := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
+	for _, tt := range []struct {
+		name     string
+		deposit  int64
+		approve  bool
+		override bool
+		method   string
+	}{
+		{"deposit without probing approval", 1234, false, false, "depositWithPermit"},
+		{"deposit despite approval override", 1234, false, true, "depositWithPermit"},
+		{"deposit and approve", 1234, true, true, "depositWithPermitAndApproveOperator"},
+		{"approve only", 0, true, true, "setOperatorApproval"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			backend := &prepareBackend{}
+			pay, err := payments.New(payments.Options{
+				Backend:            backend,
+				ChainID:            314159,
+				FilPayAddress:      addresses.Payments,
+				WarmStorageAddress: addresses.FWSS,
+				USDFCTokenAddress:  addresses.USDFC,
+				Signer:             mustTestSigner(t).(signer.EVMSigner),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			svc := newTestService()
+			svc.funder = pay
+			input := &costs.MultiContextCosts{
+				DepositNeeded:        big.NewInt(tt.deposit),
+				NeedsFWSSMaxApproval: tt.approve,
+			}
+			if tt.approve {
+				input.RequiredLockupPeriod = big.NewInt(456)
+			}
+			res, err := svc.Prepare(t.Context(), &PrepareOptions{Costs: input})
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx := res.Transaction
+			if tx == nil || tx.IncludesApproval != tt.approve || tx.DepositAmount.Cmp(big.NewInt(tt.deposit)) != 0 {
+				t.Fatalf("unexpected preview: %+v", tx)
+			}
+			input.NeedsFWSSMaxApproval = !tt.approve
+			input.DepositNeeded.SetInt64(1)
+			tx.DepositAmount.SetInt64(2)
+			if tt.approve {
+				input.RequiredLockupPeriod.SetInt64(3)
+			}
+			opts := []payments.WriteOption{payments.WithWait(time.Second), payments.WithConfirmations(2), payments.WithSkipPrecheck()}
+			if tt.override {
+				opts = append(opts, payments.WithFundNeedsFwssApproval(!tt.approve), payments.WithFundApprovalLockupPeriod(big.NewInt(789)))
+			}
+			_, err = tx.Execute(t.Context(), opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(backend.sent) != 1 || !backend.checkedHead {
+				t.Fatalf("sent %d transactions, checked confirmations: %v", len(backend.sent), backend.checkedHead)
+			}
+			data := backend.sent[0].Data()
+			method, err := payABI.MethodById(data)
+			if err != nil || method.Name != tt.method {
+				t.Fatalf("got method %v, error %v, want %s", method, err, tt.method)
+			}
+			args := make(map[string]any)
+			if err := method.Inputs.UnpackIntoMap(args, data[4:]); err != nil {
+				t.Fatal(err)
+			}
+			if args["token"] != addresses.USDFC {
+				t.Fatalf("unexpected token: %v", args["token"])
+			}
+			if tt.deposit > 0 && (args["to"] != pay.Account() || args["amount"].(*big.Int).Cmp(big.NewInt(tt.deposit)) != 0) {
+				t.Fatalf("unexpected deposit: %v", args)
+			}
+			if tt.approve && (args["operator"] != addresses.FWSS ||
+				args["rateAllowance"].(*big.Int).Cmp(maxAllowance) != 0 ||
+				args["lockupAllowance"].(*big.Int).Cmp(maxAllowance) != 0 ||
+				args["maxLockupPeriod"].(*big.Int).Cmp(big.NewInt(456)) != 0 ||
+				(tt.deposit == 0 && args["approved"] != true)) {
+				t.Fatalf("unexpected approval: %v", args)
+			}
+		})
 	}
 }
 
 type mutatingFunder struct {
-	amounts   []*big.Int
-	optCounts []int
+	amounts []*big.Int
 }
 
-func (f *mutatingFunder) FundSync(_ context.Context, amount *big.Int, opts ...payments.WriteOption) (*sdktypes.WriteResult, error) {
+func (f *mutatingFunder) FundSync(_ context.Context, amount *big.Int, _ ...payments.WriteOption) (*sdktypes.WriteResult, error) {
 	f.amounts = append(f.amounts, new(big.Int).Set(amount))
-	f.optCounts = append(f.optCounts, len(opts))
 	amount.SetInt64(0)
 	return &sdktypes.WriteResult{Hash: common.HexToHash("0xdeadbeef")}, nil
 }
@@ -610,11 +674,6 @@ func TestPrepareExecute_UsesValuesFixedAtPrepare(t *testing.T) {
 			t.Fatalf("Execute call %d funded %s, want 1234", i, got)
 		}
 	}
-	for i, got := range funder.optCounts {
-		if got != 3 {
-			t.Fatalf("Execute call %d passed %d opts, want 3 (caller + approval decision + lockup period)", i, got)
-		}
-	}
 	for i, opt := range callerOpts[1:cap(callerOpts)] {
 		if opt != nil {
 			t.Fatalf("Execute wrote approval option into caller slice spare capacity at index %d", i+1)
@@ -623,64 +682,34 @@ func TestPrepareExecute_UsesValuesFixedAtPrepare(t *testing.T) {
 }
 
 func TestPrepare_RejectsInvalidNotReadyCosts(t *testing.T) {
-	uploadCtx := &fakeUploadContext{id: sdktypes.NewBigInt(1)}
-	tests := []struct {
-		name  string
-		opts  *PrepareOptions
-		setup func(*Service)
+	for _, tt := range []struct {
+		name    string
+		deposit *big.Int
+		approve bool
+		period  *big.Int
 	}{
-		{
-			name: "supplied nil deposit",
-			opts: &PrepareOptions{Costs: &costs.MultiContextCosts{Ready: false}},
-		},
-		{
-			name: "supplied negative deposit",
-			opts: &PrepareOptions{
-				Costs: &costs.MultiContextCosts{
-					Ready:         false,
-					DepositNeeded: big.NewInt(-1),
-				},
-			},
-		},
-		{
-			name: "calculated nil deposit",
-			opts: &PrepareOptions{
-				PieceSizes: []uint64{128},
-				Contexts: []StorageContext{
-					uploadCtx,
-				},
-			},
-			setup: func(svc *Service) {
-				svc.costCalc = &stubCostCalc{out: &costs.MultiContextCosts{Ready: false}}
-				svc.payerAddr = testPayer()
-			},
-		},
-		{
-			name: "calculated negative deposit",
-			opts: &PrepareOptions{
-				PieceSizes: []uint64{128},
-				Contexts: []StorageContext{
-					uploadCtx,
-				},
-			},
-			setup: func(svc *Service) {
-				svc.costCalc = &stubCostCalc{out: &costs.MultiContextCosts{
-					Ready:         false,
-					DepositNeeded: big.NewInt(-1),
-				}}
-				svc.payerAddr = testPayer()
-			},
-		},
-	}
-
-	for _, tt := range tests {
+		{"nil deposit", nil, false, nil},
+		{"negative deposit", big.NewInt(-1), false, nil},
+		{"nil period", big.NewInt(1), true, nil},
+		{"zero period", big.NewInt(0), true, big.NewInt(0)},
+		{"negative period", big.NewInt(1), true, big.NewInt(-1)},
+		{"overflow period", big.NewInt(1), true, new(big.Int).Lsh(big.NewInt(1), 256)},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			svc := newTestService()
-			if tt.setup != nil {
-				tt.setup(svc)
+			input := &costs.MultiContextCosts{
+				DepositNeeded:        tt.deposit,
+				NeedsFWSSMaxApproval: tt.approve,
+				RequiredLockupPeriod: tt.period,
 			}
+			_, err := svc.Prepare(t.Context(), &PrepareOptions{Costs: input})
+			assertInvalidArgument(t, err)
 
-			_, err := svc.Prepare(context.Background(), tt.opts)
+			svc.costCalc = &stubCostCalc{out: input}
+			_, err = svc.Prepare(t.Context(), &PrepareOptions{
+				PieceSizes: []uint64{128},
+				Contexts:   []StorageContext{&fakeUploadContext{id: sdktypes.NewBigInt(1)}},
+			})
 			assertInvalidArgument(t, err)
 		})
 	}

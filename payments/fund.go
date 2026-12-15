@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -113,7 +114,7 @@ func (s *Service) Fund(ctx context.Context, amount *big.Int, opts ...WriteOption
 // FundSync runs Fund and waits for the transaction to be mined. A positive
 // WithWait sets the timeout; omitted or non-positive values use five minutes.
 func (s *Service) FundSync(ctx context.Context, amount *big.Int, opts ...WriteOption) (*sdktypes.WriteResult, error) {
-	opts = append(opts, waitIfUnset)
+	opts = append(slices.Clip(opts), waitIfUnset)
 	return s.Fund(ctx, amount, opts...)
 }
 

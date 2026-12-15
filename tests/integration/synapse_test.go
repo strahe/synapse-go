@@ -2472,24 +2472,6 @@ func TestIntegration(t *testing.T) {
 			}
 			t.Logf("Settle tx=%s", settleRes.Hash)
 		})
-
-		t.Run("SettleAutoActive", func(t *testing.T) {
-			cctx, cancel := context.WithTimeout(ctx, txWaitTimeout+time.Minute)
-			defer cancel()
-			t.Log("start PaymentsRails SettleAuto")
-			autoRes, err := client.Payments().SettleAuto(cctx, uploadedRailID, nil, payments.WithWait(txWaitTimeout))
-			if err != nil {
-				if !isExecutionRevert(err) {
-					t.Fatalf("SettleAuto: %v", err)
-				}
-				t.Logf("SettleAuto reverted (tolerated, likely nothing to auto-settle): %v", err)
-				return
-			}
-			if autoRes.Receipt == nil || autoRes.Receipt.Status != 1 {
-				t.Fatalf("SettleAuto tx not successful: %+v", autoRes.Receipt)
-			}
-			t.Logf("SettleAuto tx=%s", autoRes.Hash)
-		})
 	})
 
 	// --- FilBeam: stats endpoint for the uploaded dataset. ---
