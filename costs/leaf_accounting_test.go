@@ -268,6 +268,11 @@ func (b forbiddenCostBackend) BlockNumber(context.Context) (uint64, error) {
 }
 
 func TestCostServices_RejectInvalidArgumentsBeforeReads(t *testing.T) {
+	optsWith := func(edit func(*UploadCostOptions)) *UploadCostOptions {
+		opts := existingUploadCostOptions(bi(0))
+		edit(opts)
+		return opts
+	}
 	for _, tc := range []struct {
 		name  string
 		sizes []uint64
@@ -280,12 +285,13 @@ func TestCostServices_RejectInvalidArgumentsBeforeReads(t *testing.T) {
 		{"above maximum", []uint64{chain.MaxUploadSize + 1}, &UploadCostOptions{IsNewDataSet: true}},
 		{"nil options", []uint64{128}, nil},
 		{"empty options", []uint64{128}, &UploadCostOptions{}},
-		{"negative leaves", []uint64{128}, &UploadCostOptions{CurrentDataSetLeafCount: bi(-1)}},
-		{"missing reserve", []uint64{128}, &UploadCostOptions{CurrentDataSetLeafCount: new(big.Int), PDPEndEpoch: new(types.Epoch)}},
-		{"negative reserve", []uint64{128}, &UploadCostOptions{CurrentDataSetLeafCount: new(big.Int), CurrentLifecycleReserveBalance: bi(-1), PDPEndEpoch: new(types.Epoch)}},
-		{"missing pending", []uint64{128}, &UploadCostOptions{CurrentDataSetLeafCount: bi(0), CurrentLifecycleReserveBalance: bi(0), PDPEndEpoch: new(types.Epoch), Pricing: railPricing(0, 10)}},
-		{"negative pending", []uint64{128}, &UploadCostOptions{CurrentDataSetLeafCount: new(big.Int), CurrentLifecycleReserveBalance: new(big.Int), PendingOneTimePayments: bi(-1), PDPEndEpoch: new(types.Epoch)}},
-		{"missing end epoch", []uint64{128}, &UploadCostOptions{CurrentDataSetLeafCount: new(big.Int), CurrentLifecycleReserveBalance: new(big.Int)}},
+		{"missing leaves", []uint64{128}, existingUploadCostOptions(nil)},
+		{"negative leaves", []uint64{128}, existingUploadCostOptions(bi(-1))},
+		{"missing reserve", []uint64{128}, optsWith(func(o *UploadCostOptions) { o.CurrentLifecycleReserveBalance = nil })},
+		{"negative reserve", []uint64{128}, optsWith(func(o *UploadCostOptions) { o.CurrentLifecycleReserveBalance = bi(-1) })},
+		{"missing pending", []uint64{128}, optsWith(func(o *UploadCostOptions) { o.PendingOneTimePayments = nil })},
+		{"negative pending", []uint64{128}, optsWith(func(o *UploadCostOptions) { o.PendingOneTimePayments = bi(-1) })},
+		{"missing end epoch", []uint64{128}, optsWith(func(o *UploadCostOptions) { o.PDPEndEpoch = nil })},
 		{"negative runway", []uint64{128}, &UploadCostOptions{IsNewDataSet: true, ExtraRunwayEpochs: -1}},
 		{"negative buffer", []uint64{128}, &UploadCostOptions{IsNewDataSet: true, BufferEpochs: new(int64(-1))}},
 	} {

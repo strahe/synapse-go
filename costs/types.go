@@ -95,7 +95,8 @@ type AdditionalLockupCalculation struct {
 	PieceSizes []uint64
 	PriceList  *warmstorage.PriceList
 	// LockupPeriod overrides the price list's default period for creation
-	// and reserve replenishment. Nil uses the price list.
+	// and reserve replenishment. Nil or nonpositive values use the price
+	// list default, falling back to [DefaultLockupPeriod].
 	LockupPeriod                   *big.Int
 	IsNewDataSet                   bool
 	EnableCDN                      bool

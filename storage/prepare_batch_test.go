@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+
 	"github.com/strahe/synapse-go/costs"
 	"github.com/strahe/synapse-go/types"
 	"github.com/strahe/synapse-go/warmstorage"
@@ -171,6 +173,55 @@ func TestPrepareSharedTargetChangesDuringLookup(t *testing.T) {
 				t.Fatalf("err=%v want %v", err, want)
 			}
 		})
+	}
+}
+
+type failingPrepareCalculator func() error
+
+func (fail failingPrepareCalculator) CalculateMultiContextCosts(context.Context, common.Address, []uint64, []costs.MultiContextRef, *costs.UploadCostOptions) (*costs.MultiContextCosts, error) {
+	return nil, fail()
+}
+
+func TestPrepareRechecksSharedTargetAfterFailure(t *testing.T) {
+	cause := errors.New("backend unavailable")
+	for _, stage := range []string{"lookup", "pricing"} {
+		for _, action := range []string{"stable", "changed", "closed"} {
+			t.Run(stage+"/"+action, func(t *testing.T) {
+				svc, b, target, key, ref := prepareSharedFixture(t)
+				state := &uploadBatchNewTarget{
+					clientDataSetID: ref.ClientDataSetID(), ref: &ref,
+					refVisible: stage == "pricing", changed: make(chan struct{}),
+				}
+				b.newTargets[key] = state
+				fail := func() error {
+					switch action {
+					case "changed":
+						b.mu.Lock()
+						state.ref = nil
+						state.notifyLocked()
+						b.mu.Unlock()
+					case "closed":
+						if err := b.Close(); err != nil {
+							t.Fatal(err)
+						}
+					}
+					return cause
+				}
+				if stage == "lookup" {
+					target.findDataSetFn = func(context.Context, types.BigInt) (DataSetRef, bool, error) {
+						return DataSetRef{}, false, fail()
+					}
+				} else {
+					svc.costCalc = failingPrepareCalculator(fail)
+				}
+				result, err := svc.Prepare(t.Context(), &PrepareOptions{PieceSizes: []uint64{127}, Contexts: []StorageContext{target}})
+				if result != nil || errors.Is(err, ErrClosed) != (action == "closed") ||
+					errors.Is(err, ErrUploadTargetPending) != (action == "changed") ||
+					(action != "closed" && !errors.Is(err, cause)) {
+					t.Fatalf("result=%+v err=%v", result, err)
+				}
+			})
+		}
 	}
 }
 

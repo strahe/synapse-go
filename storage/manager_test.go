@@ -63,6 +63,18 @@ func (c *managerCostCalculator) CalculateMultiContextCosts(
 	return c.result, c.err
 }
 
+func activeManagerCostRef(id *types.BigInt, leaves int64, withCDN bool) ContextCostRef {
+	return ContextCostRef{
+		DataSetID:                      id,
+		Pricing:                        &costs.DataSetPricing{StorageTermsID: new(common.Hash), PaymentRate: big.NewInt(17), LockupPeriod: big.NewInt(31)},
+		CurrentDataSetLeafCount:        big.NewInt(leaves),
+		CurrentLifecycleReserveBalance: big.NewInt(500),
+		PendingOneTimePayments:         big.NewInt(7),
+		PDPEndEpoch:                    new(types.Epoch),
+		WithCDN:                        withCDN,
+	}
+}
+
 func TestServiceManagerFacades_ForwardConfiguredInputs(t *testing.T) {
 	defaultPayer := common.HexToAddress("0x1001")
 	override := common.HexToAddress("0x2002")
@@ -97,21 +109,10 @@ func TestServiceManagerFacades_ForwardConfiguredInputs(t *testing.T) {
 
 	dataSetID := types.NewBigInt(7)
 	otherDataSetID := types.NewBigInt(8)
-	activeRef := func(id *types.BigInt, leaves int64, withCDN bool) ContextCostRef {
-		return ContextCostRef{
-			DataSetID:                      id,
-			Pricing:                        &costs.DataSetPricing{StorageTermsID: new(common.Hash), PaymentRate: big.NewInt(17), LockupPeriod: big.NewInt(31)},
-			CurrentDataSetLeafCount:        big.NewInt(leaves),
-			CurrentLifecycleReserveBalance: big.NewInt(500),
-			PendingOneTimePayments:         big.NewInt(7),
-			PDPEndEpoch:                    new(types.Epoch),
-			WithCDN:                        withCDN,
-		}
-	}
 	refs := []ContextCostRef{
 		{Provider: testProvider(), CurrentDataSetLeafCount: big.NewInt(9999), Pricing: &costs.DataSetPricing{}},
-		activeRef(&dataSetID, 2048, false),
-		activeRef(&otherDataSetID, 8192, true),
+		activeManagerCostRef(&dataSetID, 2048, false),
+		activeManagerCostRef(&otherDataSetID, 8192, true),
 	}
 	opts := MultiCostOptions{EnableCDN: true, ExtraRunwayEpochs: 7, BufferEpochs: new(int64(0))}
 	gotCosts, err := svc.CalculateMultiContextCosts(context.Background(), []uint64{128, 190}, refs, opts, common.Address{})
@@ -188,6 +189,11 @@ func TestServiceManagerFacades_ForwardConfiguredInputs(t *testing.T) {
 
 func TestCalculateMultiContextCosts_RejectsInvalidPlansBeforeCalculator(t *testing.T) {
 	dataSetID := types.NewBigInt(10)
+	refsWith := func(edit func(*ContextCostRef)) []ContextCostRef {
+		ref := activeManagerCostRef(&dataSetID, 0, false)
+		edit(&ref)
+		return []ContextCostRef{ref}
+	}
 	for _, tc := range []struct {
 		name  string
 		sizes []uint64
@@ -199,15 +205,15 @@ func TestCalculateMultiContextCosts_RejectsInvalidPlansBeforeCalculator(t *testi
 		{"zero piece", []uint64{128, 0}, []ContextCostRef{{}}, MultiCostOptions{}},
 		{"below minimum", []uint64{chain.MinUploadSize - 1}, []ContextCostRef{{}}, MultiCostOptions{}},
 		{"above maximum", []uint64{chain.MaxUploadSize + 1}, []ContextCostRef{{}}, MultiCostOptions{}},
-		{"missing leaves", []uint64{128}, []ContextCostRef{{DataSetID: &dataSetID, CurrentLifecycleReserveBalance: new(big.Int), PendingOneTimePayments: new(big.Int), PDPEndEpoch: new(types.Epoch)}}, MultiCostOptions{}},
 		{"pending only", []uint64{128}, []ContextCostRef{{DataSetID: &dataSetID, PendingOneTimePayments: new(big.Int)}}, MultiCostOptions{}},
 		{"pricing only", []uint64{128}, []ContextCostRef{{DataSetID: &dataSetID, Pricing: &costs.DataSetPricing{}}}, MultiCostOptions{}},
-		{"missing pricing", []uint64{128}, []ContextCostRef{{DataSetID: &dataSetID, CurrentDataSetLeafCount: new(big.Int), CurrentLifecycleReserveBalance: new(big.Int), PendingOneTimePayments: new(big.Int), PDPEndEpoch: new(types.Epoch)}}, MultiCostOptions{}},
-		{"negative leaves", []uint64{128}, []ContextCostRef{{DataSetID: &dataSetID, CurrentDataSetLeafCount: big.NewInt(-1)}}, MultiCostOptions{}},
-		{"missing reserve", []uint64{128}, []ContextCostRef{{DataSetID: &dataSetID, CurrentDataSetLeafCount: new(big.Int), PDPEndEpoch: new(types.Epoch)}}, MultiCostOptions{}},
-		{"negative reserve", []uint64{128}, []ContextCostRef{{DataSetID: &dataSetID, CurrentDataSetLeafCount: new(big.Int), CurrentLifecycleReserveBalance: big.NewInt(-1), PDPEndEpoch: new(types.Epoch)}}, MultiCostOptions{}},
-		{"negative pending", []uint64{128}, []ContextCostRef{{DataSetID: &dataSetID, CurrentDataSetLeafCount: new(big.Int), CurrentLifecycleReserveBalance: new(big.Int), PendingOneTimePayments: big.NewInt(-1), PDPEndEpoch: new(types.Epoch)}}, MultiCostOptions{}},
-		{"missing end epoch", []uint64{128}, []ContextCostRef{{DataSetID: &dataSetID, CurrentDataSetLeafCount: new(big.Int), CurrentLifecycleReserveBalance: new(big.Int), PendingOneTimePayments: new(big.Int)}}, MultiCostOptions{}},
+		{"missing pricing", []uint64{128}, refsWith(func(r *ContextCostRef) { r.Pricing = nil }), MultiCostOptions{}},
+		{"missing leaves", []uint64{128}, refsWith(func(r *ContextCostRef) { r.CurrentDataSetLeafCount = nil }), MultiCostOptions{}},
+		{"negative leaves", []uint64{128}, refsWith(func(r *ContextCostRef) { r.CurrentDataSetLeafCount = big.NewInt(-1) }), MultiCostOptions{}},
+		{"missing reserve", []uint64{128}, refsWith(func(r *ContextCostRef) { r.CurrentLifecycleReserveBalance = nil }), MultiCostOptions{}},
+		{"negative reserve", []uint64{128}, refsWith(func(r *ContextCostRef) { r.CurrentLifecycleReserveBalance = big.NewInt(-1) }), MultiCostOptions{}},
+		{"negative pending", []uint64{128}, refsWith(func(r *ContextCostRef) { r.PendingOneTimePayments = big.NewInt(-1) }), MultiCostOptions{}},
+		{"missing end epoch", []uint64{128}, refsWith(func(r *ContextCostRef) { r.PDPEndEpoch = nil }), MultiCostOptions{}},
 		{"negative runway", []uint64{128}, []ContextCostRef{{}}, MultiCostOptions{ExtraRunwayEpochs: -1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

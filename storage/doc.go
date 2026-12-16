@@ -222,16 +222,12 @@
 // same plan applies to each context; piece count is derived from the list.
 // Existing contexts, and [ContextCostRef] values that carry only a data set
 // ID, are priced using the data set, leaf count and payment rail at a
-// common block. The root client supplies [Options.DataSetCostReader],
-// [Options.PaymentToken] and [Options.RecordKeeper]. Without these, the
-// service returns [ErrUninitialized] for such estimates. New targets, refs
-// with explicit state and precomputed costs do not need them.
+// common block. The root client supplies [Options.PaymentToken] and
+// [Options.RecordKeeper]. It supplies [Options.DataSetCostReader] when the
+// resolved PDPVerifier address is nonzero. New targets, refs with explicit
+// state and precomputed costs do not require this reader.
 // Existing uploads require known default USDFC terms and a reader on the
 // target context. See [WithFWSSDataSetReader].
-// Reader results must be non-nil and non-negative; zero means known empty.
-// Read errors retain their original cause and unavailable datasets retain
-// [ErrDataSetUnavailable]. Invalid successful reader results return ordinary
-// errors, rather than caller argument or unavailable-dataset errors.
 //
 // UploadToContexts does not select replacements. The first context stores the
 // reader; later contexts pull from it, waiting while a provider's pull queue is

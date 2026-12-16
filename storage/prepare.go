@@ -65,14 +65,17 @@ type PrepareResult struct {
 }
 
 // Prepare returns the funding transaction needed, if any, to cover one upload
-// of PieceSizes across the supplied contexts. Existing data sets require a
-// DataSetCostReader, PaymentToken and RecordKeeper. Missing configuration returns
-// [ErrUninitialized], and unavailable data sets return [ErrDataSetUnavailable].
+// of PieceSizes across the supplied contexts. A missing or mismatched payer,
+// chain ID or [Options.RecordKeeper] returns [ErrInvalidArgument]. Pricing an
+// existing data set without [Options.DataSetCostReader] or [Options.PaymentToken]
+// returns [ErrUninitialized]. Supplying [PrepareOptions.Costs] skips these checks.
+//
 // An unbound context uses the service batcher's shared target when available.
+// A terminated shared target is priced as a new data set. An explicitly bound
+// terminated target returns [DataSetPDPPaymentTerminatedError].
 // [ErrUploadTargetPending] means the target is not yet stable enough to price.
 // After a failed creation, a successful lookup with no match prices a new
 // data set. This does not establish that retrying the upload is safe.
-// Precomputed Costs bypasses these reads.
 func (s *Service) Prepare(ctx context.Context, opts *PrepareOptions) (*PrepareResult, error) {
 	if err := s.checkInit(); err != nil {
 		return nil, err
@@ -206,7 +209,7 @@ func (s *Service) prepareCosts(ctx context.Context, opts *PrepareOptions) (*cost
 	if s.costCalc == nil {
 		return nil, fmt.Errorf("%w: no CostCalculator configured", ErrUninitialized)
 	}
-	var snapshots []batchCostTarget
+	var snapshots []batchTargetSnapshot
 	if b := s.uploadBatcher; b != nil {
 		var release func()
 		ctx, release = b.bindContext(ctx)
@@ -220,26 +223,30 @@ func (s *Service) prepareCosts(ctx context.Context, opts *PrepareOptions) (*cost
 	if err := uploadBatchContextError(ctx, nil); err != nil {
 		return nil, err
 	}
+	var summary *costs.MultiContextCosts
 	refs, err := s.prepareRefs(ctx, opts, snapshots)
-	if err != nil {
-		return nil, uploadBatchContextError(ctx, err)
+	if err == nil {
+		summary, err = s.calculateMultiContextCosts(ctx, s.payerAddr, opts.PieceSizes, refs, MultiCostOptions{
+			ExtraRunwayEpochs: opts.ExtraRunwayEpochs,
+			BufferEpochs:      opts.BufferEpochs,
+		})
 	}
-	summary, err := s.calculateMultiContextCosts(ctx, s.payerAddr, opts.PieceSizes, refs, MultiCostOptions{
-		ExtraRunwayEpochs: opts.ExtraRunwayEpochs,
-		BufferEpochs:      opts.BufferEpochs,
-	})
-	if err := uploadBatchContextError(ctx, err); err != nil {
-		return nil, err
-	}
+	err = uploadBatchContextError(ctx, err)
 	if s.uploadBatcher != nil {
-		if err := s.uploadBatcher.checkCostTargets(snapshots); err != nil {
-			return nil, err
+		if targetErr := s.uploadBatcher.checkCostTargets(snapshots); targetErr != nil {
+			if err == nil || errors.Is(targetErr, ErrClosed) {
+				return nil, targetErr
+			}
+			return nil, errors.Join(targetErr, err)
 		}
+	}
+	if err != nil {
+		return nil, err
 	}
 	return summary, nil
 }
 
-func (s *Service) prepareRefs(ctx context.Context, opts *PrepareOptions, snapshots []batchCostTarget) ([]ContextCostRef, error) {
+func (s *Service) prepareRefs(ctx context.Context, opts *PrepareOptions, snapshots []batchTargetSnapshot) ([]ContextCostRef, error) {
 	refs := make([]ContextCostRef, len(opts.Contexts))
 	var existing []dataSetCostTarget
 	for i, target := range opts.Contexts {
@@ -254,6 +261,9 @@ func (s *Service) prepareRefs(ctx context.Context, opts *PrepareOptions, snapsho
 				return nil, fmt.Errorf("contexts[%d]: %w", i, err)
 			}
 			if ref == nil {
+				if snapshots[i].ref != nil {
+					return nil, ErrUploadTargetPending
+				}
 				continue
 			}
 			dataSet = *ref

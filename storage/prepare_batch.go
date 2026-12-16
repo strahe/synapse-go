@@ -10,15 +10,15 @@ import (
 
 // A snapshot tracks the existing change channel without joining a batch.
 // A nil channel means the key did not exist when pricing started.
-type batchCostTarget struct {
+type batchTargetSnapshot struct {
 	key      string
 	changed  <-chan struct{}
 	ref      *DataSetRef
 	lookupID *types.BigInt
 }
 
-func (b *UploadBatcher) snapshotCostTargets(contexts []StorageContext) ([]batchCostTarget, error) {
-	targets := make([]batchCostTarget, len(contexts))
+func (b *UploadBatcher) snapshotCostTargets(contexts []StorageContext) ([]batchTargetSnapshot, error) {
+	targets := make([]batchTargetSnapshot, len(contexts))
 	for i, target := range contexts {
 		if err := b.validateTarget(target); err != nil {
 			return nil, err
@@ -47,18 +47,20 @@ func (b *UploadBatcher) snapshotCostTargets(contexts []StorageContext) ([]batchC
 		if state.phase != uploadBatchNewTargetIdle {
 			return nil, ErrUploadTargetPending
 		}
-		t.changed = state.changed
-		if state.ref != nil {
-			t.ref = new(copyDataSetRef(*state.ref))
-		}
-		if state.needsLookup || (state.ref != nil && !state.refVisible) {
-			t.lookupID = new(state.clientDataSetID.Copy())
-		}
+		t.captureLocked(state)
 	}
 	return targets, nil
 }
 
-func (t batchCostTarget) resolve(ctx context.Context, target uploadBatchUnboundTarget) (*DataSetRef, error) {
+func (t *batchTargetSnapshot) captureLocked(state *uploadBatchNewTarget) {
+	t.changed = state.changed
+	t.ref = copyDataSetRefPtr(state.ref)
+	if state.needsLookup || (state.ref != nil && !state.refVisible) {
+		t.lookupID = new(state.clientDataSetID.Copy())
+	}
+}
+
+func (t batchTargetSnapshot) resolve(ctx context.Context, target uploadBatchUnboundTarget) (*DataSetRef, error) {
 	if t.lookupID == nil {
 		return t.ref, nil
 	}
@@ -69,10 +71,7 @@ func (t batchCostTarget) resolve(ctx context.Context, target uploadBatchUnboundT
 		return nil, nil
 	case err != nil:
 		return nil, fmt.Errorf("recover shared data set: %w", err)
-	case !found && t.ref != nil:
-		return nil, ErrUploadTargetPending
 	case !found:
-		// The next upload can create with the original client ID.
 		return nil, nil
 	case !ref.valid() || !ref.ProviderID().Equal(target.ProviderID()) || !ref.ClientDataSetID().Equal(*t.lookupID):
 		return nil, ErrDataSetCorrelationConflict
@@ -81,7 +80,7 @@ func (t batchCostTarget) resolve(ctx context.Context, target uploadBatchUnboundT
 	}
 }
 
-func (b *UploadBatcher) checkCostTargets(targets []batchCostTarget) error {
+func (b *UploadBatcher) checkCostTargets(targets []batchTargetSnapshot) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {

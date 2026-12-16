@@ -18,7 +18,6 @@ import (
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/signer"
 	"github.com/strahe/synapse-go/types"
-	"github.com/strahe/synapse-go/warmstorage"
 )
 
 const (
@@ -564,19 +563,29 @@ func (b *UploadBatcher) checkSharedUpload(ctx context.Context, target StorageCon
 	if err != nil {
 		return err
 	}
+	var snapshot batchTargetSnapshot
 	b.mu.Lock()
 	state := b.newTargets[key]
-	if state == nil || state.ref == nil {
+	if state == nil || (state.ref == nil && !state.needsLookup) {
 		b.mu.Unlock()
 		return nil
 	}
-	id, visible := state.ref.DataSetID(), state.refVisible
+	snapshot.captureLocked(state)
 	b.mu.Unlock()
 
-	err = checkUploadDataSet(ctx, target.dataSetReader(), id)
-	if !visible && errors.Is(err, warmstorage.ErrNotFound) {
+	unbound, ok := target.(uploadBatchUnboundTarget)
+	if !ok {
+		return fmt.Errorf("%w: unbound context cannot join a shared data set", ErrInvalidArgument)
+	}
+	ref, err := snapshot.resolve(ctx, unbound)
+	if snapshot.ref == nil && errors.Is(err, ErrUninitialized) {
+		// Failed creates can retry with their original client ID without a reader.
 		return nil
 	}
+	if err != nil || ref == nil {
+		return err
+	}
+	err = checkUploadDataSet(ctx, target.dataSetReader(), ref.dataSetID)
 	if _, ended := errors.AsType[*DataSetPDPPaymentTerminatedError](err); ended {
 		return nil
 	}
@@ -1455,22 +1464,30 @@ func (b *UploadBatcher) authorizePull(ctx context.Context, target StorageContext
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", op, err)
 	}
-	plan, err := b.resolveSharedDataSet(ctx, key, target.(uploadBatchUnboundTarget), false)
-	if err != nil {
-		return nil, nil, fmt.Errorf("%s: %w", op, err)
-	}
-	if plan.ref != nil {
+	for {
+		plan, err := b.resolveSharedDataSet(ctx, key, target.(uploadBatchUnboundTarget), false)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", op, err)
+		}
+		if plan.ref == nil {
+			extraData, _, err := presignCommitAuthorization(ctx, op, auth, nil, pieces, &plan.clientDataSetID)
+			if err != nil {
+				return nil, nil, err
+			}
+			return target, extraData, nil
+		}
+		if err := checkUploadDataSet(ctx, plan.target.dataSetReader(), plan.ref.dataSetID); err != nil {
+			if b.forgetTerminatedSharedDataSet(plan.state, *plan.ref, err) {
+				continue
+			}
+			return nil, nil, fmt.Errorf("%s: %w", op, err)
+		}
 		extraData, _, err := presignCommitAuthorization(ctx, op, auth, plan.ref, pieces, nil)
 		if err != nil {
 			return nil, nil, err
 		}
 		return plan.target, extraData, nil
 	}
-	extraData, _, err := presignCommitAuthorization(ctx, op, auth, nil, pieces, &plan.clientDataSetID)
-	if err != nil {
-		return nil, nil, err
-	}
-	return target, extraData, nil
 }
 
 // Flush waits for uploads started before this call to reach the batcher,

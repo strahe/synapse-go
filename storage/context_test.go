@@ -1873,8 +1873,12 @@ func TestAppendRequiresKnownDefaultTerms(t *testing.T) {
 			if _, err := target.Upload(t.Context(), strings.NewReader("payload"), nil); !errors.Is(err, tc.want) {
 				t.Fatalf("upload error = %v, want %v", err, tc.want)
 			}
-			if _, err := newTestService().UploadToContexts(t.Context(), strings.NewReader("payload"), []StorageContext{target}, nil); !errors.Is(err, tc.want) {
-				t.Fatalf("service upload error = %v, want %v", err, tc.want)
+			for _, serviceReader := range []FWSSDataSetReader{nil, defaultTermsReader{}} {
+				svc := newTestService()
+				svc.dsReader = serviceReader
+				if _, err := svc.UploadToContexts(t.Context(), strings.NewReader("payload"), []StorageContext{target}, nil); !errors.Is(err, tc.want) {
+					t.Fatalf("service reader %T: upload error = %v, want %v", serviceReader, err, tc.want)
+				}
 			}
 		})
 	}

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"reflect"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -505,13 +506,13 @@ func (s *Service) validateUploadContextsWritable(ctx context.Context, contexts [
 			continue
 		}
 		reader := target.dataSetReader()
-		if reader == nil {
-			return fmt.Errorf("%w: no FWSSDataSetReader on context for data set %s", ErrUninitialized, ref.dataSetID)
-		}
-		if s.dsReader != nil {
-			reader = s.dsReader
-		}
 		if err := checkUploadDataSet(ctx, reader, ref.dataSetID); err != nil {
+			return err
+		}
+		if s.dsReader == nil || (reflect.ValueOf(reader).Comparable() && s.dsReader == reader) {
+			continue
+		}
+		if err := checkUploadDataSet(ctx, s.dsReader, ref.dataSetID); err != nil {
 			return err
 		}
 	}

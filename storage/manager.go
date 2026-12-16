@@ -79,15 +79,16 @@ func (s *Service) GetStorageInfo(ctx context.Context, opts *GetStorageInfoOption
 // chain.MaxUploadSize. A zero payer uses the configured default payer.
 //
 // A ref that carries a DataSetID and no state fields is priced from the data
-// set's current on-chain state. This needs [Options.DataSetCostReader],
-// [Options.PaymentToken] and [Options.RecordKeeper] and returns [ErrUninitialized] without
-// them. Read errors keep their cause: a data set that is missing from
-// PDPVerifier or no longer live there returns [ErrDataSetUnavailable], and
-// one the configured FWSS has no record of returns [warmstorage.ErrNotFound].
-// An ended data set returns [DataSetPDPPaymentTerminatedError], and one owned
-// by another payer [ErrInvalidArgument]. A ref that carries a DataSetID and
-// any state field must also set a non-negative leaf count and lifecycle
-// reserve balance and pending fees, [costs.DataSetPricing] and a zero PDP end epoch.
+// set's current on-chain state. Missing [Options.DataSetCostReader],
+// [Options.PaymentToken] or [Options.RecordKeeper] returns [ErrUninitialized].
+// An ended data set returns [DataSetPDPPaymentTerminatedError] even when
+// PDPVerifier reports [ErrDataSetUnavailable]. Other read failures retain
+// their cause, including [warmstorage.ErrNotFound] for a missing FWSS record.
+// A data set owned by another payer returns [ErrInvalidArgument].
+//
+// A ref with a DataSetID and any explicit state requires non-negative leaf
+// count, reserve balance and pending fees, [costs.DataSetPricing] and a zero
+// PDP end epoch.
 func (s *Service) CalculateMultiContextCosts(ctx context.Context, pieceSizes []uint64, refs []ContextCostRef, opts MultiCostOptions, payer common.Address) (*costs.MultiContextCosts, error) {
 	if err := s.checkInit(); err != nil {
 		return nil, err
