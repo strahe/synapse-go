@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"math/big"
-	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -134,6 +134,28 @@ func TestFund_StandaloneApprovalLockupPeriodFallback(t *testing.T) {
 	}
 }
 
+func TestFundSync_SharedOptions(t *testing.T) {
+	s, mb := newTestService(t)
+	s.warmStorage = operatorAddr
+	s.usdfcToken = tokenAddr
+	opts := []WriteOption{WithFundNeedsFwssApproval(false), WithFundNeedsFwssApproval(true)}
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			if _, err := s.FundSync(t.Context(), new(big.Int), opts[:1]...); !errors.Is(err, ErrNothingToFund) {
+				t.Errorf("FundSync: %v, want ErrNothingToFund", err)
+			}
+		})
+	}
+	wg.Wait()
+	if _, err := s.Fund(t.Context(), new(big.Int), opts...); err != nil {
+		t.Fatal(err)
+	}
+	if len(mb.sent) != 1 {
+		t.Fatalf("sent %d transactions, want one approval", len(mb.sent))
+	}
+}
+
 func TestFundSync_WaitTimeout(t *testing.T) {
 	for _, tt := range []struct {
 		name string
@@ -196,32 +218,6 @@ func sentApprovalMaxLockupPeriod(t *testing.T, mb *mockBackend) *big.Int {
 		t.Fatalf("unpack setOperatorApproval: %v", err)
 	}
 	return args[5].(*big.Int)
-}
-
-func TestSettleAuto_NoSignerFailsBeforeFetchingRail(t *testing.T) {
-	s, mb := newTestServiceWith(t, nil)
-	mb.setFilPayReply(t, filPayAddr, "getRail", filpaybind.FilecoinPayV1RailView{
-		Token:               tokenAddr,
-		From:                otherAddr,
-		To:                  operatorAddr,
-		Operator:            operatorAddr,
-		Validator:           common.HexToAddress("0x5555555555555555555555555555555555555555"),
-		PaymentRate:         big.NewInt(1),
-		LockupPeriod:        big.NewInt(1),
-		LockupFixed:         big.NewInt(0),
-		SettledUpTo:         big.NewInt(0),
-		EndEpoch:            big.NewInt(0),
-		CommissionRateBps:   big.NewInt(0),
-		ServiceFeeRecipient: common.Address{},
-	})
-
-	_, err := s.SettleAuto(context.Background(), sdktypes.NewBigInt(1), nil)
-	if err == nil || !strings.Contains(err.Error(), "signer required for write methods") {
-		t.Fatalf("SettleAuto no signer err=%v, want signer-required error", err)
-	}
-	if _, ok := mb.lastIn[filPayAddr.Hex()+":getRail"]; ok {
-		t.Fatal("SettleAuto fetched rail before checking signer")
-	}
 }
 
 func TestGetRailsAsPayer_ExplicitPageOptions(t *testing.T) {

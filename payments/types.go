@@ -16,9 +16,9 @@ type AccountState struct {
 	LockupCurrent       *big.Int
 	LockupRate          *big.Int
 	LockupLastSettledAt *big.Int
-	// FundedUntilEpoch is the forward-looking epoch at which the account's
-	// available funds will be exhausted at the current lockup rate.
-	// Sourced from getAccountInfoIfSettled(); zero when LockupRate is zero.
+	// FundedUntilEpoch is the epoch at which Filecoin Pay projects the
+	// account's available funds will run out. A zero lockup rate gives
+	// 2^256-1. Native FIL wallet queries return zero.
 	FundedUntilEpoch *big.Int
 	availableFunds   *big.Int
 }

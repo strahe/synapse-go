@@ -782,6 +782,7 @@ func TestAuthorizationExpired(t *testing.T) {
 		{name: "past", exp: 99, now: 100, want: true},
 		{name: "same second", exp: 100, now: 100, want: false},
 		{name: "future", exp: 101, now: 100, want: false},
+		{name: "zero at epoch", exp: 0, now: 0, want: true},
 		{name: "zero before now", exp: 0, now: 1, want: true},
 	}
 	for _, tt := range tests {
@@ -1249,21 +1250,24 @@ func TestSessionKey_HasPermission(t *testing.T) {
 }
 
 func TestSessionKey_HasPermissionAt(t *testing.T) {
-	expiry := uint64(2000000000)
-	sk := SessionKey{
-		Expirations: Expirations{
-			CreateDataSetPermission(): expiry,
-		},
-	}
-
-	before := time.Unix(1999999999, 0)
-	after := time.Unix(2000000001, 0)
-
-	if !sk.HasPermissionAt(before, CreateDataSetPermission()) {
-		t.Error("expected true before expiry")
-	}
-	if sk.HasPermissionAt(after, CreateDataSetPermission()) {
-		t.Error("expected false after expiry")
+	sk := SessionKey{Expirations: Expirations{
+		CreateDataSetPermission(): 100,
+		AddPiecesPermission():     0,
+	}}
+	for _, tt := range []struct {
+		permission Permission
+		at         time.Time
+		want       bool
+	}{
+		{CreateDataSetPermission(), time.Unix(99, 0), true},
+		{CreateDataSetPermission(), time.Unix(100, 999_999_999), true},
+		{CreateDataSetPermission(), time.Unix(101, 0), false},
+		{AddPiecesPermission(), time.Unix(0, 0), false},
+		{TerminateServicePermission(), time.Unix(0, 0), false},
+	} {
+		if got := sk.HasPermissionAt(tt.at, tt.permission); got != tt.want {
+			t.Errorf("%s at %v = %v, want %v", permissionLabel(tt.permission), tt.at, got, tt.want)
+		}
 	}
 }
 

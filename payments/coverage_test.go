@@ -89,24 +89,26 @@ func TestGetRailsAsPayee_PaginatesAndUnpacks(t *testing.T) {
 // Settle / SettleTerminatedRail
 // ------------------------------------------------------------------
 
-func TestSettle_HappyPath(t *testing.T) {
-	s, mb := newTestService(t)
-	if _, err := s.Settle(context.Background(), sdktypes.NewBigInt(7), big.NewInt(100)); err != nil {
-		t.Fatalf("Settle: %v", err)
+func assertSettlementCall(t *testing.T, mb *mockBackend, method string, args ...any) {
+	t.Helper()
+	want, err := mb.filPayABI.Pack(method, args...)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if len(mb.sent) != 1 {
-		t.Fatalf("sent tx count = %d, want 1", len(mb.sent))
+		t.Fatalf("sent %d transactions, want 1", len(mb.sent))
 	}
-	args, err := mb.filPayABI.Methods["settleRail"].Inputs.Unpack(mb.sent[0].Data()[4:])
-	if err != nil {
-		t.Fatalf("unpack settleRail: %v", err)
+	if got := mb.sent[0].Data(); !bytes.Equal(got, want) {
+		t.Fatalf("calldata = %x, want %s %x", got, method, want)
 	}
-	if got := args[0].(*big.Int); got.Cmp(big.NewInt(7)) != 0 {
-		t.Fatalf("railId arg = %s, want 7", got)
+}
+
+func TestSettle_HappyPath(t *testing.T) {
+	s, mb := newTestService(t)
+	if _, err := s.Settle(t.Context(), sdktypes.NewBigInt(7), big.NewInt(100)); err != nil {
+		t.Fatalf("Settle: %v", err)
 	}
-	if got := args[1].(*big.Int); got.Cmp(big.NewInt(100)) != 0 {
-		t.Fatalf("untilEpoch arg = %s, want 100", got)
-	}
+	assertSettlementCall(t, mb, "settleRail", big.NewInt(7), big.NewInt(100))
 }
 
 func TestSettle_InvalidRailID(t *testing.T) {
@@ -130,19 +132,7 @@ func TestSettle_DefaultUntilEpochUsesBlockNumber(t *testing.T) {
 			if _, err := s.Settle(context.Background(), sdktypes.NewBigInt(1), tt.epoch); err != nil {
 				t.Fatalf("Settle default epoch: %v", err)
 			}
-			if len(mb.sent) != 1 {
-				t.Fatalf("sent = %d, want 1", len(mb.sent))
-			}
-			args, err := mb.filPayABI.Methods["settleRail"].Inputs.Unpack(mb.sent[0].Data()[4:])
-			if err != nil {
-				t.Fatalf("unpack settleRail: %v", err)
-			}
-			if got := args[0].(*big.Int); got.Cmp(big.NewInt(1)) != 0 {
-				t.Fatalf("railId arg = %s, want 1", got)
-			}
-			if got := args[1].(*big.Int); got.Cmp(big.NewInt(10)) != 0 {
-				t.Fatalf("untilEpoch arg = %s, want 10 (mock block number)", got)
-			}
+			assertSettlementCall(t, mb, "settleRail", big.NewInt(1), big.NewInt(10))
 		})
 	}
 }
@@ -152,89 +142,9 @@ func TestSettleTerminatedRail_HappyAndInvalid(t *testing.T) {
 	if _, err := s.SettleTerminatedRail(context.Background(), sdktypes.NewBigInt(7)); err != nil {
 		t.Fatalf("SettleTerminatedRail: %v", err)
 	}
-	if len(mb.sent) != 1 {
-		t.Fatalf("sent = %d, want 1", len(mb.sent))
-	}
-	args, err := mb.filPayABI.Methods["settleTerminatedRailWithoutValidation"].Inputs.Unpack(mb.sent[0].Data()[4:])
-	if err != nil {
-		t.Fatalf("unpack settleTerminatedRailWithoutValidation: %v", err)
-	}
-	if got := args[0].(*big.Int); got.Cmp(big.NewInt(7)) != 0 {
-		t.Fatalf("railId arg = %s, want 7", got)
-	}
+	assertSettlementCall(t, mb, "settleTerminatedRailWithoutValidation", big.NewInt(7))
 	if _, err := s.SettleTerminatedRail(context.Background(), sdktypes.NewBigInt(0)); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("SettleTerminatedRail(0) err=%v, want ErrInvalidArgument", err)
-	}
-}
-
-func TestSettleAuto_RoutesByRailEndEpoch(t *testing.T) {
-	tests := []struct {
-		name       string
-		endEpoch   int64
-		untilEpoch *big.Int
-		wantMethod string
-		wantErr    bool
-	}{
-		{name: "active rail", endEpoch: 0, untilEpoch: big.NewInt(20), wantMethod: "settleRail"},
-		{name: "active rail overflow", endEpoch: 0, untilEpoch: new(big.Int).Lsh(big.NewInt(1), 256), wantErr: true},
-		{name: "terminated rail", endEpoch: 99, untilEpoch: big.NewInt(20), wantMethod: "settleTerminatedRailWithoutValidation"},
-		{name: "terminated rail ignores epoch", endEpoch: 99, untilEpoch: new(big.Int).Lsh(big.NewInt(1), 256), wantMethod: "settleTerminatedRailWithoutValidation"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			s, mb := newTestService(t)
-			sg := &validationSigner{EVMSigner: s.signer}
-			nonces := &recordingNonceManager{}
-			s.signer, s.nonces = sg, nonces
-			mb.setFilPayReply(t, filPayAddr, "getRail", filpaybind.FilecoinPayV1RailView{
-				Token:               tokenAddr,
-				From:                otherAddr,
-				To:                  operatorAddr,
-				Operator:            operatorAddr,
-				Validator:           common.Address{},
-				PaymentRate:         big.NewInt(1),
-				LockupPeriod:        big.NewInt(10),
-				LockupFixed:         big.NewInt(0),
-				SettledUpTo:         big.NewInt(1),
-				EndEpoch:            big.NewInt(tt.endEpoch),
-				CommissionRateBps:   big.NewInt(0),
-				ServiceFeeRecipient: common.Address{},
-			})
-
-			res, err := s.SettleAuto(context.Background(), sdktypes.NewBigInt(7), tt.untilEpoch)
-			if tt.wantErr {
-				if res != nil || !errors.Is(err, ErrInvalidArgument) {
-					t.Fatalf("result=%v error=%v, want invalid untilEpoch", res, err)
-				}
-				if nonces.acquired != 0 || sg.transactors != 0 || sg.signatures != 0 || len(mb.sent) != 0 {
-					t.Fatalf("nonce=%d transactors=%d signatures=%d sent=%d", nonces.acquired, sg.transactors, sg.signatures, len(mb.sent))
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("SettleAuto: %v", err)
-			}
-			if len(mb.sent) != 1 {
-				t.Fatalf("sent tx count = %d, want 1", len(mb.sent))
-			}
-			method := mb.filPayABI.Methods[tt.wantMethod]
-			if data := mb.sent[0].Data(); len(data) < 4 || !bytes.Equal(data[:4], method.ID) {
-				t.Fatalf("sent selector = %x, want %x (%s)", data[:min(len(data), 4)], method.ID, tt.wantMethod)
-			}
-		})
-	}
-}
-
-func TestSettleAuto_PropagatesRailReadError(t *testing.T) {
-	s, mb := newTestService(t)
-	want := errors.New("rail read failed")
-	mb.errs[filPayAddr.Hex()+":getRail"] = want
-	if _, err := s.SettleAuto(context.Background(), sdktypes.NewBigInt(7), nil); !errors.Is(err, want) {
-		t.Fatalf("SettleAuto error = %v, want wrapped %v", err, want)
-	}
-	if len(mb.sent) != 0 {
-		t.Fatalf("sent tx count = %d, want 0", len(mb.sent))
 	}
 }
 

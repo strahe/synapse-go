@@ -29,8 +29,8 @@
 //
 // Permit writes retain their token nonce lock while tracking the original
 // transaction in the background, including after a broadcast error or caller
-// cancellation. Tracking is bounded by Options.PermitReceiptWait (five minutes
-// by default); expiry releases the lock even if the transaction is unresolved.
+// cancellation. When [Options.PermitReceiptWait] expires, the lock is
+// released even if the transaction is unresolved.
 // Callers must resolve that transaction by hash before retrying after expiry.
 //
 // Amounts, operator allowances, and positive epochs or permit deadlines used in

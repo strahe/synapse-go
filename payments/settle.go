@@ -24,8 +24,9 @@ type SettlementResult struct {
 	Note                    string
 }
 
-// Settle triggers a rail settlement up to `untilEpoch`. When `untilEpoch`
-// is nil or non-positive, the current block number is used.
+// Settle requests settlement of an active or terminated rail through
+// untilEpoch, subject to the rail's validator and end epoch. A nil or
+// non-positive untilEpoch selects the current block number.
 func (s *Service) Settle(ctx context.Context, railID sdktypes.BigInt, untilEpoch *big.Int, opts ...WriteOption) (*sdktypes.WriteResult, error) {
 	if err := s.checkInit(); err != nil {
 		return nil, err
@@ -55,10 +56,10 @@ func (s *Service) Settle(ctx context.Context, railID sdktypes.BigInt, untilEpoch
 	return s.finalize(ctx, tx, opts)
 }
 
-// SettleTerminatedRail triggers the emergency-settlement path for a
-// terminated rail. This bypasses the operator validator and pays in full;
-// it can only be called by the client after the max settlement epoch has
-// passed.
+// SettleTerminatedRail pays the outstanding amount through the rail's end
+// epoch in full, bypassing the validator. The contract permits only the
+// payer to do this, strictly after that epoch. Use [Service.Settle] for
+// ordinary settlement of a terminated rail.
 func (s *Service) SettleTerminatedRail(ctx context.Context, railID sdktypes.BigInt, opts ...WriteOption) (*sdktypes.WriteResult, error) {
 	if err := s.checkInit(); err != nil {
 		return nil, err
@@ -82,26 +83,6 @@ func (s *Service) SettleTerminatedRail(ctx context.Context, railID sdktypes.BigI
 		return nil, fmt.Errorf("payments.SettleTerminatedRail: %w", err)
 	}
 	return s.finalize(ctx, tx, opts)
-}
-
-// SettleAuto inspects the rail state and routes to Settle or
-// SettleTerminatedRail automatically — terminated rails (endEpoch > 0) go
-// through the emergency path, active rails through the standard path.
-func (s *Service) SettleAuto(ctx context.Context, railID sdktypes.BigInt, untilEpoch *big.Int, opts ...WriteOption) (*sdktypes.WriteResult, error) {
-	if err := s.checkInit(); err != nil {
-		return nil, err
-	}
-	if err := s.requireSigner("SettleAuto"); err != nil {
-		return nil, err
-	}
-	rail, err := s.GetRail(ctx, railID)
-	if err != nil {
-		return nil, fmt.Errorf("payments.SettleAuto: %w", err)
-	}
-	if rail.EndEpoch != nil && rail.EndEpoch.Sign() > 0 {
-		return s.SettleTerminatedRail(ctx, railID, opts...)
-	}
-	return s.Settle(ctx, railID, untilEpoch, opts...)
 }
 
 // filPayStaticABI is lazily parsed from the FilPay metadata string so we

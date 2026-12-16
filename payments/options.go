@@ -55,7 +55,12 @@ func WithWait(timeout time.Duration) WriteOption {
 }
 
 // WithOnSubmitted calls fn synchronously after successful broadcast, before
-// receipt waiting. A nil fn disables notification. Callback panics propagate.
+// the WithWait timeout starts. A nil fn disables notification. Panics propagate.
+//
+// Permit writes track confirmations during fn. A nested permit write for
+// the same token and owner can proceed once the first transaction is
+// confirmed. Give the nested call its own context deadline to bound its
+// wait for the permit lock.
 func WithOnSubmitted(fn func(common.Hash)) WriteOption {
 	return func(c *writeConfig) { c.onSubmitted = fn }
 }

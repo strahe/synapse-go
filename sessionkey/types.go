@@ -49,8 +49,7 @@ type SessionKey struct {
 	Expirations Expirations
 }
 
-// HasPermission returns true if the given permission is currently active
-// (i.e., its expiry is in the future).
+// HasPermission returns true if the given permission is currently active.
 func (sk *SessionKey) HasPermission(p Permission) bool {
 	return sk.HasPermissionAt(time.Now(), p)
 }
@@ -66,15 +65,8 @@ func (sk *SessionKey) HasPermissions(ps []Permission) bool {
 	return true
 }
 
-// HasPermissionAt returns true if the given permission is active at the
-// specified point in time. This variant enables deterministic testing.
+// HasPermissionAt reports whether the permission is active at t.
+// An authorized permission remains active through its expiry second.
 func (sk *SessionKey) HasPermissionAt(t time.Time, p Permission) bool {
-	if sk == nil || sk.Expirations == nil {
-		return false
-	}
-	exp, ok := sk.Expirations[p]
-	if !ok {
-		return false
-	}
-	return exp > uint64(t.Unix())
+	return sk != nil && !authorizationExpired(sk.Expirations[p], uint64(t.Unix()))
 }
