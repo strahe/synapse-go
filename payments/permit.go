@@ -322,7 +322,9 @@ func (s *Service) notifyPermitSubmission(ctx context.Context, hash common.Hash, 
 		confirmations := cfg.permitConfirmations()
 		receipt, err := s.trackPermitReceipt(pollCtx, hash, confirmations)
 		if receipt != nil {
-			result <- permitReceipt{receipt, err}
+			if ctx.Err() == nil {
+				result <- permitReceipt{receipt, err}
+			}
 			releasePermit()
 			return
 		}

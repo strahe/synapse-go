@@ -113,6 +113,45 @@ func TestPermitSubmissionReentry(t *testing.T) {
 	}
 }
 
+func TestPermitSubmissionReceiptAfterContextDone(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		cancel  bool
+		wantErr error
+	}{
+		{"deadline", false, ErrReceiptTimeout},
+		{"canceled", true, context.Canceled},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, mb := newTestService(t)
+				seedPermitInputs(t, mb)
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				mb.receiptFn = func(context.Context, common.Hash) (*types.Receipt, error) {
+					<-ctx.Done()
+					return successfulReceipt(), nil
+				}
+				callback := WithOnSubmitted(func(common.Hash) {
+					if tt.cancel {
+						cancel()
+					}
+					<-ctx.Done()
+					waitForPermitLockReleased(t, s)
+				})
+				res, err := s.DepositWithPermit(ctx, tokenAddr, s.Account(), big.NewInt(1), nil,
+					WithSkipPrecheck(), WithWait(time.Minute), callback)
+				if !errors.Is(err, tt.wantErr) || !errors.Is(err, ctx.Err()) {
+					t.Errorf("error = %v, want %v and %v", err, tt.wantErr, ctx.Err())
+				}
+				if res == nil || res.Hash != mb.sent[0].Hash() || res.Receipt != nil {
+					t.Fatalf("result = %+v, want submitted hash without receipt", res)
+				}
+			})
+		})
+	}
+}
+
 func TestPermitReceiptHandoffPreservesRPCError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, mb := newTestService(t)
