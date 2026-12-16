@@ -8,9 +8,8 @@
 // # Entry points
 //
 //   - [Service.GetUploadCosts] — single-dataset upload cost.
-//   - [Service.CalculateMultiContextCosts] — aggregated cost across multiple
-//     upload contexts (one new + N existing data sets); used by the storage
-//     manager's Prepare flow.
+//   - [Service.CalculateMultiContextCosts] — aggregate cost for any mix of new
+//     and existing data sets, used by the storage manager's Prepare flow.
 //   - [CalculateUploadFees] and [CalculateLifecycleReserveFunding] — pure
 //     helpers for fee and reserve simulations.
 //   - [PieceSizesToLeafCount] and [LeafCountToBillableBytes] — the size
@@ -39,24 +38,23 @@
 // options still uses defaults. Negative service runway and buffer values return
 // ErrInvalidArgument.
 //
-// When migrating a single piece, wrap its raw size in []uint64{size}. For
-// multiple pieces, supply the actual sizes: a total and count cannot recover
-// per-piece rounding. Obtain current leaves from PDPVerifier, rather than
-// converting a previously estimated byte size. Fee and reserve estimates
-// conservatively treat each piece as a separate add-pieces operation because
-// runtime batch boundaries are not known during estimation. Actual fees can be
-// lower when pieces are submitted together.
+// Supply each raw piece size to preserve per-piece rounding. Obtain the current
+// leaf count from PDPVerifier.
 //
-// Lifecycle reserve funding is simulated in operation order. New data sets add
-// the configured reserve target through AdditionalLockup.LifecycleLockup.
-// Existing and new data sets add only conditional top-ups through
-// AdditionalLockup.ReserveReplenishment. Upload fees remain visible in the
-// result, but are not added directly to DepositNeeded because FWSS pays them
-// from the reserve, reducing account funds and fixed lockup together.
+// # Funding estimates
 //
-// Multi-context calculations simulate each data set independently, then apply
-// account debt, runway, available funds, and the execution buffer once to the
-// aggregate. Service results report those account values in [AccountSnapshot].
+// A new data set locks the reserve target in AdditionalLockup.LifecycleLockup.
+// For each data set, [CalculateLifecycleReserveFunding] bounds the top-ups
+// in AdditionalLockup.ReserveReplenishment across all batch groupings. The
+// grouping with the highest fees can differ from the one requiring the most
+// reserve funding. FWSS pays operation fees from the reserve, so DepositNeeded
+// does not add them separately.
+//
+// The service estimates each data set independently, then applies debt,
+// available funds, extra runway and the execution buffer once per account.
+// It skips the buffer only for a zero-rate account uploading one piece to
+// one new data set. Multiple pieces can land in separate commits.
+// [AccountSnapshot] reports the account state before the upload.
 //
 // # Glossary
 //

@@ -44,13 +44,12 @@ type LifecycleReserveCalculation struct {
 type LifecycleReserveFunding struct {
 	// InitialLockup is the reserve target locked when a new data set is created.
 	InitialLockup *big.Int
-	// ReserveReplenishment is the additional fixed lockup required while the
-	// planned operation fees are processed.
+	// ReserveReplenishment is the largest total top-up across all batch groupings.
 	ReserveReplenishment *big.Int
 	// Total is InitialLockup plus ReserveReplenishment.
 	Total *big.Int
-	// FinalReserveBalance is the simulated balance after all planned fees have
-	// been processed.
+	// FinalReserveBalance is the balance under the grouping used for the
+	// maximum top-up. If no top-up is needed, it assumes one piece per batch.
 	FinalReserveBalance *big.Int
 }
 
@@ -137,7 +136,7 @@ type DepositCalculation struct {
 	Debt *big.Int
 	// AvailableFunds is the account balance available after projected lockup.
 	AvailableFunds *big.Int
-	// RunwayInEpochs is the current account runway after projection.
+	// RunwayInEpochs is ignored.
 	RunwayInEpochs *big.Int
 	// ExtraRunwayEpochs is extra epoch runway on top of the required lockup.
 	ExtraRunwayEpochs int64
@@ -145,6 +144,8 @@ type DepositCalculation struct {
 	// Zero means no buffer for direct calculations; service options apply their
 	// own default before calling CalculateDepositNeeded.
 	BufferEpochs int64
-	// IsNewDataSet is true when creating a fresh dataset.
+	// IsNewDataSet enables the zero-rate buffer exemption. Set it only when
+	// one commit creates a single data set and adds all planned pieces.
+	// Leave it false for multiple targets or potentially separate commits.
 	IsNewDataSet bool
 }

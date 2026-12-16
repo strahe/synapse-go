@@ -214,10 +214,10 @@ available contexts together with `storage.ErrInsufficientUploadContexts`; you
 can continue with them or stop. `UploadToContexts` never replaces a failed
 provider.
 
-List each piece's raw size in `PieceSizes`. `DepositNeeded` already includes
-the lifecycle reserve for new data sets. Fee estimates assume each piece is
-committed separately, so actual fees can be lower. For read-only estimates,
-use `CalculateMultiContextCosts` or `GetStorageInfo`.
+List each piece's raw size in `PieceSizes`. See
+[funding estimates](https://pkg.go.dev/github.com/strahe/synapse-go/costs#hdr-Funding_estimates)
+for how `DepositNeeded` is calculated. For read-only estimates, use
+`CalculateMultiContextCosts` or `GetStorageInfo`.
 
 ## Contexts And Data Sets
 

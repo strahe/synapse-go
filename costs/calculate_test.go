@@ -60,24 +60,10 @@ func existingMultiContextRef(leaves *big.Int) MultiContextRef {
 	}
 }
 
-func TestCalculateEffectiveRate_AddsDatasetFeeForNonEmptyDataSets(t *testing.T) {
-	priceList := defaultPriceList()
-	rate := CalculateEffectiveRate(
-		bi(chain.TiB),
-		priceList.Rates.StoragePerTiBPerMonth,
-		priceList.Rates.DatasetFeePerMonth,
-		chain.EpochsPerMonth,
-	)
-
-	wantMonth := new(big.Int).Add(priceList.Rates.StoragePerTiBPerMonth, priceList.Rates.DatasetFeePerMonth)
-	if rate.RatePerMonth.Cmp(wantMonth) != 0 {
-		t.Fatalf("RatePerMonth=%s want %s", rate.RatePerMonth, wantMonth)
-	}
-	wantEpoch := new(big.Int).Div(priceList.Rates.StoragePerTiBPerMonth, bi(chain.EpochsPerMonth))
-	wantEpoch.Add(wantEpoch, new(big.Int).Div(priceList.Rates.DatasetFeePerMonth, bi(chain.EpochsPerMonth)))
-	if rate.RatePerEpoch.Cmp(wantEpoch) != 0 {
-		t.Fatalf("RatePerEpoch=%s want %s", rate.RatePerEpoch, wantEpoch)
-	}
+func TestCalculateEffectiveRate_CombinesMonthlyFeesBeforeDivision(t *testing.T) {
+	rate := CalculateEffectiveRate(bi(chain.TiB), bi(9), bi(2), 10)
+	assertBigIntEquals(t, "RatePerMonth", rate.RatePerMonth, bi(11))
+	assertBigIntEquals(t, "RatePerEpoch", rate.RatePerEpoch, bi(1))
 }
 
 func TestCalculateEffectiveRate_EmptyDataSetHasNoRecurringRate(t *testing.T) {
@@ -201,6 +187,15 @@ func TestCalculateLifecycleReserveFunding(t *testing.T) {
 				PriceList: priceList, PieceSizes: slices.Repeat([]uint64{chain.MinUploadSize}, 12), CurrentLifecycleReserveBalance: bi(20),
 			},
 			wantRefill: 200, wantTotal: 200, wantFinal: 100,
+		},
+		{
+			name: "a single batch can require the largest top-up",
+			calc: LifecycleReserveCalculation{
+				PriceList:                      fwssPriceList(),
+				PieceSizes:                     slices.Repeat([]uint64{1 << 20}, 43),
+				CurrentLifecycleReserveBalance: bi(35e15),
+			},
+			wantRefill: 602e15, wantTotal: 602e15, wantFinal: 500e15,
 		},
 	}
 
@@ -397,17 +392,18 @@ func TestCalculateDepositNeeded_DoesNotAliasOrModifyInputs(t *testing.T) {
 	}
 }
 
-func TestCalculateDepositNeeded_BufferUsesRunwayWindow(t *testing.T) {
-	deposit := CalculateDepositNeeded(DepositCalculation{
-		AdditionalLockup:  bi(0),
-		RateDelta:         bi(1),
-		CurrentLockupRate: bi(4),
-		AvailableFunds:    bi(10),
-		RunwayInEpochs:    bi(3),
-		BufferEpochs:      5,
-	})
-	if deposit.Cmp(bi(15)) != 0 {
-		t.Fatalf("deposit=%s want 15", deposit)
+func TestCalculateDepositNeeded_BufferAfterLockupAndExtraRunway(t *testing.T) {
+	for _, runway := range []*big.Int{nil, bi(3), maxUint256} {
+		deposit := CalculateDepositNeeded(DepositCalculation{
+			AdditionalLockup:  bi(100),
+			RateDelta:         bi(1),
+			CurrentLockupRate: bi(4),
+			ExtraRunwayEpochs: 2,
+			AvailableFunds:    bi(120),
+			RunwayInEpochs:    runway,
+			BufferEpochs:      5,
+		})
+		assertBigIntEquals(t, "deposit", deposit, bi(15))
 	}
 }
 

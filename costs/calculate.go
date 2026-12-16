@@ -11,7 +11,7 @@ import (
 // CalculateEffectiveRate computes the storage rate for the given contract
 // billable size in bytes, not the sum of raw piece payload sizes; obtain it
 // with [PieceSizesToLeafCount] and [LeafCountToBillableBytes].
-// Integer division is used to match on-chain Solidity truncation.
+// The per-epoch rate is the combined monthly charge divided by epochsPerMonth.
 // If epochsPerMonth is zero or negative, chain.EpochsPerMonth is used as a safe default.
 // Nil sizeBytes, pricePerTiBPerMonth, or datasetFeePerMonth are treated as zero.
 func CalculateEffectiveRate(
@@ -46,13 +46,8 @@ func CalculateEffectiveRate(
 	ratePerMonth.Div(ratePerMonth, bigTiB)
 	ratePerMonth.Add(ratePerMonth, datasetFeePerMonth)
 
-	ratePerEpoch := new(big.Int).Mul(pricePerTiBPerMonth, sizeBytes)
-	divisor := new(big.Int).Mul(bigTiB, epm)
-	ratePerEpoch.Div(ratePerEpoch, divisor)
-	ratePerEpoch.Add(ratePerEpoch, new(big.Int).Div(datasetFeePerMonth, epm))
-
 	return EffectiveRate{
-		RatePerEpoch: ratePerEpoch,
+		RatePerEpoch: new(big.Int).Div(ratePerMonth, epm),
 		RatePerMonth: ratePerMonth,
 	}
 }
@@ -84,9 +79,9 @@ func CalculateUploadFees(priceList *warmstorage.PriceList, isNewDataSet bool, pi
 	}, nil
 }
 
-// CalculateLifecycleReserveFunding computes the lifecycle reserve lockup needed
-// to process the planned upload fees. For a new data set, the current reserve is
-// ignored and the reserve starts at the configured target. Pending payments
+// CalculateLifecycleReserveFunding computes the maximum lifecycle reserve lockup
+// across all ways to batch the planned pieces. For a new data set, the current
+// reserve is ignored and the reserve starts at the configured target. Pending payments
 // default to zero and, when supplied, are included for either data-set mode.
 // The calculation does not modify its inputs.
 func CalculateLifecycleReserveFunding(calc LifecycleReserveCalculation) (LifecycleReserveFunding, error) {
@@ -129,18 +124,28 @@ func CalculateLifecycleReserveFunding(calc LifecycleReserveCalculation) (Lifecyc
 		reserveBalance.Set(calc.CurrentLifecycleReserveBalance)
 	}
 
+	perPiece := zeroBig(priceList.Fees.AddPiecesPerPieceFee)
+	singlePieceFee := new(big.Int).Add(zeroBig(priceList.Fees.AddPiecesBaseFee), perPiece)
 	reserveReplenishment := new(big.Int)
-	singlePieceFee := new(big.Int).Add(zeroBig(priceList.Fees.AddPiecesBaseFee), zeroBig(priceList.Fees.AddPiecesPerPieceFee))
-	for range calc.PieceSizes {
-		pending.Add(pending, singlePieceFee)
-		minimumBalance := new(big.Int).Add(pending, threshold)
-		if reserveBalance.Cmp(minimumBalance) < 0 {
-			replenishedBalance := new(big.Int).Add(target, pending)
-			reserveReplenishment.Add(reserveReplenishment, new(big.Int).Sub(replenishedBalance, reserveBalance))
-			reserveBalance.Set(replenishedBalance)
+	remaining := 0
+	reserveBalance.Sub(reserveBalance, pending)
+	for i := range calc.PieceSizes {
+		reserveBalance.Sub(reserveBalance, singlePieceFee)
+		if reserveBalance.Cmp(threshold) < 0 {
+			refill := new(big.Int).Sub(target, reserveBalance)
+			reserveReplenishment.Add(reserveReplenishment, refill)
+			reserveBalance.Set(target)
+			remaining = len(calc.PieceSizes) - i - 1
 		}
-		reserveBalance.Sub(reserveBalance, pending)
-		pending.SetInt64(0)
+	}
+
+	// Single-piece batches maximize the number of base fees through the last
+	// refill. Including every remaining piece in that batch also covers all
+	// per-piece fees and leaves the reserve at its target.
+	if remaining > 0 {
+		tailFees := new(big.Int).Mul(perPiece, big.NewInt(int64(remaining)))
+		reserveReplenishment.Add(reserveReplenishment, tailFees)
+		reserveBalance.Set(target)
 	}
 
 	return LifecycleReserveFunding{
@@ -265,47 +270,28 @@ func calculateAdditionalLockupRequired(
 // CalculateDepositNeeded computes the USDFC deposit required to cover lockup,
 // runway, and buffer.
 //
-// Buffer is skipped when currentLockupRate is zero and isNewDataSet is true:
-// the deposit lands before the payment rail is created so the contract cannot
-// yet drain it.
+// Extra runway and buffer use the post-upload account rate. The buffer is
+// skipped only for a single new data set committed in one operation on an
+// account with zero current lockup rate.
 //
 // Nil *big.Int fields are treated as zero. Negative epoch counts are clamped
 // to zero. The calculation does not modify its inputs.
 func CalculateDepositNeeded(calc DepositCalculation) *big.Int {
-	additionalLockup := zeroBig(calc.AdditionalLockup)
-	rateDelta := zeroBig(calc.RateDelta)
 	currentLockupRate := zeroBig(calc.CurrentLockupRate)
-	debt := zeroBig(calc.Debt)
-	availableFunds := zeroBig(calc.AvailableFunds)
-	runwayInEpochs := zeroBig(calc.RunwayInEpochs)
-	runwayEpochs := max(calc.ExtraRunwayEpochs, 0)
-	bufferEpochs := max(calc.BufferEpochs, 0)
-	bufferEpochsBig := big.NewInt(bufferEpochs)
-	combinedRate := new(big.Int).Add(currentLockupRate, rateDelta)
-	runway := new(big.Int).Mul(combinedRate, big.NewInt(runwayEpochs))
-
-	raw := new(big.Int).Add(additionalLockup, runway)
-	raw.Sub(raw, availableFunds)
-	raw.Add(raw, debt)
-
-	skipBuffer := currentLockupRate.Sign() == 0 && calc.IsNewDataSet
-	buffer := new(big.Int)
-	if !skipBuffer {
-		if raw.Sign() > 0 {
-			buffer.Mul(combinedRate, bufferEpochsBig)
-		} else if runwayInEpochs.Cmp(bufferEpochsBig) <= 0 {
-			buffer.Mul(combinedRate, bufferEpochsBig)
-			buffer.Sub(buffer, availableFunds)
-			if buffer.Sign() < 0 {
-				buffer.SetInt64(0)
-			}
-		}
+	combinedRate := new(big.Int).Add(currentLockupRate, zeroBig(calc.RateDelta))
+	epochs := big.NewInt(max(calc.ExtraRunwayEpochs, 0))
+	if currentLockupRate.Sign() != 0 || !calc.IsNewDataSet {
+		epochs.Add(epochs, big.NewInt(max(calc.BufferEpochs, 0)))
 	}
 
-	if raw.Sign() > 0 {
-		return raw.Add(raw, buffer)
+	deposit := new(big.Int).Mul(combinedRate, epochs)
+	deposit.Add(deposit, zeroBig(calc.AdditionalLockup))
+	deposit.Add(deposit, zeroBig(calc.Debt))
+	deposit.Sub(deposit, zeroBig(calc.AvailableFunds))
+	if deposit.Sign() < 0 {
+		deposit.SetInt64(0)
 	}
-	return buffer
+	return deposit
 }
 
 func zeroBig(v *big.Int) *big.Int {

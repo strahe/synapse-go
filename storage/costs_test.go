@@ -390,10 +390,10 @@ func TestServiceCalculateMultiContextCosts_PricesDataSetByID(t *testing.T) {
 		t.Fatalf("by ID: %v", err)
 	}
 	assertMultiContextCostsEqual(t, got, want)
-	// Only data set 7 needs a top-up: its reserve of 15 cannot cover the 4
-	// pending plus this upload's first fee of 10 above the threshold of 10.
-	if got.Lockup.ReserveReplenishment.Cmp(big.NewInt(99)) != 0 {
-		t.Fatalf("ReserveReplenishment=%s want 99 from the data set's on-chain reserve state", got.Lockup.ReserveReplenishment)
+	// Only data set 7 needs a top-up, largest when both pieces share one batch.
+	const wantRefill = 100 + 4 + (7 + 2*3) - 15
+	if got.Lockup.ReserveReplenishment.Cmp(big.NewInt(wantRefill)) != 0 {
+		t.Fatalf("ReserveReplenishment=%s want %d from the data set's on-chain reserve state", got.Lockup.ReserveReplenishment, wantRefill)
 	}
 	if reads := state.reads(); !slices.Equal(reads, []string{"leaf count 7", "record 7"}) {
 		t.Fatalf("data-set reads=%v want one leaf count and one record read for data set 7", reads)

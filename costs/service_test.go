@@ -480,7 +480,7 @@ func TestCostServices_ReturnAccountUsedForDeposit(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantRunway := tc.account.ResolveAt(bi(epoch)).RunwayInEpochs
-			check := func(label string, got AccountSnapshot, lockup AdditionalLockup, deposit *big.Int, allNew bool) {
+			check := func(label string, got AccountSnapshot, lockup AdditionalLockup, deposit *big.Int, singleNew bool) {
 				t.Helper()
 				assertBigIntEquals(t, label+" available funds", got.AvailableFunds, tc.wantAvailable)
 				assertBigIntEquals(t, label+" debt", got.Debt, tc.wantDebt)
@@ -491,9 +491,8 @@ func TestCostServices_ReturnAccountUsedForDeposit(t *testing.T) {
 					CurrentLockupRate: tc.account.LockupRate,
 					Debt:              got.Debt,
 					AvailableFunds:    got.AvailableFunds,
-					RunwayInEpochs:    got.RunwayInEpochs,
 					BufferEpochs:      DefaultBufferEpochs,
-					IsNewDataSet:      allNew,
+					IsNewDataSet:      singleNew,
 				}))
 			}
 

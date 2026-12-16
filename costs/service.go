@@ -218,8 +218,7 @@ type uploadCostTarget struct {
 	state        resolvedDataSetCostState
 }
 
-// uploadCostTotals sums per-target rates, fees and lockups. Debt, runway and
-// buffer are applied once to the payer account.
+// uploadCostTotals sums per-target rates, fees and lockups.
 type uploadCostTotals struct {
 	rate                 EffectiveRate
 	fees                 UploadFees
@@ -260,14 +259,10 @@ func (s *Service) calculateUploadCosts(
 	ratePerMonth := new(big.Int)
 	createDataSetFee := new(big.Int)
 	addPiecesFee := new(big.Int)
-	allNewDataSets := true
 	requiredLockupPeriod := requiredLockupPeriod(priceList)
 	addedLeaves := pieceSizesToLeafCount(pieceSizes)
 
 	for i, target := range targets {
-		if !target.isNewDataSet {
-			allNewDataSets = false
-		}
 		lockup := calculateAdditionalLockupRequired(
 			addedLeaves,
 			target.state.leaves,
@@ -321,20 +316,15 @@ func (s *Service) calculateUploadCosts(
 		Debt:           account.DebtAt(currentEpoch),
 		RunwayInEpochs: resolved.RunwayInEpochs,
 	}
-	currentRate := account.LockupRate
-	if currentRate == nil {
-		currentRate = new(big.Int)
-	}
 	depositNeeded := CalculateDepositNeeded(DepositCalculation{
 		AdditionalLockup:  totalLockup,
 		RateDelta:         rateDelta,
-		CurrentLockupRate: currentRate,
+		CurrentLockupRate: account.LockupRate,
 		Debt:              snapshot.Debt,
 		AvailableFunds:    snapshot.AvailableFunds,
-		RunwayInEpochs:    snapshot.RunwayInEpochs,
 		ExtraRunwayEpochs: extraRunwayEpochs,
 		BufferEpochs:      bufferEpochs,
-		IsNewDataSet:      allNewDataSets,
+		IsNewDataSet:      len(targets) == 1 && targets[0].isNewDataSet && len(pieceSizes) == 1,
 	})
 
 	needsApproval := !isFWSSMaxApproved(
