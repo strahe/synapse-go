@@ -1175,22 +1175,20 @@ func TestIntegration(t *testing.T) {
 		cctx, cancel := context.WithTimeout(ctx, 12*time.Minute)
 		defer cancel()
 
-		perCopyCosts, err := client.Costs().GetUploadCosts(cctx, addr, []uint64{testDataSize}, &costs.UploadCostOptions{
+		withCDN := true
+		refs := []costs.MultiContextRef{
+			{IsNewDataSet: true, WithCDN: withCDN},
+			{IsNewDataSet: true, WithCDN: withCDN},
+		}
+		multiCosts, err := client.Costs().CalculateMultiContextCosts(cctx, addr, []uint64{testDataSize}, refs, &costs.UploadCostOptions{
 			ExtraRunwayEpochs: integrationtest.FundingExtraRunwayEpochs,
 			BufferEpochs:      new(int64(integrationtest.FundingBufferEpochs)),
-			EnableCDN:         true,
-			IsNewDataSet:      true,
 		})
 		if err != nil {
-			t.Fatalf("GetUploadCosts (multicopy): %v", err)
+			t.Fatalf("CalculateMultiContextCosts (multicopy): %v", err)
 		}
-		acct, err := client.Payments().AccountInfo(cctx, usdfc, addr)
-		if err != nil {
-			t.Fatalf("AccountInfo (multicopy): %v", err)
-		}
-		multiCosts := aggregateNewUploadCosts(perCopyCosts, acct, 2)
 		t.Logf("multicopy funding: depositNeeded=%s, totalLockup=%s, rate/epoch=%s, ready=%v",
-			multiCosts.DepositNeeded, multiCosts.Lockup.Total, multiCosts.Rate.RatePerEpoch, multiCosts.Ready)
+			multiCosts.DepositNeeded, multiCosts.Lockup.Total, multiCosts.RatePerEpoch, multiCosts.Ready)
 		if multiCosts.DepositNeeded.Sign() > 0 {
 			allowance, err := client.Payments().Allowance(cctx, usdfc, addr, filPay)
 			if err != nil {
@@ -1227,11 +1225,10 @@ func TestIntegration(t *testing.T) {
 			t.Fatalf("generate multicopy data: %v", err)
 		}
 
-		withCDN := true
 		start := time.Now()
 		t.Log("start Multicopy Storage.Upload")
 		result, err := client.Storage().Upload(cctx, bytes.NewReader(multiData), tracedUploadOptions(t, "Multicopy", &storage.UploadOptions{
-			Copies:  2,
+			Copies:  len(refs),
 			WithCDN: &withCDN,
 		}))
 		t.Logf("done Multicopy Storage.Upload elapsed=%s", time.Since(start).Round(time.Second))

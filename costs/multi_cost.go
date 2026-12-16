@@ -12,9 +12,7 @@ import (
 )
 
 // MultiContextRef describes one upload target for
-// [Service.CalculateMultiContextCosts]. Each ref yields its own lockup
-// contribution; account-level debt, runway and buffer are computed once
-// across the aggregate.
+// [Service.CalculateMultiContextCosts].
 type MultiContextRef struct {
 	// IsNewDataSet is true when the target will create a new data set
 	// on this provider (contributes lifecycle and optional CDN/cache-miss
@@ -71,8 +69,7 @@ type MultiContextCosts struct {
 // CalculateMultiContextCosts aggregates upload costs across multiple
 // prospective contexts for one piece plan.
 //
-// Each ref contributes its own lockup; debt, runway and buffer are computed
-// once from the payer's account state.
+// Each ref contributes its own lockup to a single deposit estimate for the payer.
 //
 // pieceSizes contains each piece's raw payload size, replicated to every
 // target. Each size must be between chain.MinUploadSize and
