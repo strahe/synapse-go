@@ -1496,14 +1496,14 @@ func TestIntegration(t *testing.T) {
 					})
 					checkRead(t, "FindDataSets(by-ID prerequisite)", err)
 					for _, set := range sets {
-						if set.IsLive && set.PDPEndEpoch == 0 {
+						if set.IsLive && set.PDPEndEpoch == 0 && set.HasDefaultStorageTerms() {
 							dataSetID = set.DataSetID
 							break
 						}
 					}
 				}
 				if dataSetID.IsZero() {
-					t.Skip("the test account owns no active data set to price by ID")
+					t.Skip("the test account owns no active data set with default storage terms")
 				}
 
 				// The two estimates read the chain separately, so an epoch
@@ -1516,6 +1516,10 @@ func TestIntegration(t *testing.T) {
 						return client.WarmStorage().GetDataSet(ctx, dataSetID)
 					})
 					checkRead(t, "GetDataSet(by-ID prerequisite)", err)
+					rail, err := retryIntegrationRead(cctx, func(ctx context.Context) (*payments.RailView, error) {
+						return client.Payments().GetRail(ctx, record.PDPRailID)
+					})
+					checkRead(t, "GetRail(by-ID prerequisite)", err)
 					leaves := readDataSetLeafCount(t, cctx, client, dataSetID)
 					endEpoch := record.PDPEndEpoch
 					explicit, err = retryIntegrationRead(cctx, func(ctx context.Context) (*costs.MultiContextCosts, error) {
@@ -1525,6 +1529,11 @@ func TestIntegration(t *testing.T) {
 							CurrentLifecycleReserveBalance: record.LifecycleReserveBalance,
 							PendingOneTimePayments:         record.PendingOneTimePayments,
 							PDPEndEpoch:                    &endEpoch,
+							Pricing: &costs.DataSetPricing{
+								StorageTermsID: record.StorageTermsID,
+								PaymentRate:    rail.PaymentRate,
+								LockupPeriod:   rail.LockupPeriod,
+							},
 						}}, storage.MultiCostOptions{}, addr)
 					})
 					checkRead(t, "CalculateMultiContextCosts(explicit state)", err)

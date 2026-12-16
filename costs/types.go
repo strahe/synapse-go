@@ -1,7 +1,10 @@
 package costs
 
 import (
+	"fmt"
 	"math/big"
+
+	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/strahe/synapse-go/types"
 	"github.com/strahe/synapse-go/warmstorage"
@@ -35,7 +38,8 @@ type LifecycleReserveCalculation struct {
 	// existing data set. It is ignored for a new data set.
 	CurrentLifecycleReserveBalance *big.Int
 	// PendingOneTimePayments is the non-negative fee total already waiting to be
-	// paid from the reserve. Nil defaults to zero.
+	// paid from the reserve. It is required for existing data sets and defaults
+	// to zero for new ones.
 	PendingOneTimePayments *big.Int
 }
 
@@ -53,10 +57,60 @@ type LifecycleReserveFunding struct {
 	FinalReserveBalance *big.Int
 }
 
-// AdditionalLockup is the incremental lockup required when adding data to a
-// dataset.
+// DataSetPricing holds the storage terms and actual PDP rail state at the
+// same block as the leaf count and lifecycle reserve. All fields are required.
+type DataSetPricing struct {
+	// StorageTermsID must point to the default USDFC terms (the zero hash).
+	StorageTermsID *common.Hash
+	// PaymentRate is the non-negative payment per epoch, even for an empty data set.
+	PaymentRate *big.Int
+	// LockupPeriod is the non-negative period in epochs on the current rail.
+	LockupPeriod *big.Int
+}
+
+// Validate checks for known default storage terms and complete rail values.
+// Unsupported terms match [ErrUnsupportedStorageTerms]. Missing fields and
+// invalid amounts match [ErrInvalidArgument].
+func (p *DataSetPricing) Validate() error {
+	switch {
+	case p == nil:
+		return fmt.Errorf("%w: Pricing is required for an existing data set", ErrInvalidArgument)
+	case p.StorageTermsID == nil:
+		return fmt.Errorf("%w: missing StorageTermsID: %w", ErrInvalidArgument, ErrUnsupportedStorageTerms)
+	case *p.StorageTermsID != (common.Hash{}):
+		return fmt.Errorf("%w: %s", ErrUnsupportedStorageTerms, p.StorageTermsID)
+	case p.PaymentRate == nil || p.PaymentRate.Sign() < 0 || p.PaymentRate.BitLen() > 256:
+		return fmt.Errorf("%w: PaymentRate must be a uint256", ErrInvalidArgument)
+	case p.LockupPeriod == nil || p.LockupPeriod.Sign() < 0 || p.LockupPeriod.BitLen() > 256:
+		return fmt.Errorf("%w: LockupPeriod must be a uint256", ErrInvalidArgument)
+	default:
+		return nil
+	}
+}
+
+// AdditionalLockupCalculation supplies the raw piece sizes, prices and target
+// state for [CalculateAdditionalLockupRequired]. Existing data sets require
+// the same state as [UploadCostOptions]. New data sets ignore that state.
+type AdditionalLockupCalculation struct {
+	PieceSizes []uint64
+	PriceList  *warmstorage.PriceList
+	// LockupPeriod overrides the price list's default period for creation
+	// and reserve replenishment. Nil uses the price list.
+	LockupPeriod                   *big.Int
+	IsNewDataSet                   bool
+	EnableCDN                      bool
+	CurrentDataSetLeafCount        *big.Int
+	CurrentLifecycleReserveBalance *big.Int
+	PendingOneTimePayments         *big.Int
+	PDPEndEpoch                    *types.Epoch
+	Pricing                        *DataSetPricing
+}
+
+// AdditionalLockup bounds the incremental lockup during an upload.
 type AdditionalLockup struct {
-	RateDeltaPerEpoch    *big.Int
+	// RateDeltaPerEpoch is the sum of non-negative increases per target.
+	RateDeltaPerEpoch *big.Int
+	// StreamingLockup covers both payment rate increases and period resets.
 	StreamingLockup      *big.Int
 	LifecycleLockup      *big.Int
 	ReserveReplenishment *big.Int
@@ -114,14 +168,15 @@ type UploadCostOptions struct {
 	// CurrentLifecycleReserveBalance is required and non-negative for an
 	// existing dataset. Ignored when IsNewDataSet is true.
 	CurrentLifecycleReserveBalance *big.Int
-	// PendingOneTimePayments is the non-negative operation-fee total already
-	// waiting to be paid from an existing dataset's reserve. Nil defaults to
-	// zero. Ignored when IsNewDataSet is true.
+	// PendingOneTimePayments is required and non-negative for an existing
+	// data set. Zero means no pending fees. Ignored when IsNewDataSet is true.
 	PendingOneTimePayments *big.Int
 	// PDPEndEpoch is required for an existing dataset. It must point to zero;
 	// a non-zero epoch means the dataset can no longer accept uploads. Ignored
 	// when IsNewDataSet is true.
 	PDPEndEpoch *types.Epoch
+	// Pricing is required for an existing data set and ignored for a new one.
+	Pricing *DataSetPricing
 }
 
 // DepositCalculation is the input to CalculateDepositNeeded.

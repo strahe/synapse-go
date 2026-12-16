@@ -209,7 +209,7 @@ func (c *ProviderContext) signCreateDataSet(ctx context.Context, op string, requ
 	if err != nil {
 		return nil, types.BigInt{}, fmt.Errorf("%s: %w", op, err)
 	}
-	dataSetMetadata, err := dataSetMetadataEntries(c.core.dataSetMetadata, c.core.withCDN)
+	dataSetMetadata, err := metadataEntries(c.core.dataSetMetadata, maxDataSetMetadataKeys)
 	if err != nil {
 		return nil, types.BigInt{}, fmt.Errorf("%s: %w", op, err)
 	}

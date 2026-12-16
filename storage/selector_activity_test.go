@@ -123,8 +123,9 @@ func activitySelectionFixture(providerID types.BigInt, dataSetIDs []types.BigInt
 	}
 	for _, dataSetID := range dataSetIDs {
 		fixture.clientDataSets = append(fixture.clientDataSets, &warmstorage.DataSetInfo{
-			DataSetID:  dataSetID,
-			ProviderID: providerID,
+			StorageTermsID: new(common.Hash),
+			DataSetID:      dataSetID,
+			ProviderID:     providerID,
 		})
 		fixture.dataSetMetadata[idconv.Key(dataSetID)] = map[string]string{"source": "app"}
 	}
@@ -314,10 +315,10 @@ func TestServiceResolverProviderIDActivitySelectionFiltersCandidates(t *testing.
 		providerID,
 		[]*warmstorage.DataSetInfo{
 			nil,
-			{DataSetID: types.BigInt{}, ProviderID: providerID},
-			{DataSetID: testID(1), ProviderID: testID(8)},
-			{DataSetID: testID(2), ProviderID: providerID, PDPEndEpoch: 1},
-			{DataSetID: testID(3), ProviderID: providerID},
+			{StorageTermsID: new(common.Hash), DataSetID: types.BigInt{}, ProviderID: providerID},
+			{StorageTermsID: new(common.Hash), DataSetID: testID(1), ProviderID: testID(8)},
+			{StorageTermsID: new(common.Hash), DataSetID: testID(2), ProviderID: providerID, PDPEndEpoch: 1},
+			{StorageTermsID: new(common.Hash), DataSetID: testID(3), ProviderID: providerID},
 		},
 		map[string]string{"source": "app"},
 		false,

@@ -82,7 +82,7 @@ func TestAddCommitLifecycleCanResumeFromStatusURL(t *testing.T) {
 		},
 	}
 
-	ctx, err := newDataSetContext(testProvider(), client, nil, ref)
+	ctx, err := newDataSetContext(testProvider(), client, nil, ref, WithFWSSDataSetReader(defaultTermsReader{}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +194,7 @@ func TestSynchronousCommitRejectsConfirmedPieceCountMismatch(t *testing.T) {
 				}, nil
 			},
 		}
-		ctx, err := newDataSetContext(testProvider(), client, nil, ref)
+		ctx, err := newDataSetContext(testProvider(), client, nil, ref, WithFWSSDataSetReader(defaultTermsReader{}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -278,7 +278,7 @@ func TestContextRejectsOversizedExternalPayloadBeforeProviderCall(t *testing.T) 
 			return nil, errors.New("unexpected WaitForPullComplete")
 		},
 	}
-	ctx := mustDataSetContext(t, client, testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)))
+	ctx := mustDataSetContext(t, client, testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)), WithFWSSDataSetReader(defaultTermsReader{}))
 	extraData := make([]byte, pdp.MaxAddPiecesMessageSize)
 
 	_, err := ctx.SubmitCommit(context.Background(), CommitRequest{
@@ -458,6 +458,92 @@ func TestCreateAndAddExternalExtraDataExtractsIdentityBeforeNetwork(t *testing.T
 	}
 }
 
+func TestCreateAndAddExternalStorageTermsAndCDN(t *testing.T) {
+	pieces := []PieceInput{{PieceCID: mustPieceInfo(t).CIDv2}}
+	addPayload, err := encodeAddPiecesExtraData(big.NewInt(1), nil, make([]byte, 65))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defaultTerms := common.Hash{}
+	for _, tc := range []struct {
+		name    string
+		withCDN bool
+		keys    []string
+		values  []string
+		terms   *common.Hash
+		wantErr error
+	}{
+		{"legacy CDN", true, []string{"withCDN"}, []string{""}, nil, nil},
+		{"default terms", false, []string{"app"}, []string{"test"}, &defaultTerms, nil},
+		{"default terms CDN", true, []string{"app", "withCDN"}, []string{"test", ""}, &defaultTerms, nil},
+		{"custom terms", false, nil, nil, &common.Hash{1}, ErrUnsupportedStorageTerms},
+		{"unexpected marker", false, []string{"withCDN"}, []string{""}, nil, ErrInvalidArgument},
+		{"missing marker", true, nil, nil, &defaultTerms, ErrInvalidArgument},
+		{"non-empty marker", true, []string{"withCDN"}, []string{"false"}, nil, ErrInvalidArgument},
+		{"duplicate marker", true, []string{"withCDN", "withCDN"}, []string{"", ""}, &defaultTerms, ErrInvalidArgument},
+		{"mismatched metadata", true, []string{"withCDN"}, nil, nil, ErrInvalidArgument},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := createDataSetArgs
+			fields := []any{testPayer(), big.NewInt(17), tc.keys, tc.values, make([]byte, 65)}
+			if tc.terms != nil {
+				args = createDataSetWithTermsArgs
+				fields = append(fields, *tc.terms)
+			}
+			createPayload, err := args.Pack(fields...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			extraData, err := encodeCreateAndAddExtraData(createPayload, addPayload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkProviderPullAuthorization(t, pieces[0].PieceCID, extraData, tc.withCDN, tc.wantErr)
+			original := bytes.Clone(extraData)
+			var sent []byte
+			client := &fakePDPProviderClient{
+				createAndAddFn: func(_ context.Context, _ common.Address, _ []pdp.AddPieceInput, got []byte) (*pdp.CreateDataSetResult, error) {
+					sent = got
+					return &pdp.CreateDataSetResult{TxHash: common.HexToHash("0x33"), StatusURL: "https://sp.example.com/status/create"}, nil
+				},
+			}
+			provider := mustWritableProviderContext(t, client, WithCDN(tc.withCDN))
+			result, err := provider.SubmitCreateAndAdd(t.Context(), CreateAndAddRequest{Pieces: pieces, ExtraData: extraData})
+			if !errors.Is(err, tc.wantErr) || !bytes.Equal(original, extraData) {
+				t.Fatalf("error=%v want %v, payload changed=%t", err, tc.wantErr, !bytes.Equal(original, extraData))
+			}
+			if tc.wantErr != nil {
+				if result != nil || sent != nil {
+					t.Fatal("submitted invalid create-and-add payload")
+				}
+			} else if result == nil || !bytes.Equal(original, sent) || result.ClientDataSetID == nil || !result.ClientDataSetID.Equal(types.NewBigInt(17)) {
+				t.Fatal("create-and-add payload or client data set ID changed")
+			}
+		})
+	}
+}
+
+func TestCreateAndAddRejectsUnknownABIHead(t *testing.T) {
+	createPayload, err := mustABIArguments("address", "uint256", "string[]", "string[]", "bytes", "bytes32", "bytes32").Pack(
+		testPayer(), big.NewInt(17), []string{}, []string{}, make([]byte, 65), common.Hash{}, common.Hash{},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addPayload, err := encodeAddPiecesExtraData(big.NewInt(1), nil, make([]byte, 65))
+	if err != nil {
+		t.Fatal(err)
+	}
+	extraData, err := encodeCreateAndAddExtraData(createPayload, addPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decodeCreateAndAddIdentity("test", extraData, testPayer(), false); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("error=%v want ErrInvalidArgument", err)
+	}
+	checkProviderPullAuthorization(t, mustPieceInfo(t).CIDv2, extraData, false, ErrInvalidArgument)
+}
+
 func TestDataSetContextSubmitCommitRejectsClientDataSetIDBeforeNetwork(t *testing.T) {
 	pieceCID := mustPieceInfo(t).CIDv2
 	clientDataSetID := types.NewBigInt(7)
@@ -570,7 +656,7 @@ func TestWaitForCommitReturnsTypedRejectionWithDefensiveSnapshots(t *testing.T) 
 			}, pdp.ErrTxRejected
 		},
 	}
-	ctx, err := newDataSetContext(testProvider(), client, nil, ref)
+	ctx, err := newDataSetContext(testProvider(), client, nil, ref, WithFWSSDataSetReader(defaultTermsReader{}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -748,7 +834,7 @@ func TestWaitForCommitCanResumeAfterCancellationWithoutResubmitting(t *testing.T
 			return status, nil
 		},
 	}
-	ctx, err := newDataSetContext(testProvider(), client, nil, ref)
+	ctx, err := newDataSetContext(testProvider(), client, nil, ref, WithFWSSDataSetReader(defaultTermsReader{}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -806,7 +892,7 @@ func TestCommitStatusSeparatesCallerAndProviderValidationErrors(t *testing.T) {
 			}, nil
 		},
 	}
-	ctx, err := newDataSetContext(testProvider(), client, nil, ref)
+	ctx, err := newDataSetContext(testProvider(), client, nil, ref, WithFWSSDataSetReader(defaultTermsReader{}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -908,7 +994,7 @@ func TestSubmitCommitDoesNotInvokeCallbackWithoutValidProviderHandle(t *testing.
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
 			callbackCalls := 0
-			ctx, err := newDataSetContext(testProvider(), &fakePDPProviderClient{addPiecesFn: test.addPieces}, nil, ref)
+			ctx, err := newDataSetContext(testProvider(), &fakePDPProviderClient{addPiecesFn: test.addPieces}, nil, ref, WithFWSSDataSetReader(defaultTermsReader{}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1308,7 +1394,7 @@ func chainCheckDataSetContext(t *testing.T, client *fakePDPProviderClient, reade
 	t.Helper()
 	ref := testDataSetRef(types.NewBigInt(42), types.NewBigInt(7))
 	if reader.info == nil {
-		reader.info = &warmstorage.DataSetInfo{DataSetID: ref.DataSetID()}
+		reader.info = &warmstorage.DataSetInfo{DataSetID: ref.DataSetID(), StorageTermsID: new(common.Hash)}
 	}
 	target := mustWritableDataSetContext(t, client, ref, WithFWSSDataSetReader(reader))
 	target.core.commitStatusRound = 50 * time.Millisecond

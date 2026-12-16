@@ -84,6 +84,7 @@ func TestContextBatchLimitsBeforeSideEffects(t *testing.T) {
 			}
 			tracking := &trackingStorageSigner{inner: mustTestSigner(t)}
 			bound, err := newDataSetContext(testProvider(), client, tracking, ref,
+				WithFWSSDataSetReader(defaultTermsReader{}),
 				WithChainID(314159), WithPayer(testPayer()), WithRecordKeeper(testRecordKeeper()), WithLegacyPieceStorageIDLimit(test.limit))
 			if err != nil {
 				t.Fatal(err)

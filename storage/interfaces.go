@@ -65,9 +65,9 @@ type DataSetDetailsCatalog interface {
 	GetClientDataSetsWithDetails(ctx context.Context, payer common.Address, onlyManaged bool) ([]*warmstorage.EnhancedDataSetInfo, error)
 }
 
-// FWSSDataSetReader reads data-set records from the FWSSView contract.
+// FWSSDataSetReader reads data-set records including their storage terms.
 // Resolvers use it before construction to obtain complete immutable targets;
-// upload paths use it to reject ended existing data sets before sending bytes
+// upload paths use it to reject ended or unsupported data sets before sending bytes
 // to a provider; ProviderContext uses it to recover creation by caller-owned
 // client data-set ID. The implementation must target the same chain and record
 // keeper configured on the context. Termination recovery also uses it to
@@ -128,17 +128,20 @@ type MultiCostOptions struct {
 // MultiCostCalculator calculates aggregate upload costs. The root Client
 // supplies [costs.Service]. Its input contract is defined by
 // [costs.Service.CalculateMultiContextCosts]: leaf count, lifecycle reserve
-// state, PDP end epoch, and CDN are supplied through refs, not opts.
+// state, pricing, PDP end epoch, and CDN are supplied through refs, not opts.
 type MultiCostCalculator interface {
 	CalculateMultiContextCosts(ctx context.Context, payer common.Address, pieceSizes []uint64, refs []costs.MultiContextRef, opts *costs.UploadCostOptions) (*costs.MultiContextCosts, error)
 }
 
-// DataSetLeafCountReader reads existing data-set leaf counts. The root Client
-// supplies a PDPVerifier adapter. A successful result must be non-nil and
-// non-negative; zero means known empty.
-// Missing or non-live data sets return [ErrDataSetUnavailable].
-type DataSetLeafCountReader interface {
-	GetDataSetLeafCount(ctx context.Context, dataSetID sdktypes.BigInt) (*big.Int, error)
+// DataSetCostReader reads the inputs for existing data sets at one block
+// per estimate. Calls for different targets and contracts can overlap.
+// GetDataSetLeafCountAt returns [ErrDataSetUnavailable] for missing or
+// non-live data sets. Successful reads must return non-nil values.
+type DataSetCostReader interface {
+	BlockNumber(context.Context) (uint64, error)
+	GetDataSetLeafCountAt(ctx context.Context, dataSetID sdktypes.BigInt, block uint64) (*big.Int, error)
+	GetDataSetAt(ctx context.Context, dataSetID sdktypes.BigInt, block uint64) (*warmstorage.DataSetInfo, error)
+	GetRailAt(ctx context.Context, railID sdktypes.BigInt, block uint64) (*payments.RailView, error)
 }
 
 // PaymentsFunder tops up the Payments contract for an upload. The root Client

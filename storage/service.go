@@ -18,6 +18,7 @@ import (
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/signer"
 	"github.com/strahe/synapse-go/types"
+	"github.com/strahe/synapse-go/warmstorage"
 )
 
 const maxSecondaryAttemptsDefault = 5
@@ -33,6 +34,7 @@ const defaultDownloadTimeout = 24 * time.Hour
 
 // storageContextOps seals StorageContext and defines its internal orchestration.
 type storageContextOps interface {
+	dataSetReader() FWSSDataSetReader
 	legacyPieceStorageLimit() uint64
 	presignForCommit(context.Context, []PieceInput) ([]byte, error)
 	pull(ctx context.Context, req PullRequest, failWhenQueueFull bool) (*PullResult, error)
@@ -119,20 +121,20 @@ type Service struct {
 
 	// Manager-level collaborators (all optional). When unset, the
 	// corresponding public method returns a descriptive error.
-	finder          DataSetFinder
-	info            StorageInfoReader
-	terminator      FWSSTerminator
-	costCalc        MultiCostCalculator
-	funder          PaymentsFunder
-	leafCountReader DataSetLeafCountReader
-	dsReader        FWSSDataSetReader
-	providers       ProviderResolver
-	payments        PaymentStateReader
-	epochs          EpochReader
-	signer          signer.StorageSigner
-	chainID         types.ChainID
-	recordKeeper    common.Address
-	paymentToken    common.Address
+	finder            DataSetFinder
+	info              StorageInfoReader
+	terminator        FWSSTerminator
+	costCalc          MultiCostCalculator
+	funder            PaymentsFunder
+	dataSetCostReader DataSetCostReader
+	dsReader          FWSSDataSetReader
+	providers         ProviderResolver
+	payments          PaymentStateReader
+	epochs            EpochReader
+	signer            signer.StorageSigner
+	chainID           types.ChainID
+	recordKeeper      common.Address
+	paymentToken      common.Address
 
 	// payerAddr is the default payer used by manager-level
 	// helpers when the caller does not explicitly supply one. Zero
@@ -240,22 +242,13 @@ type Options struct {
 	// PaymentsFunder backs PrepareTransaction.Execute. Optional.
 	PaymentsFunder PaymentsFunder
 
-	// DataSetLeafCountReader backs cost estimates that read an existing data
-	// set's state: Service.Prepare for contexts bound to a data set, and
-	// Service.CalculateMultiContextCosts for refs that carry only a DataSetID.
-	// It is required together with FWSSDataSetReader for those paths; missing
-	// configuration returns ErrUninitialized. New-dataset, explicit-state, and
-	// precomputed-cost paths do not need it. The root SDK client supplies its
-	// built-in PDPVerifier adapter.
-	DataSetLeafCountReader DataSetLeafCountReader
+	// DataSetCostReader, RecordKeeper and PaymentToken are required to price
+	// existing data sets by ID. New data sets and explicit state need no reader.
+	DataSetCostReader DataSetCostReader
 
-	// FWSSDataSetReader reads existing data-set state for Service.Prepare and
-	// for Service.CalculateMultiContextCosts refs that carry only a DataSetID,
-	// reads the on-chain ClientDataSetID during explicit data-set resolution,
-	// and checks existing data sets before uploads. A custom context resolver
-	// must separately pass the same reader to its contexts to support
-	// ProviderContext.FindDataSetByClientDataSetID. When nil, these
-	// service-level reads are unavailable.
+	// FWSSDataSetReader checks existing data sets before uploads and reads
+	// data-set state for termination. Custom context resolvers must also
+	// supply their contexts with [WithFWSSDataSetReader] for appends.
 	FWSSDataSetReader FWSSDataSetReader
 
 	// ProviderResolver resolves provider endpoints for manager-level
@@ -355,7 +348,7 @@ func New(opts Options) (*Service, error) {
 		terminator:           normalizeOptional(opts.DataSetTerminator),
 		costCalc:             normalizeOptional(opts.CostCalculator),
 		funder:               normalizeOptional(opts.PaymentsFunder),
-		leafCountReader:      normalizeOptional(opts.DataSetLeafCountReader),
+		dataSetCostReader:    normalizeOptional(opts.DataSetCostReader),
 		dsReader:             normalizeOptional(opts.FWSSDataSetReader),
 		providers:            providers,
 		payments:             normalizeOptional(opts.PaymentStateReader),
@@ -442,6 +435,10 @@ func (s *Service) Upload(ctx context.Context, r io.Reader, opts *UploadOptions) 
 		opts = s.withSourceMetadata(opts)
 	}
 	opts = s.resolveWithCDN(opts)
+	opts.DataSetMetadata, err = normalizedDataSetMetadata(opts.DataSetMetadata, *opts.WithCDN)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
 	contexts, err := s.resolver.ResolveUploadContexts(ctx, selectUploadContextsOptionsFromUpload(opts))
 	if err != nil {
 		return nil, fmt.Errorf("%s: resolve contexts: %w", op, uploadBatchContextError(ctx, err))
@@ -497,28 +494,53 @@ func (s *Service) UploadToContexts(ctx context.Context, r io.Reader, contexts []
 }
 
 func (s *Service) validateUploadContextsWritable(ctx context.Context, contexts []StorageContext) error {
-	if s.dsReader == nil {
-		return nil
-	}
-	for _, uploadCtx := range contexts {
-		ref, ok := uploadCtx.DataSetRef()
-		if !ok {
+	for _, target := range contexts {
+		ref, bound := target.DataSetRef()
+		if !bound {
+			if s.uploadBatcher != nil {
+				if err := s.uploadBatcher.checkSharedUpload(ctx, target); err != nil {
+					return err
+				}
+			}
 			continue
 		}
-		dataSetID := ref.DataSetID()
-		info, err := s.dsReader.GetDataSet(ctx, dataSetID)
-		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return fmt.Errorf("validate data set %s: %w", dataSetID.String(), ctxErr)
-			}
-			return fmt.Errorf("validate data set %s: %w", dataSetID.String(), err)
+		reader := target.dataSetReader()
+		if reader == nil {
+			return fmt.Errorf("%w: no FWSSDataSetReader on context for data set %s", ErrUninitialized, ref.dataSetID)
 		}
-		if info == nil {
-			return fmt.Errorf("%w: FWSS returned no data set for dataSetID %s", ErrInvalidArgument, dataSetID.String())
+		if s.dsReader != nil {
+			reader = s.dsReader
 		}
-		if err := validateDataSetAcceptsUploads(dataSetID, info.PDPEndEpoch); err != nil {
+		if err := checkUploadDataSet(ctx, reader, ref.dataSetID); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func checkUploadDataSet(ctx context.Context, reader FWSSDataSetReader, id types.BigInt) error {
+	if reader == nil {
+		return fmt.Errorf("%w: no FWSSDataSetReader for data set %s", ErrUninitialized, id)
+	}
+	info, err := reader.GetDataSet(ctx, id)
+	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
+		return fmt.Errorf("validate data set %s: %w", id, err)
+	}
+	return validateUploadRecord(id, info)
+}
+
+func validateUploadRecord(id types.BigInt, info *warmstorage.DataSetInfo) error {
+	if info == nil || !info.DataSetID.Equal(id) {
+		return fmt.Errorf("FWSS reader returned no matching record for data set %s", id)
+	}
+	if err := validateDataSetAcceptsUploads(id, info.PDPEndEpoch); err != nil {
+		return err
+	}
+	if !info.HasDefaultStorageTerms() {
+		return fmt.Errorf("data set %s: %w", id, ErrUnsupportedStorageTerms)
 	}
 	return nil
 }

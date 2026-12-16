@@ -83,7 +83,7 @@ func TestUploadCancellationAfterPresign(t *testing.T) {
 	identity := serviceTestIdentity()
 	provider, err := NewProviderContext(Provider{ID: types.NewBigInt(2), ServiceURL: server.URL}, pdpClient,
 		cancelAfterSigning{StorageSigner: mustTestSigner(t), cancel: cancel},
-		WithPayer(identity.Payer), WithChainID(identity.ChainID), WithRecordKeeper(identity.RecordKeeper))
+		WithFWSSDataSetReader(defaultTermsReader{}), WithPayer(identity.Payer), WithChainID(identity.ChainID), WithRecordKeeper(identity.RecordKeeper))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -149,7 +149,7 @@ func TestUploadCancellationAfterCompletedPull(t *testing.T) {
 			}
 			identity := serviceTestIdentity()
 			provider, err := NewProviderContext(Provider{ID: types.NewBigInt(2), ServiceURL: server.URL}, pdpClient,
-				mustTestSigner(t), WithPayer(identity.Payer), WithChainID(identity.ChainID), WithRecordKeeper(identity.RecordKeeper))
+				mustTestSigner(t), WithFWSSDataSetReader(defaultTermsReader{}), WithPayer(identity.Payer), WithChainID(identity.ChainID), WithRecordKeeper(identity.RecordKeeper))
 			if err != nil {
 				t.Fatal(err)
 			}

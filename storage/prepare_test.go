@@ -46,60 +46,49 @@ func (s *stubCostCalc) CalculateMultiContextCosts(_ context.Context, payer commo
 	return s.out, s.err
 }
 
-type stubDataSetLeafCountReader struct {
-	leaves *big.Int
-	err    error
-	calls  int
+type prepareCostReader struct {
+	leaves    *big.Int
+	err       error
+	info      *warmstorage.DataSetInfo
+	infoErr   error
+	calls     int
+	infoCalls int
+	started   chan<- string
+	release   <-chan struct{}
 }
 
-type parallelPrepareLeafReader struct {
-	started chan<- string
-	release <-chan struct{}
+func (*prepareCostReader) BlockNumber(context.Context) (uint64, error) { return 17, nil }
+
+func (r *prepareCostReader) GetDataSetAt(context.Context, sdktypes.BigInt, uint64) (*warmstorage.DataSetInfo, error) {
+	r.infoCalls++
+	if r.started != nil {
+		r.started <- "data set"
+		<-r.release
+	}
+	return r.info, r.infoErr
 }
 
-func (r parallelPrepareLeafReader) GetDataSetLeafCount(context.Context, sdktypes.BigInt) (*big.Int, error) {
-	r.started <- "leaf count"
-	<-r.release
-	return big.NewInt(5), nil
+func (r *prepareCostReader) GetDataSetLeafCountAt(context.Context, sdktypes.BigInt, uint64) (*big.Int, error) {
+	r.calls++
+	if r.started != nil {
+		r.started <- "leaf count"
+		<-r.release
+	}
+	return r.leaves, r.err
 }
 
-type parallelPrepareDataSetReader struct {
-	started chan<- string
-	release <-chan struct{}
-	info    *warmstorage.DataSetInfo
-}
-
-func (r parallelPrepareDataSetReader) GetDataSet(context.Context, sdktypes.BigInt) (*warmstorage.DataSetInfo, error) {
-	r.started <- "data set"
-	<-r.release
-	return r.info, nil
-}
-
-func (parallelPrepareDataSetReader) FindDataSetByClientDataSetID(
-	context.Context,
-	common.Address,
-	sdktypes.BigInt,
-) (*warmstorage.DataSetInfo, error) {
-	return nil, errors.New("unexpected FindDataSetByClientDataSetID call")
-}
-
-func (parallelPrepareDataSetReader) FindAddedPiecesByNonce(
-	context.Context,
-	common.Address,
-	sdktypes.BigInt,
-	int,
-) (*warmstorage.AddedPieces, error) {
-	return nil, errors.New("unexpected FindAddedPiecesByNonce call")
-}
-
-func (s *stubDataSetLeafCountReader) GetDataSetLeafCount(context.Context, sdktypes.BigInt) (*big.Int, error) {
-	s.calls++
-	return s.leaves, s.err
+func (*prepareCostReader) GetRailAt(context.Context, sdktypes.BigInt, uint64) (*payments.RailView, error) {
+	return &payments.RailView{
+		From: testPayer(), Operator: testRecordKeeper(), Token: common.HexToAddress("0x5005"),
+		PaymentRate: big.NewInt(13), LockupPeriod: big.NewInt(86400), EndEpoch: new(big.Int),
+	}, nil
 }
 
 func activePrepareDataSetInfo(dataSetID sdktypes.BigInt) *warmstorage.DataSetInfo {
 	return &warmstorage.DataSetInfo{
-		DataSetID:               dataSetID,
+		DataSetID: dataSetID,
+		Payer:     testPayer(), ProviderID: sdktypes.NewBigInt(1), PDPRailID: sdktypes.NewBigInt(5),
+		StorageTermsID:          new(common.Hash),
 		LifecycleReserveBalance: big.NewInt(17),
 		PendingOneTimePayments:  big.NewInt(3),
 	}
@@ -112,6 +101,7 @@ func newTestService() *Service {
 		payerAddr:    testPayer(),
 		chainID:      sdktypes.ChainID(314159),
 		recordKeeper: testRecordKeeper(),
+		paymentToken: common.HexToAddress("0x5005"),
 	}
 }
 
@@ -162,11 +152,11 @@ func TestPrepareRefs_LeafCountModes(t *testing.T) {
 	opts := &PrepareOptions{Contexts: []StorageContext{uploadCtx}}
 
 	t.Run("configured reader propagates unavailable", func(t *testing.T) {
-		reader := &stubDataSetLeafCountReader{err: ErrDataSetUnavailable}
+		reader := &prepareCostReader{err: ErrDataSetUnavailable}
 		svc := newTestService()
-		svc.leafCountReader = reader
-		svc.dsReader = &fakeFWSSDataSetReader{info: activePrepareDataSetInfo(dataSetID)}
-		refs, err := svc.prepareRefs(context.Background(), opts)
+		svc.dataSetCostReader = reader
+		reader.info = activePrepareDataSetInfo(dataSetID)
+		refs, err := svc.prepareRefs(context.Background(), opts, nil)
 		if refs != nil || !errors.Is(err, ErrDataSetUnavailable) {
 			t.Fatalf("prepareRefs = (%v, %v), want unavailable sentinel", refs, err)
 		}
@@ -177,15 +167,7 @@ func TestPrepareRefs_LeafCountModes(t *testing.T) {
 
 	t.Run("unconfigured reader rejects missing state", func(t *testing.T) {
 		svc := newTestService()
-		refs, err := svc.prepareRefs(context.Background(), opts)
-		if refs != nil || !errors.Is(err, ErrUninitialized) {
-			t.Fatalf("prepareRefs = (%v, %v), want ErrUninitialized", refs, err)
-		}
-	})
-	t.Run("unconfigured FWSS reader rejects missing state", func(t *testing.T) {
-		svc := newTestService()
-		svc.leafCountReader = &stubDataSetLeafCountReader{leaves: new(big.Int)}
-		refs, err := svc.prepareRefs(context.Background(), opts)
+		refs, err := svc.prepareRefs(context.Background(), opts, nil)
 		if refs != nil || !errors.Is(err, ErrUninitialized) {
 			t.Fatalf("prepareRefs = (%v, %v), want ErrUninitialized", refs, err)
 		}
@@ -204,10 +186,10 @@ func TestPrepareRefs_LeafCountModes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc := newTestService()
-			reader := &stubDataSetLeafCountReader{leaves: tc.leaves, err: tc.err}
-			svc.leafCountReader = reader
-			svc.dsReader = &fakeFWSSDataSetReader{info: activePrepareDataSetInfo(dataSetID)}
-			refs, err := svc.prepareRefs(context.Background(), opts)
+			reader := &prepareCostReader{leaves: tc.leaves, err: tc.err}
+			svc.dataSetCostReader = reader
+			reader.info = activePrepareDataSetInfo(dataSetID)
+			refs, err := svc.prepareRefs(context.Background(), opts, nil)
 			if tc.valid {
 				if err != nil || len(refs) != 1 || refs[0].CurrentDataSetLeafCount.Cmp(tc.leaves) != 0 {
 					t.Fatalf("prepareRefs = (%v, %v), want leaf count %s", refs, err, tc.leaves)
@@ -232,6 +214,12 @@ func TestPrepareRefs_FWSSStateModes(t *testing.T) {
 	dataSetID := sdktypes.NewBigInt(10)
 	uploadCtx := &fakeUploadContext{id: sdktypes.NewBigInt(1), dataSetID: &dataSetID}
 	opts := &PrepareOptions{Contexts: []StorageContext{uploadCtx}}
+	noReserve := activePrepareDataSetInfo(dataSetID)
+	noReserve.LifecycleReserveBalance = nil
+	negativeReserve := activePrepareDataSetInfo(dataSetID)
+	negativeReserve.LifecycleReserveBalance.SetInt64(-1)
+	negativePending := activePrepareDataSetInfo(dataSetID)
+	negativePending.PendingOneTimePayments.SetInt64(-1)
 	tests := []struct {
 		name string
 		info *warmstorage.DataSetInfo
@@ -240,16 +228,15 @@ func TestPrepareRefs_FWSSStateModes(t *testing.T) {
 		{name: "nil response"},
 		{name: "read failure", err: context.Canceled},
 		{name: "mismatched data set", info: activePrepareDataSetInfo(sdktypes.NewBigInt(11))},
-		{name: "nil reserve", info: &warmstorage.DataSetInfo{DataSetID: dataSetID}},
-		{name: "negative reserve", info: &warmstorage.DataSetInfo{DataSetID: dataSetID, LifecycleReserveBalance: big.NewInt(-1)}},
-		{name: "negative pending", info: &warmstorage.DataSetInfo{DataSetID: dataSetID, LifecycleReserveBalance: new(big.Int), PendingOneTimePayments: big.NewInt(-1)}},
+		{name: "nil reserve", info: noReserve},
+		{name: "negative reserve", info: negativeReserve},
+		{name: "negative pending", info: negativePending},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			svc := newTestService()
-			svc.leafCountReader = &stubDataSetLeafCountReader{leaves: new(big.Int)}
-			svc.dsReader = &fakeFWSSDataSetReader{info: tt.info, infoErr: tt.err}
-			refs, err := svc.prepareRefs(context.Background(), opts)
+			svc.dataSetCostReader = &prepareCostReader{leaves: new(big.Int), info: tt.info, infoErr: tt.err}
+			refs, err := svc.prepareRefs(context.Background(), opts, nil)
 			if refs != nil || err == nil || errors.Is(err, ErrInvalidArgument) || errors.Is(err, ErrUninitialized) {
 				t.Fatalf("prepareRefs = (%v, %v), want FWSS reader error", refs, err)
 			}
@@ -271,8 +258,8 @@ func TestPrepareRefs_ReadsLeafCountAndFWSSStateConcurrently(t *testing.T) {
 		}
 	}()
 	svc := newTestService()
-	svc.leafCountReader = parallelPrepareLeafReader{started: started, release: release}
-	svc.dsReader = parallelPrepareDataSetReader{
+	svc.dataSetCostReader = &prepareCostReader{
+		leaves:  big.NewInt(5),
 		started: started,
 		release: release,
 		info:    activePrepareDataSetInfo(dataSetID),
@@ -281,7 +268,7 @@ func TestPrepareRefs_ReadsLeafCountAndFWSSStateConcurrently(t *testing.T) {
 	go func() {
 		_, err := svc.prepareRefs(context.Background(), &PrepareOptions{Contexts: []StorageContext{
 			&fakeUploadContext{id: sdktypes.NewBigInt(1), dataSetID: &dataSetID},
-		}})
+		}}, nil)
 		result <- err
 	}()
 
@@ -309,12 +296,11 @@ func TestPrepareRefs_RejectsTerminatedDataSet(t *testing.T) {
 	info := activePrepareDataSetInfo(dataSetID)
 	info.PDPEndEpoch = 1234
 	svc := newTestService()
-	svc.leafCountReader = &stubDataSetLeafCountReader{leaves: new(big.Int)}
-	svc.dsReader = &fakeFWSSDataSetReader{info: info}
+	svc.dataSetCostReader = &prepareCostReader{leaves: new(big.Int), info: info}
 
 	refs, err := svc.prepareRefs(context.Background(), &PrepareOptions{Contexts: []StorageContext{
 		&fakeUploadContext{id: sdktypes.NewBigInt(1), dataSetID: &dataSetID},
-	}})
+	}}, nil)
 	if refs != nil {
 		t.Fatalf("prepareRefs returned refs: %+v", refs)
 	}
@@ -325,12 +311,12 @@ func TestPrepare_ForwardsPiecesAndLeafCounts(t *testing.T) {
 	svc := newTestService()
 	calc := &stubCostCalc{out: &costs.MultiContextCosts{Ready: true}, mutateInputs: true}
 	svc.costCalc = calc
-	reader := &stubDataSetLeafCountReader{leaves: big.NewInt(5)}
-	svc.leafCountReader = reader
+	reader := &prepareCostReader{leaves: big.NewInt(5)}
+	svc.dataSetCostReader = reader
 	dataSetID := sdktypes.NewBigInt(10)
 	dataSetInfo := activePrepareDataSetInfo(dataSetID)
-	dsReader := &fakeFWSSDataSetReader{info: dataSetInfo}
-	svc.dsReader = dsReader
+	dataSetInfo.ProviderID = sdktypes.NewBigInt(2)
+	reader.info = dataSetInfo
 	opts := &PrepareOptions{
 		PieceSizes: []uint64{128, 190},
 		Contexts: []StorageContext{
@@ -344,9 +330,10 @@ func TestPrepare_ForwardsPiecesAndLeafCounts(t *testing.T) {
 	if reader.calls != 1 || !slices.Equal(calc.gotPieceSizes, []uint64{128, 190}) ||
 		len(calc.gotRefs) != 2 || !calc.gotRefs[0].IsNewDataSet || calc.gotRefs[1].IsNewDataSet ||
 		calc.gotRefs[1].CurrentDataSetLeafCount.Cmp(big.NewInt(5)) != 0 ||
+		calc.gotRefs[1].Pricing.PaymentRate.Int64() != 13 || calc.gotRefs[1].Pricing.LockupPeriod.Int64() != 86400 ||
 		calc.gotRefs[1].CurrentLifecycleReserveBalance.Cmp(big.NewInt(17)) != 0 ||
 		calc.gotRefs[1].PendingOneTimePayments.Cmp(big.NewInt(3)) != 0 ||
-		calc.gotRefs[1].PDPEndEpoch == nil || *calc.gotRefs[1].PDPEndEpoch != 0 || dsReader.calls != 1 {
+		calc.gotRefs[1].PDPEndEpoch == nil || *calc.gotRefs[1].PDPEndEpoch != 0 || reader.infoCalls != 1 {
 		t.Fatalf("incorrect preparation: pieces=%v refs=%+v reader calls=%d", calc.gotPieceSizes, calc.gotRefs, reader.calls)
 	}
 	reader.leaves.SetInt64(999)
@@ -360,14 +347,13 @@ func TestPrepare_ForwardsPiecesAndLeafCounts(t *testing.T) {
 
 func TestPrepare_PrecomputedCostsSkipReader(t *testing.T) {
 	svc := newTestService()
-	reader := &stubDataSetLeafCountReader{err: errors.New("must not read")}
-	svc.leafCountReader = reader
-	dsReader := &fakeFWSSDataSetReader{infoErr: errors.New("must not read")}
-	svc.dsReader = dsReader
+	reader := &prepareCostReader{err: errors.New("must not read")}
+	svc.dataSetCostReader = reader
+	reader.infoErr = errors.New("must not read")
 	for _, sizes := range [][]uint64{nil, {}} {
 		got, err := svc.Prepare(context.Background(), &PrepareOptions{Costs: &costs.MultiContextCosts{Ready: true}, PieceSizes: sizes})
-		if err != nil || got.Transaction != nil || reader.calls != 0 || dsReader.calls != 0 {
-			t.Fatalf("precomputed preparation = (%v, %v), reader calls=(%d, %d)", got, err, reader.calls, dsReader.calls)
+		if err != nil || got.Transaction != nil || reader.calls != 0 || reader.infoCalls != 0 {
+			t.Fatalf("precomputed preparation = (%v, %v), reader calls=(%d, %d)", got, err, reader.calls, reader.infoCalls)
 		}
 	}
 }
@@ -817,5 +803,24 @@ func TestPrepare_ReturnsErrorWhenCostCalculatorFails(t *testing.T) {
 				t.Fatalf("Prepare error = %v, want nil-costs message", err)
 			}
 		})
+	}
+}
+
+func TestPrepareChecksClientDataSetID(t *testing.T) {
+	id := sdktypes.NewBigInt(91)
+	info := activePrepareDataSetInfo(id)
+	info.ClientDataSetID = sdktypes.NewBigInt(42)
+	svc := newTestService()
+	svc.dataSetCostReader = &prepareCostReader{leaves: new(big.Int), info: info}
+	calc := &stubCostCalc{out: &costs.MultiContextCosts{Ready: true}}
+	svc.costCalc = calc
+	target := &fakeUploadContext{id: info.ProviderID, dataSetID: &id}
+	opts := &PrepareOptions{PieceSizes: []uint64{128}, Contexts: []StorageContext{target}}
+	if result, err := svc.Prepare(t.Context(), opts); result != nil || !errors.Is(err, ErrInvalidArgument) || calc.gotRefs != nil {
+		t.Fatalf("mismatched client ID: result=%+v err=%v refs=%+v", result, err, calc.gotRefs)
+	}
+	target.clientDataSetID = &info.ClientDataSetID
+	if _, err := svc.Prepare(t.Context(), opts); err != nil {
+		t.Fatalf("matching client ID: %v", err)
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/signer"
 	"github.com/strahe/synapse-go/types"
+	"github.com/strahe/synapse-go/warmstorage"
 )
 
 const (
@@ -556,6 +557,32 @@ func (b *UploadBatcher) validateTarget(target StorageContext) error {
 	return nil
 }
 
+// Check a known shared target before transferring bytes. The commit path
+// waits for newly created data sets to become visible and replaces ended ones.
+func (b *UploadBatcher) checkSharedUpload(ctx context.Context, target StorageContext) error {
+	key, _, err := uploadBatchTargetKey(target)
+	if err != nil {
+		return err
+	}
+	b.mu.Lock()
+	state := b.newTargets[key]
+	if state == nil || state.ref == nil {
+		b.mu.Unlock()
+		return nil
+	}
+	id, visible := state.ref.DataSetID(), state.refVisible
+	b.mu.Unlock()
+
+	err = checkUploadDataSet(ctx, target.dataSetReader(), id)
+	if !visible && errors.Is(err, warmstorage.ErrNotFound) {
+		return nil
+	}
+	if _, ended := errors.AsType[*DataSetPDPPaymentTerminatedError](err); ended {
+		return nil
+	}
+	return err
+}
+
 func (b *UploadBatcher) newTargetLocked(key string) (*uploadBatchNewTarget, error) {
 	if state := b.newTargets[key]; state != nil {
 		return state, nil
@@ -694,7 +721,7 @@ func (b *UploadBatcher) validateCandidate(target StorageContext, ref *DataSetRef
 		if clientDataSetID == nil {
 			return fmt.Errorf("%w: missing client data-set ID", ErrInvalidArgument)
 		}
-		metadata, metadataErr := dataSetMetadataEntries(target.DataSetMetadata(), target.CDNEnabled())
+		metadata, metadataErr := metadataEntries(target.DataSetMetadata(), maxDataSetMetadataKeys)
 		if metadataErr != nil {
 			return metadataErr
 		}
@@ -930,7 +957,6 @@ func (b *UploadBatcher) commitFlight(flight *uploadBatchFlight, pieces []PieceIn
 		provider:                  target.GetProviderInfo(),
 		signer:                    b.signer,
 		dataSetMetadata:           target.DataSetMetadata(),
-		withCDN:                   target.CDNEnabled(),
 		legacyPieceStorageIDLimit: target.legacyPieceStorageLimit(),
 	}, ref, pieces, clientDataSetID)
 	if err == nil {
@@ -1416,7 +1442,6 @@ func (b *UploadBatcher) authorizePull(ctx context.Context, target StorageContext
 		provider:                  target.GetProviderInfo(),
 		signer:                    b.signer,
 		dataSetMetadata:           target.DataSetMetadata(),
-		withCDN:                   target.CDNEnabled(),
 		legacyPieceStorageIDLimit: target.legacyPieceStorageLimit(),
 	}
 	if ref, ok := target.DataSetRef(); ok {

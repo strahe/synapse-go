@@ -247,7 +247,7 @@ func (c *Client) initServices() error {
 		UploadBatcher:      c.uploadBatcher,
 	}
 	if c.pdpReader != nil {
-		storageOpts.DataSetLeafCountReader = c.pdpReader
+		storageOpts.DataSetCostReader = adapters.NewDataSetCostReader(c.pdpReader, ws, pay)
 	}
 	svc, err := storage.New(storageOpts)
 	if err != nil {

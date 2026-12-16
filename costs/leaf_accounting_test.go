@@ -63,13 +63,17 @@ func TestCostServices_LeafAccounting(t *testing.T) {
 				terminatedEpoch := types.Epoch(9)
 				opts.CurrentLifecycleReserveBalance = bi(-1)
 				opts.PendingOneTimePayments = bi(-1)
+				opts.Pricing = &DataSetPricing{}
 				opts.PDPEndEpoch = &terminatedEpoch
 				ref.CurrentLifecycleReserveBalance = bi(-1)
 				ref.PendingOneTimePayments = bi(-1)
+				ref.Pricing = &DataSetPricing{}
 				ref.PDPEndEpoch = &terminatedEpoch
 			} else {
 				opts = existingUploadCostOptions(tc.current)
 				ref = existingMultiContextRef(tc.current)
+				opts.Pricing = railPricing(tc.rate-tc.delta, 10)
+				ref.Pricing = opts.Pricing
 			}
 			single, err := svc.GetUploadCosts(context.Background(), common.Address{}, tc.sizes, opts)
 			if err != nil {
@@ -107,10 +111,14 @@ func TestCalculateMultiContextCosts_MixedLeafAccountingAndIgnoredOptions(t *test
 			{IsNewDataSet: true, CurrentDataSetLeafCount: bi(-9), WithCDN: true},
 			func() MultiContextRef {
 				ref := existingMultiContextRef(bi(5))
+				ref.Pricing = railPricing(161, 10)
 				ref.WithCDN = true
 				return ref
 			}(),
-			existingMultiContextRef(bi(0)),
+			{
+				CurrentDataSetLeafCount: bi(0), CurrentLifecycleReserveBalance: bi(100),
+				PendingOneTimePayments: bi(0), PDPEndEpoch: new(types.Epoch), Pricing: railPricing(0, 10),
+			},
 		}, &UploadCostOptions{IsNewDataSet: true, CurrentDataSetLeafCount: bi(-9), EnableCDN: true})
 	if err != nil {
 		t.Fatal(err)
@@ -153,7 +161,12 @@ func TestCalculateAdditionalLockupRequired_RejectsInvalidInputs(t *testing.T) {
 		{name: "missing existing leaf count", sizes: []uint64{chain.MinUploadSize}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := CalculateAdditionalLockupRequired(tc.sizes, tc.current, leafAccountingPriceList(), nil, false, true)
+			got, err := CalculateAdditionalLockupRequired(AdditionalLockupCalculation{
+				PieceSizes: tc.sizes, PriceList: leafAccountingPriceList(), EnableCDN: true,
+				CurrentDataSetLeafCount: tc.current, CurrentLifecycleReserveBalance: bi(100),
+				PendingOneTimePayments: bi(0),
+				PDPEndEpoch:            new(types.Epoch), Pricing: railPricing(0, 10),
+			})
 			if !errors.Is(err, ErrInvalidArgument) {
 				t.Fatalf("error=%v want ErrInvalidArgument", err)
 			}
@@ -185,7 +198,12 @@ func TestLeafConversionHelpersMatchUploadCosts(t *testing.T) {
 		t.Fatal(err)
 	}
 	currentRate := CalculateEffectiveRate(currentBillable, priceList.Rates.StoragePerTiBPerMonth, priceList.Rates.DatasetFeePerMonth, 0)
-	lockup, err := CalculateAdditionalLockupRequired(sizes, current, priceList, nil, false, false)
+	lockup, err := CalculateAdditionalLockupRequired(AdditionalLockupCalculation{
+		PieceSizes: sizes, PriceList: priceList,
+		CurrentDataSetLeafCount: current, CurrentLifecycleReserveBalance: bi(100),
+		PendingOneTimePayments: bi(0),
+		PDPEndEpoch:            new(types.Epoch), Pricing: railPricing(currentRate.RatePerEpoch.Int64(), 10),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -265,6 +283,7 @@ func TestCostServices_RejectInvalidArgumentsBeforeReads(t *testing.T) {
 		{"negative leaves", []uint64{128}, &UploadCostOptions{CurrentDataSetLeafCount: bi(-1)}},
 		{"missing reserve", []uint64{128}, &UploadCostOptions{CurrentDataSetLeafCount: new(big.Int), PDPEndEpoch: new(types.Epoch)}},
 		{"negative reserve", []uint64{128}, &UploadCostOptions{CurrentDataSetLeafCount: new(big.Int), CurrentLifecycleReserveBalance: bi(-1), PDPEndEpoch: new(types.Epoch)}},
+		{"missing pending", []uint64{128}, &UploadCostOptions{CurrentDataSetLeafCount: bi(0), CurrentLifecycleReserveBalance: bi(0), PDPEndEpoch: new(types.Epoch), Pricing: railPricing(0, 10)}},
 		{"negative pending", []uint64{128}, &UploadCostOptions{CurrentDataSetLeafCount: new(big.Int), CurrentLifecycleReserveBalance: new(big.Int), PendingOneTimePayments: bi(-1), PDPEndEpoch: new(types.Epoch)}},
 		{"missing end epoch", []uint64{128}, &UploadCostOptions{CurrentDataSetLeafCount: new(big.Int), CurrentLifecycleReserveBalance: new(big.Int)}},
 		{"negative runway", []uint64{128}, &UploadCostOptions{IsNewDataSet: true, ExtraRunwayEpochs: -1}},
@@ -284,6 +303,7 @@ func TestCostServices_RejectInvalidArgumentsBeforeReads(t *testing.T) {
 				ref.CurrentLifecycleReserveBalance = tc.opts.CurrentLifecycleReserveBalance
 				ref.PendingOneTimePayments = tc.opts.PendingOneTimePayments
 				ref.PDPEndEpoch = tc.opts.PDPEndEpoch
+				ref.Pricing = tc.opts.Pricing
 			}
 			if got, err := svc.CalculateMultiContextCosts(context.Background(), common.Address{}, tc.sizes, []MultiContextRef{ref}, tc.opts); got != nil || !errors.Is(err, ErrInvalidArgument) {
 				t.Fatalf("CalculateMultiContextCosts = (%v, %v), want ErrInvalidArgument", got, err)
@@ -312,5 +332,43 @@ func TestCostServices_AcceptUploadSizeBounds(t *testing.T) {
 		); err != nil {
 			t.Fatalf("CalculateMultiContextCosts(%d): %v", size, err)
 		}
+	}
+}
+
+func TestCostServicesRequireValidRailPricingBeforeReads(t *testing.T) {
+	backend := forbiddenCostBackend{t}
+	svc := buildSvc(t, backend, backend)
+	svc.caller = backend
+	for _, tc := range []struct {
+		name    string
+		pricing *DataSetPricing
+		want    error
+	}{
+		{"missing pricing", nil, ErrInvalidArgument},
+		{"unknown terms", &DataSetPricing{PaymentRate: bi(0), LockupPeriod: bi(1)}, ErrUnsupportedStorageTerms},
+		{"custom terms", &DataSetPricing{StorageTermsID: &common.Hash{1}, PaymentRate: bi(0), LockupPeriod: bi(1)}, ErrUnsupportedStorageTerms},
+		{"missing rate", &DataSetPricing{StorageTermsID: new(common.Hash), LockupPeriod: bi(1)}, ErrInvalidArgument},
+		{"negative rate", railPricing(-1, 10), ErrInvalidArgument},
+		{"missing period", &DataSetPricing{StorageTermsID: new(common.Hash), PaymentRate: bi(0)}, ErrInvalidArgument},
+		{"negative period", railPricing(0, -1), ErrInvalidArgument},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sizes := []uint64{127}
+			opts := existingUploadCostOptions(bi(0))
+			ref := existingMultiContextRef(bi(0))
+			opts.Pricing, ref.Pricing = tc.pricing, tc.pricing
+			if _, err := svc.GetUploadCosts(t.Context(), common.Address{}, sizes, opts); !errors.Is(err, tc.want) {
+				t.Fatalf("GetUploadCosts: %v, want %v", err, tc.want)
+			}
+			if _, err := svc.CalculateMultiContextCosts(t.Context(), common.Address{}, sizes, []MultiContextRef{ref}, nil); !errors.Is(err, tc.want) {
+				t.Fatalf("CalculateMultiContextCosts: %v, want %v", err, tc.want)
+			}
+			if _, err := CalculateAdditionalLockupRequired(AdditionalLockupCalculation{
+				PieceSizes: sizes, CurrentDataSetLeafCount: bi(0), CurrentLifecycleReserveBalance: bi(0), PDPEndEpoch: new(types.Epoch), Pricing: tc.pricing,
+				PendingOneTimePayments: bi(0),
+			}); !errors.Is(err, tc.want) {
+				t.Fatalf("CalculateAdditionalLockupRequired: %v, want %v", err, tc.want)
+			}
+		})
 	}
 }

@@ -1953,7 +1953,7 @@ func chainCheckUploadTarget(t *testing.T, data []byte, reader *fakeFWSSDataSetRe
 		},
 	}
 	ref := testDataSetRef(types.NewBigInt(42), types.NewBigInt(7))
-	reader.info = &warmstorage.DataSetInfo{DataSetID: ref.DataSetID()}
+	reader.info = &warmstorage.DataSetInfo{DataSetID: ref.DataSetID(), StorageTermsID: new(common.Hash)}
 	opts := []ContextOption{WithFWSSDataSetReader(reader)}
 	if batcher != nil {
 		opts = append(opts, WithUploadBatcher(batcher))
@@ -2858,7 +2858,7 @@ func TestServiceUploadToContextsSharesUnboundSecondaryCreate(t *testing.T) {
 	primary, secondary := sharedServiceTestTargets(t, identity, uploads)
 	pullIDs := make(chan types.BigInt, uploads)
 	secondary.pullFn = func(_ context.Context, req PullRequest) (*PullResult, error) {
-		clientDataSetID, err := decodeCreateAndAddIdentity("test", req.ExtraData, identity.Payer)
+		clientDataSetID, err := decodeCreateAndAddIdentity("test", req.ExtraData, identity.Payer, secondary.CDNEnabled())
 		if err != nil {
 			t.Errorf("pull extraData is not create-and-add: %v", err)
 			return nil, err
@@ -2899,7 +2899,7 @@ func TestServiceUploadToContextsPullWaitsForSubmittedSecondaryCreate(t *testing.
 	primary, secondary := sharedServiceTestTargets(t, identity, 2)
 	pullCreates := make(chan bool, 2)
 	secondary.pullFn = func(_ context.Context, req PullRequest) (*PullResult, error) {
-		_, err := decodeCreateAndAddIdentity("test", req.ExtraData, identity.Payer)
+		_, err := decodeCreateAndAddIdentity("test", req.ExtraData, identity.Payer, secondary.CDNEnabled())
 		pullCreates <- err == nil
 		return &PullResult{Status: PullStatusComplete}, nil
 	}
@@ -2992,7 +2992,16 @@ func TestProviderContextUploadReusesBatcherDataSet(t *testing.T) {
 			}, nil
 		},
 	}
-	target := mustWritableProviderContext(t, client, WithUploadBatcher(batcher))
+	reader := &fakeFWSSDataSetReader{
+		info: &warmstorage.DataSetInfo{DataSetID: types.NewBigInt(55), StorageTermsID: new(common.Hash)},
+		findFn: func(_ context.Context, payer common.Address, clientID types.BigInt) (*warmstorage.DataSetInfo, error) {
+			return &warmstorage.DataSetInfo{
+				DataSetID: types.NewBigInt(55), ProviderID: testProvider().ID, Payer: payer,
+				ClientDataSetID: clientID, StorageTermsID: new(common.Hash),
+			}, nil
+		},
+	}
+	target := mustWritableProviderContext(t, client, WithUploadBatcher(batcher), WithFWSSDataSetReader(reader))
 	var results []*UploadResult
 	for _, payload := range payloads {
 		result, err := target.Upload(context.Background(), bytes.NewReader(payload), nil)

@@ -10,8 +10,8 @@
 //   - [Service.GetUploadCosts] — single-dataset upload cost.
 //   - [Service.CalculateMultiContextCosts] — aggregate cost for any mix of new
 //     and existing data sets, used by the storage manager's Prepare flow.
-//   - [CalculateUploadFees] and [CalculateLifecycleReserveFunding] — pure
-//     helpers for fee and reserve simulations.
+//   - [CalculateUploadFees], [CalculateLifecycleReserveFunding] and
+//     [CalculateAdditionalLockupRequired] — pure fee and lockup calculations.
 //   - [PieceSizesToLeafCount] and [LeafCountToBillableBytes] — the size
 //     conversions to use when composing [CalculateEffectiveRate] directly.
 //
@@ -24,22 +24,22 @@
 // Service entry points accept a non-empty []uint64 of raw payload sizes,
 // replicated to each target. Every size must be between chain.MinUploadSize
 // and chain.MaxUploadSize. Added leaves are summed per piece using
-// ceil(4*rawSize/127). Current and final aggregate leaf counts are converted
-// to billable bytes using floor(leaves*32*127/128) before calculating rates.
+// ceil(4*rawSize/127). The final aggregate leaf count is converted to
+// billable bytes using floor(leaves*32*127/128) before calculating rates.
 // Leaf counts and aggregate sizes use arbitrary-precision integers.
 //
 // A new dataset requires UploadCostOptions.IsNewDataSet=true and ignores any
 // supplied existing-dataset state. An existing dataset requires a non-negative
-// CurrentDataSetLeafCount and CurrentLifecycleReserveBalance, plus a non-nil
-// PDPEndEpoch that points to zero. PendingOneTimePayments defaults to zero and
-// must otherwise be non-negative. A non-zero PDP end epoch returns
-// [DataSetServiceTerminatedError]. Consequently, nil or empty single-target
-// options return ErrInvalidArgument. Multi-target state comes from refs; nil
-// options still uses defaults. Negative service runway and buffer values return
-// ErrInvalidArgument.
+// CurrentDataSetLeafCount and CurrentLifecycleReserveBalance, a PDPEndEpoch
+// pointing to zero, and [DataSetPricing] for the default storage terms.
+// PendingOneTimePayments is required even when the pending total is zero.
+// A non-zero PDP end epoch returns [DataSetServiceTerminatedError]. Nil or
+// empty single-target options return ErrInvalidArgument. Multi-target state
+// comes from refs and nil options use defaults. Negative service runway and
+// buffer values return ErrInvalidArgument.
 //
-// Supply each raw piece size to preserve per-piece rounding. Obtain the current
-// leaf count from PDPVerifier.
+// Obtain the current leaf count from PDPVerifier, the storage terms and PDP
+// rail ID from FWSS, and the rail state from Filecoin Pay at the same block.
 //
 // # Funding estimates
 //
@@ -50,7 +50,9 @@
 // reserve funding. FWSS pays operation fees from the reserve, so DepositNeeded
 // does not add them separately.
 //
-// The service estimates each data set independently, then applies debt,
+// [AdditionalLockup] covers the peak streaming commitment when a refill resets
+// the lockup period before repricing. The service estimates each data set
+// independently, skipping credits for future rate decreases, then applies debt,
 // available funds, extra runway and the execution buffer once per account.
 // It skips the buffer only for a zero-rate account uploading one piece to
 // one new data set. Multiple pieces can land in separate commits.

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/strahe/synapse-go/chain"
+	"github.com/strahe/synapse-go/types"
 	"github.com/strahe/synapse-go/warmstorage"
 )
 
@@ -70,5 +71,56 @@ func TestCalculateLifecycleReserveFunding_MaximumAcrossBatches(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAdditionalLockupCoversEveryBatchPeak(t *testing.T) {
+	prices := leafAccountingPriceList()
+	for _, tc := range []struct {
+		currentRate, period, balance int64
+	}{
+		{0, 5, 60},    // Only some partitions need a refill.
+		{1400, 5, 18}, // The period increases before the rate decreases.
+		{130, 20, 45}, // A refill shortens the existing period.
+		{130, 5, 100}, // No refill.
+	} {
+		for n := 1; n <= 8; n++ {
+			input := AdditionalLockupCalculation{
+				PriceList: prices, PieceSizes: slices.Repeat([]uint64{chain.MinUploadSize}, n),
+				CurrentDataSetLeafCount: bi(0), CurrentLifecycleReserveBalance: bi(tc.balance),
+				PendingOneTimePayments: bi(0),
+				PDPEndEpoch:            new(types.Epoch), Pricing: railPricing(tc.currentRate, tc.period),
+			}
+			got, err := CalculateAdditionalLockupRequired(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Each bit places a batch boundary after one piece. Track both
+			// locked funds and fees already spent at each contract operation.
+			for mask := 0; mask < 1<<(n-1); mask++ {
+				rate, period, reserve := tc.currentRate, tc.period, tc.balance
+				start, spent := 0, int64(0)
+				available := rate*period + reserve + got.Total.Int64()
+				for end := 1; end <= n; end++ {
+					if end < n && mask&(1<<(end-1)) == 0 {
+						continue
+					}
+					fees := 7 + 2*int64(end-start)
+					if reserve-fees < 10 {
+						reserve = 100 + fees
+						period = 10
+					}
+					before := spent + reserve + rate*period
+					spent += fees
+					reserve -= fees
+					rate = 3 + 127*int64(end)
+					after := spent + reserve + rate*period
+					if max(before, after) > available {
+						t.Fatalf("%+v n=%d mask=%b end=%d: need %d, funded %d", tc, n, mask, end, max(before, after), available)
+					}
+					start = end
+				}
+			}
+		}
 	}
 }

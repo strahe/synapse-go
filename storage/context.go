@@ -32,10 +32,11 @@ import (
 )
 
 var (
-	createDataSetArgs = mustABIArguments("address", "uint256", "string[]", "string[]", "bytes")
-	addPiecesArgs     = mustABIArguments("uint256", "string[][]", "string[][]", "bytes")
-	createAndAddArgs  = mustABIArguments("bytes", "bytes")
-	bytesArgs         = mustABIArguments("bytes")
+	createDataSetWithTermsArgs = mustABIArguments("address", "uint256", "string[]", "string[]", "bytes", "bytes32")
+	createDataSetArgs          = mustABIArguments("address", "uint256", "string[]", "string[]", "bytes")
+	addPiecesArgs              = mustABIArguments("uint256", "string[][]", "string[][]", "bytes")
+	createAndAddArgs           = mustABIArguments("bytes", "bytes")
+	bytesArgs                  = mustABIArguments("bytes")
 )
 
 func mustABIArguments(typeNames ...string) abi.Arguments {
@@ -56,6 +57,7 @@ var (
 )
 
 const (
+	cdnMetadataKey         = "withCDN"
 	maxMetadataKeyLength   = 32
 	maxMetadataValueLength = 96
 	maxDataSetMetadataKeys = 10
@@ -134,8 +136,8 @@ type contextCore struct {
 	// PDP/FWSS state (GetScheduledRemovals, PieceStatus, DeletePiece by CID,
 	// Upload or Commit to an existing data set, TerminateService).
 	// All are nil by default; methods that require one return a descriptive
-	// error when it is unset. Upload and Commit validate existing data sets
-	// when a validator is configured.
+	// error when it is unset. Uploads and commits to existing data
+	// sets require a dataSetReader.
 	pdpCaller        PDPVerifierReader
 	pdpConfig        PDPConfigReader
 	fwssTerminator   FWSSTerminator
@@ -189,7 +191,11 @@ func newProviderContext(provider Provider, client pdpProviderClient, storageSign
 			opt(core)
 		}
 	}
-	core.dataSetMetadata = cloneStringMap(core.dataSetMetadata)
+	metadata, err := normalizedDataSetMetadata(core.dataSetMetadata, core.withCDN)
+	if err != nil {
+		return nil, fmt.Errorf("storage.NewProviderContext: %w", err)
+	}
+	core.dataSetMetadata = metadata
 	if !core.legacyPieceStorageIDLimitSet {
 		if network, err := chain.FromID(int64(core.chainID)); err == nil {
 			core.legacyPieceStorageIDLimit = network.LegacyPieceStorageIDLimit()
@@ -207,6 +213,10 @@ func WithLegacyPieceStorageIDLimit(limit uint64) ContextOption {
 		c.legacyPieceStorageIDLimitSet = true
 	}
 }
+
+func (c *ProviderContext) dataSetReader() FWSSDataSetReader { return c.core.dataSetReader }
+
+func (c *DataSetContext) dataSetReader() FWSSDataSetReader { return c.core.dataSetReader }
 
 func (c *ProviderContext) legacyPieceStorageLimit() uint64 { return c.core.legacyPieceStorageIDLimit }
 
@@ -268,8 +278,10 @@ func WithRecordKeeper(addr common.Address) ContextOption {
 }
 
 // WithDataSetMetadata sets the key-value metadata stored with the data set on creation.
+// The "withCDN" key is reserved. It is rejected when CDN is off and set to
+// an empty string when CDN is on, regardless of option order.
 func WithDataSetMetadata(metadata map[string]string) ContextOption {
-	return func(c *contextCore) { c.dataSetMetadata = cloneStringMap(metadata) }
+	return func(c *contextCore) { c.dataSetMetadata = metadata }
 }
 
 // WithCDN enables CDN services for the data set and CDN-first downloads when
@@ -318,10 +330,11 @@ func WithFWSSTerminator(t FWSSTerminator) ContextOption {
 	return func(c *contextCore) { c.fwssTerminator = normalizeOptional(t) }
 }
 
-// WithFWSSDataSetReader injects the reader used to recover caller-identified
-// data-set creation, to confirm commits from the on-chain record, and to reject
-// ended data sets before uploads. The reader must use the context's chain and
-// record keeper.
+// WithFWSSDataSetReader supplies the reader required for uploads and commits
+// to existing data sets. It also enables creation recovery and on-chain
+// confirmation of SDK-signed commits. Use a deadline when waiting for those
+// commits: provider status errors alone do not stop confirmation. The reader
+// must use the context's chain and record keeper.
 func WithFWSSDataSetReader(r FWSSDataSetReader) ContextOption {
 	return func(c *contextCore) { c.dataSetReader = normalizeOptional(r) }
 }
@@ -461,7 +474,6 @@ func (c *contextCore) presignForCommit(
 		provider:                  c.providerInfo(),
 		signer:                    c.signer,
 		dataSetMetadata:           c.dataSetMetadata,
-		withCDN:                   c.withCDN,
 		legacyPieceStorageIDLimit: c.legacyPieceStorageIDLimit,
 	}, ref, pieces, requestedClientDataSetID)
 }
@@ -472,7 +484,6 @@ type commitAuthorization struct {
 	provider                  Provider
 	signer                    signer.StorageSigner
 	dataSetMetadata           map[string]string
-	withCDN                   bool
 }
 
 func presignCommitAuthorization(
@@ -552,7 +563,7 @@ func presignCommitAuthorization(
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", op, err)
 	}
-	dataSetMetadata, err := dataSetMetadataEntries(auth.dataSetMetadata, auth.withCDN)
+	dataSetMetadata, err := metadataEntries(auth.dataSetMetadata, maxDataSetMetadataKeys)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", op, err)
 	}
@@ -628,10 +639,11 @@ func (c *ProviderContext) pull(ctx context.Context, req PullRequest, failWhenQue
 // progress, because providers identify a pull by its ExtraData. The result
 // lists every piece status the provider reports, and a failed pull is returned
 // as a status rather than an error.
-// ExtraData is required and must be a create-and-add authorization, such as
-// one from [ProviderContext.PresignForCommit]. The pull does not create the
-// data set; after every piece completes, pass the same ExtraData to
-// [ProviderContext.SubmitCreateAndAdd].
+// ExtraData must be a create-and-add authorization with default storage terms
+// and the context's CDN setting, such as one from [ProviderContext.PresignForCommit].
+// Pull and SubmitPull can use it without a local signer or payer. After every
+// piece completes, pass the same ExtraData to [ProviderContext.SubmitCreateAndAdd]
+// to create the data set.
 func (c *ProviderContext) SubmitPull(ctx context.Context, req PullRequest) (*PullResult, error) {
 	if c == nil || c.core == nil {
 		return nil, fmt.Errorf("storage.ProviderContext.SubmitPull: %w: nil context", ErrInvalidArgument)
@@ -763,6 +775,8 @@ func (c *contextCore) buildPullRequest(op string, ref *DataSetRef, req PullReque
 	if ref != nil {
 		id := copyBigInt(ref.dataSetID)
 		pdpReq.DataSetID = &id
+	} else if _, err := decodeCreateAndAddAuthorization(op, pdpReq.ExtraData, c.withCDN); err != nil {
+		return pdp.PullRequest{}, err
 	}
 
 	for i, pieceCID := range req.Pieces {
@@ -860,17 +874,8 @@ func (c *contextCore) validateWritableDataSet(ctx context.Context, op string, re
 	if ref == nil {
 		return nil
 	}
-	if c.dataSetReader != nil {
-		info, err := c.dataSetReader.GetDataSet(ctx, ref.dataSetID)
-		if err != nil {
-			return fmt.Errorf("%s: validate data set %s: %w", op, ref.dataSetID.String(), err)
-		}
-		if info == nil {
-			return fmt.Errorf("%s: %w: FWSS returned no data set for dataSetID %s", op, ErrInvalidArgument, ref.dataSetID.String())
-		}
-		if err := validateDataSetAcceptsUploads(ref.dataSetID, info.PDPEndEpoch); err != nil {
-			return fmt.Errorf("%s: %w", op, err)
-		}
+	if err := checkUploadDataSet(ctx, c.dataSetReader, ref.dataSetID); err != nil {
+		return fmt.Errorf("%s: %w", op, err)
 	}
 	if c.dataSetValidator != nil {
 		if err := c.dataSetValidator.ValidateDataSet(ctx, ref.dataSetID); err != nil {
@@ -1019,15 +1024,18 @@ func (c *contextCore) signHashFunc() func([]byte) ([]byte, error) {
 	}
 }
 
-func dataSetMetadataEntries(metadata map[string]string, withCDN bool) ([]ityped.MetadataEntry, error) {
-	merged := cloneStringMap(metadata)
-	if withCDN {
-		if merged == nil {
-			merged = map[string]string{}
-		}
-		merged["withCDN"] = ""
+func normalizedDataSetMetadata(metadata map[string]string, withCDN bool) (map[string]string, error) {
+	if _, exists := metadata[cdnMetadataKey]; exists && !withCDN {
+		return nil, fmt.Errorf("%w: withCDN metadata requires CDN to be enabled", ErrInvalidArgument)
 	}
-	return metadataEntries(merged, maxDataSetMetadataKeys)
+	out := cloneStringMap(metadata)
+	if withCDN {
+		if out == nil {
+			out = make(map[string]string, 1)
+		}
+		out[cdnMetadataKey] = ""
+	}
+	return out, nil
 }
 
 func pieceMetadataEntries(metadata map[string]string) ([]ityped.MetadataEntry, error) {

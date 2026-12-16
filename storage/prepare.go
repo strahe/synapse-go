@@ -6,15 +6,11 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
-	"sync"
-
-	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/strahe/synapse-go/costs"
 	"github.com/strahe/synapse-go/internal/txutil"
 	"github.com/strahe/synapse-go/payments"
 	"github.com/strahe/synapse-go/types"
-	"github.com/strahe/synapse-go/warmstorage"
 )
 
 // PrepareOptions configures Service.Prepare. Costs and context-based cost
@@ -70,8 +66,12 @@ type PrepareResult struct {
 
 // Prepare returns the funding transaction needed, if any, to cover one upload
 // of PieceSizes across the supplied contexts. Existing data sets require a
-// DataSetLeafCountReader and FWSSDataSetReader; missing configuration returns
+// DataSetCostReader, PaymentToken and RecordKeeper. Missing configuration returns
 // [ErrUninitialized], and unavailable data sets return [ErrDataSetUnavailable].
+// An unbound context uses the service batcher's shared target when available.
+// [ErrUploadTargetPending] means the target is not yet stable enough to price.
+// After a failed creation, a successful lookup with no match prices a new
+// data set. This does not establish that retrying the upload is safe.
 // Precomputed Costs bypasses these reads.
 func (s *Service) Prepare(ctx context.Context, opts *PrepareOptions) (*PrepareResult, error) {
 	if err := s.checkInit(); err != nil {
@@ -87,21 +87,8 @@ func (s *Service) Prepare(ctx context.Context, opts *PrepareOptions) (*PrepareRe
 		if err := s.validateStorageContexts("storage.Service.Prepare", opts.Contexts); err != nil {
 			return nil, err
 		}
-		refs, err := s.prepareRefs(ctx, opts)
-		if err != nil {
-			return nil, err
-		}
-		if s.costCalc == nil {
-			return nil, fmt.Errorf("storage.Service.Prepare: %w: no CostCalculator configured", ErrUninitialized)
-		}
-		payer := s.payerAddr
-		if payer == (common.Address{}) {
-			return nil, fmt.Errorf("storage.Service.Prepare: %w: zero payer and no default payer", ErrInvalidArgument)
-		}
-		summary, err = s.calculateMultiContextCosts(ctx, payer, opts.PieceSizes, refs, MultiCostOptions{
-			ExtraRunwayEpochs: opts.ExtraRunwayEpochs,
-			BufferEpochs:      opts.BufferEpochs,
-		})
+		var err error
+		summary, err = s.prepareCosts(ctx, opts)
 		if err != nil {
 			return nil, fmt.Errorf("storage.Service.Prepare: %w", err)
 		}
@@ -215,112 +202,67 @@ func validatePrepareCosts(summary *costs.MultiContextCosts) error {
 	return nil
 }
 
-// prepareRefs builds storage cost refs from the user-supplied contexts and
-// reads the on-chain cost state of every existing data set.
-func (s *Service) prepareRefs(ctx context.Context, opts *PrepareOptions) ([]ContextCostRef, error) {
-	refs := make([]ContextCostRef, len(opts.Contexts))
-	var existing []int
-	for i, uploadCtx := range opts.Contexts {
-		refs[i] = ContextCostRef{
-			Provider: uploadCtx.GetProviderInfo(),
-			WithCDN:  uploadCtx.CDNEnabled(),
-		}
-		if dataSet, ok := uploadCtx.DataSetRef(); ok {
-			id := dataSet.DataSetID()
-			refs[i].DataSetID = &id
-			existing = append(existing, i)
+func (s *Service) prepareCosts(ctx context.Context, opts *PrepareOptions) (*costs.MultiContextCosts, error) {
+	if s.costCalc == nil {
+		return nil, fmt.Errorf("%w: no CostCalculator configured", ErrUninitialized)
+	}
+	var snapshots []batchCostTarget
+	if b := s.uploadBatcher; b != nil {
+		var release func()
+		ctx, release = b.bindContext(ctx)
+		defer release()
+		var err error
+		snapshots, err = b.snapshotCostTargets(opts.Contexts)
+		if err != nil {
+			return nil, err
 		}
 	}
-	if _, err := s.readDataSetCostState(ctx, "storage.Service.Prepare", refs, existing); err != nil {
+	if err := uploadBatchContextError(ctx, nil); err != nil {
+		return nil, err
+	}
+	refs, err := s.prepareRefs(ctx, opts, snapshots)
+	if err != nil {
+		return nil, uploadBatchContextError(ctx, err)
+	}
+	summary, err := s.calculateMultiContextCosts(ctx, s.payerAddr, opts.PieceSizes, refs, MultiCostOptions{
+		ExtraRunwayEpochs: opts.ExtraRunwayEpochs,
+		BufferEpochs:      opts.BufferEpochs,
+	})
+	if err := uploadBatchContextError(ctx, err); err != nil {
+		return nil, err
+	}
+	if s.uploadBatcher != nil {
+		if err := s.uploadBatcher.checkCostTargets(snapshots); err != nil {
+			return nil, err
+		}
+	}
+	return summary, nil
+}
+
+func (s *Service) prepareRefs(ctx context.Context, opts *PrepareOptions, snapshots []batchCostTarget) ([]ContextCostRef, error) {
+	refs := make([]ContextCostRef, len(opts.Contexts))
+	var existing []dataSetCostTarget
+	for i, target := range opts.Contexts {
+		refs[i] = ContextCostRef{Provider: target.GetProviderInfo(), WithCDN: target.CDNEnabled()}
+		dataSet, bound := target.DataSetRef()
+		if !bound {
+			if snapshots == nil {
+				continue
+			}
+			ref, err := snapshots[i].resolve(ctx, target.(uploadBatchUnboundTarget))
+			if err != nil {
+				return nil, fmt.Errorf("contexts[%d]: %w", i, err)
+			}
+			if ref == nil {
+				continue
+			}
+			dataSet = *ref
+		}
+		refs[i].DataSetID = new(dataSet.DataSetID())
+		existing = append(existing, dataSetCostTarget{index: i, clientID: new(dataSet.ClientDataSetID()), shared: !bound})
+	}
+	if err := s.readDataSetCostState(ctx, "prepare upload", s.payerAddr, refs, existing); err != nil {
 		return nil, err
 	}
 	return refs, nil
-}
-
-// readDataSetCostState reads, for every refs[i] with i in idxs, the data set's
-// leaf count and FWSS record in parallel and stores the validated cost state
-// in the ref, so estimates reflect real storage usage and lifecycle reserve
-// funding. It returns the FWSS records in idxs order. op prefixes errors.
-func (s *Service) readDataSetCostState(ctx context.Context, op string, refs []ContextCostRef, idxs []int) ([]*warmstorage.DataSetInfo, error) {
-	if len(idxs) == 0 {
-		return nil, nil
-	}
-	if s.leafCountReader == nil {
-		return nil, fmt.Errorf("%s: %w: no DataSetLeafCountReader configured", op, ErrUninitialized)
-	}
-	if s.dsReader == nil {
-		return nil, fmt.Errorf("%s: %w: no FWSSDataSetReader configured", op, ErrUninitialized)
-	}
-	// An error returns before every read has finished; cancel the rest.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	type dataSetStateResult struct {
-		pos     int
-		leaves  *big.Int
-		leafErr error
-		dataSet *warmstorage.DataSetInfo
-		dataErr error
-	}
-	results := make(chan dataSetStateResult, len(idxs))
-	for pos, idx := range idxs {
-		id := *refs[idx].DataSetID
-		go func() {
-			result := dataSetStateResult{pos: pos}
-			var wg sync.WaitGroup
-			wg.Go(func() {
-				result.leaves, result.leafErr = s.leafCountReader.GetDataSetLeafCount(ctx, id)
-			})
-			wg.Go(func() {
-				result.dataSet, result.dataErr = s.dsReader.GetDataSet(ctx, id)
-			})
-			wg.Wait()
-			results <- result
-		}()
-	}
-
-	records := make([]*warmstorage.DataSetInfo, len(idxs))
-	for range idxs {
-		r := <-results
-		ref := &refs[idxs[r.pos]]
-		if r.leafErr != nil {
-			return nil, fmt.Errorf("%s: GetDataSetLeafCount for data set %s: %w", op, ref.DataSetID, r.leafErr)
-		}
-		if r.leaves == nil {
-			return nil, fmt.Errorf("%s: reader returned nil leaf count for data set %s", op, ref.DataSetID)
-		}
-		if r.leaves.Sign() < 0 {
-			return nil, fmt.Errorf("%s: reader returned negative leaf count for data set %s", op, ref.DataSetID)
-		}
-		if r.dataErr != nil {
-			return nil, fmt.Errorf("%s: GetDataSet for data set %s: %w", op, ref.DataSetID, r.dataErr)
-		}
-		if r.dataSet == nil {
-			return nil, fmt.Errorf("%s: FWSS reader returned nil data set %s", op, ref.DataSetID)
-		}
-		if !r.dataSet.DataSetID.Equal(*ref.DataSetID) {
-			return nil, fmt.Errorf("%s: FWSS reader returned data set %s for requested data set %s", op, r.dataSet.DataSetID, ref.DataSetID)
-		}
-		if err := validateDataSetAcceptsUploads(*ref.DataSetID, r.dataSet.PDPEndEpoch); err != nil {
-			return nil, fmt.Errorf("%s: %w", op, err)
-		}
-		if r.dataSet.LifecycleReserveBalance == nil {
-			return nil, fmt.Errorf("%s: FWSS reader returned nil lifecycle reserve balance for data set %s", op, ref.DataSetID)
-		}
-		if r.dataSet.LifecycleReserveBalance.Sign() < 0 {
-			return nil, fmt.Errorf("%s: FWSS reader returned negative lifecycle reserve balance for data set %s", op, ref.DataSetID)
-		}
-		if r.dataSet.PendingOneTimePayments != nil && r.dataSet.PendingOneTimePayments.Sign() < 0 {
-			return nil, fmt.Errorf("%s: FWSS reader returned negative pending one-time payments for data set %s", op, ref.DataSetID)
-		}
-		ref.CurrentDataSetLeafCount = new(big.Int).Set(r.leaves)
-		ref.CurrentLifecycleReserveBalance = new(big.Int).Set(r.dataSet.LifecycleReserveBalance)
-		if r.dataSet.PendingOneTimePayments != nil {
-			ref.PendingOneTimePayments = new(big.Int).Set(r.dataSet.PendingOneTimePayments)
-		}
-		endEpoch := r.dataSet.PDPEndEpoch
-		ref.PDPEndEpoch = &endEpoch
-		records[r.pos] = r.dataSet
-	}
-	return records, nil
 }
