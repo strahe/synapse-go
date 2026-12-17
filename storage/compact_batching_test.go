@@ -13,6 +13,7 @@ import (
 	"github.com/ipfs/go-cid"
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/types"
+	"github.com/strahe/synapse-go/warmstorage"
 )
 
 func compactTestPieces(t *testing.T, count int) []PieceInput {
@@ -130,17 +131,25 @@ func TestCompactCommitRecoversLargeBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := bound.waitForCommit(context.Background(), *submission); err != nil {
+	reader := &fakeFWSSDataSetReader{addedFn: func(_ context.Context, _ common.Address, nonce types.BigInt, count int) (*warmstorage.AddedPieces, error) {
+		if !nonce.Equal(*submission.Nonce) || count != len(ids) {
+			t.Fatalf("unexpected record lookup: nonce=%s count=%d", nonce, count)
+		}
+		return &warmstorage.AddedPieces{DataSetID: ref.DataSetID(), PieceIDs: ids}, nil
+	}}
+	resumed := mustWritableDataSetContext(t, client, ref, WithFWSSDataSetReader(reader))
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := resumed.waitForCommit(ctx, *submission); err != nil {
 		t.Fatal(err)
 	}
-	resumed := mustWritableDataSetContext(t, client, ref)
-	status, err := resumed.GetCommitStatus(context.Background(), submission.StatusURL)
+	status, err := resumed.GetCommitStatus(ctx, submission.StatusURL)
 	if err != nil || len(status.PieceIDs) != 81 {
 		t.Fatalf("status=%+v err=%v", status, err)
 	}
-	result, err := resumed.WaitForCommit(context.Background(), submission.StatusURL)
-	if err != nil || len(result.PieceIDs) != 81 || posts != 1 {
-		t.Fatalf("result=%+v err=%v posts=%d", result, err, posts)
+	result, err := resumed.WaitForCommit(ctx, submission.StatusURL)
+	if err != nil || len(result.PieceIDs) != 81 || posts != 1 || reader.addedCalls != 1 {
+		t.Fatalf("result=%+v err=%v posts=%d reads=%d", result, err, posts, reader.addedCalls)
 	}
 	legacy := mustWritableDataSetContext(t, client, ref, WithLegacyPieceStorageIDLimit(32332))
 	if _, err := legacy.GetCommitStatus(context.Background(), submission.StatusURL); !errors.Is(err, pdp.ErrTooManyPieces) {

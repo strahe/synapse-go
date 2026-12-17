@@ -54,6 +54,11 @@ func TestGetAddPiecesStatusNormalizesWireStates(t *testing.T) {
 			wantError: ErrTxRejected,
 		},
 		{
+			name:      "reorged with stale ids",
+			body:      fmt.Sprintf(`{"txHash":%q,"txStatus":"reorged","dataSetId":5,"pieceCount":2,"addMessageOk":true,"piecesAdded":true,"confirmedPieceIds":[8,7]}`, testOriginalTx),
+			wantError: ErrTxRejected,
+		},
+		{
 			name: "confirmed processing",
 			body: fmt.Sprintf(`{"txHash":%q,"txStatus":"confirmed","dataSetId":5,"pieceCount":1,"addMessageOk":true,"piecesAdded":false}`, testOriginalTx),
 		},
@@ -132,6 +137,41 @@ func TestGetAddPiecesStatusNormalizesWireStates(t *testing.T) {
 			}
 			if test.name == "confirmed" && status.ConfirmedTxHash != common.HexToHash(testConfirmedTx) {
 				t.Fatalf("confirmedTxHash=%s", status.ConfirmedTxHash)
+			}
+		})
+	}
+}
+
+func TestGetAddPiecesStatusRequiresConsecutivePieceIDs(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		ids  string
+		want error
+	}{
+		{"start at zero", "0,1,2", nil},
+		{"cross uint64 boundary", "18446744073709551615,18446744073709551616", nil},
+		{"duplicate", "8,8", ErrInvalidStatus},
+		{"reversed", "9,8", ErrInvalidStatus},
+		{"gap", "8,9,11", ErrInvalidStatus},
+		{"uint64 wrap", "18446744073709551615,0", ErrInvalidStatus},
+		{"uint256 wrap", "115792089237316195423570985008687907853269984665640564039457584007913129639935,0", ErrInvalidStatus},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ids := strings.Split(test.ids, ",")
+			client, server := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprintf(w, `{"txHash":%q,"txStatus":"confirmed","dataSetId":5,"pieceCount":%d,"addMessageOk":true,"piecesAdded":true,"confirmedPieceIds":[%s]}`, testOriginalTx, len(ids), test.ids)
+			}))
+			status, err := client.GetAddPiecesStatus(t.Context(), server.URL+"/status/"+testOriginalTx)
+			if !errors.Is(err, test.want) {
+				t.Fatalf("error=%v, want %v", err, test.want)
+			}
+			if status == nil || len(status.ConfirmedPieceIDs) != len(ids) {
+				t.Fatalf("status=%+v, want original IDs [%s]", status, test.ids)
+			}
+			for i, id := range status.ConfirmedPieceIDs {
+				if id.String() != ids[i] {
+					t.Fatalf("confirmedPieceIds[%d]=%s, want %s", i, id, ids[i])
+				}
 			}
 		})
 	}

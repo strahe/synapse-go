@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/url"
 	"strings"
@@ -89,6 +90,11 @@ func invalidStatusf(op, format string, args ...any) error {
 	return fmt.Errorf("%s: %w: %s", op, ErrInvalidStatus, fmt.Sprintf(format, args...))
 }
 
+type statusDecodeError struct{ error }
+
+func (statusDecodeError) Is(target error) bool { return target == ErrInvalidStatus }
+func (e statusDecodeError) Unwrap() error      { return e.error }
+
 func classifyCreateDataSetStatus(op string, status *CreateDataSetStatus) (transactionStatus, error) {
 	if status == nil {
 		return transactionPending, invalidStatusf(op, "nil response")
@@ -170,6 +176,13 @@ func classifyAddPiecesStatus(op string, status *AddPiecesStatus) (transactionSta
 				status.PieceCount,
 				len(status.ConfirmedPieceIDs),
 			)
+		}
+		want := status.ConfirmedPieceIDs[0].Big()
+		for i := 1; i < status.PieceCount; i++ {
+			want.Add(want, big.NewInt(1))
+			if want.Cmp(status.ConfirmedPieceIDs[i].Big()) != 0 {
+				return transactionPending, invalidStatusf(op, "nonconsecutive confirmedPieceIds at index %d", i)
+			}
 		}
 	}
 

@@ -159,14 +159,8 @@ func (c *Client) WaitForCreateDataSetAndAddPieces(
 		if err != nil {
 			return status.Add, err
 		}
-		if status.Add != nil {
-			disposition, err := classifyAddPiecesStatus("pdp.WaitForCreateDataSetAndAddPieces", status.Add)
-			if err != nil {
-				return status.Add, err
-			}
-			if disposition == transactionConfirmed {
-				return status.Add, nil
-			}
+		if status.Add != nil && status.Add.PiecesAdded {
+			return status.Add, nil
 		}
 		select {
 		case <-ctx.Done():

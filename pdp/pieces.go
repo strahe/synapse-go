@@ -126,9 +126,10 @@ type AddPiecesStatus struct {
 	DataSetID       types.BigInt `json:"-"`
 	// PieceCount may be zero while processing is pending or after rejection. A
 	// successful response reports the full number of add entries.
-	PieceCount        int            `json:"pieceCount"`
-	AddMessageOK      *bool          `json:"addMessageOk"`
-	PiecesAdded       bool           `json:"piecesAdded"`
+	PieceCount   int   `json:"pieceCount"`
+	AddMessageOK *bool `json:"addMessageOk"`
+	PiecesAdded  bool  `json:"piecesAdded"`
+	// ConfirmedPieceIDs are consecutive in submission order on success.
 	ConfirmedPieceIDs []types.BigInt `json:"-"`
 }
 
@@ -157,7 +158,7 @@ func (c *Client) GetAddPiecesStatus(ctx context.Context, statusURL string) (*Add
 	}
 	var raw rawAddPiecesStatus
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("pdp.GetAddPiecesStatus: decode: %w", boundedJSONError(err))
+		return nil, statusDecodeError{fmt.Errorf("%s: decode: %w", op, boundedJSONError(err))}
 	}
 	txHash, err := parseRequiredStatusHash("pdp.GetAddPiecesStatus", "txHash", raw.TxHash)
 	if err != nil {
@@ -179,16 +180,16 @@ func (c *Client) GetAddPiecesStatus(ctx context.Context, statusURL string) (*Add
 		PiecesAdded:     raw.PiecesAdded,
 	}
 	if raw.DataSetID != "" {
-		id, err := parseBigIntNumber("pdp.GetAddPiecesStatus", "dataSetId", raw.DataSetID)
+		id, err := parseBigIntNumber(op, "dataSetId", raw.DataSetID)
 		if err != nil {
-			return nil, err
+			return nil, statusDecodeError{err}
 		}
 		out.DataSetID = id
 	}
 	for _, n := range raw.ConfirmedPieceIDs {
-		id, err := parseBigIntNumber("pdp.GetAddPiecesStatus", "confirmedPieceId", n)
+		id, err := parseBigIntNumber(op, "confirmedPieceId", n)
 		if err != nil {
-			return nil, err
+			return nil, statusDecodeError{err}
 		}
 		out.ConfirmedPieceIDs = append(out.ConfirmedPieceIDs, id)
 	}
@@ -213,11 +214,7 @@ func (c *Client) WaitForPiecesAdded(ctx context.Context, statusURL string, pollI
 		if err != nil {
 			return status, err
 		}
-		disposition, err := classifyAddPiecesStatus("pdp.WaitForPiecesAdded", status)
-		if err != nil {
-			return status, err
-		}
-		if disposition == transactionConfirmed {
+		if status.PiecesAdded {
 			return status, nil
 		}
 		select {

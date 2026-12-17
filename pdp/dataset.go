@@ -110,7 +110,7 @@ func (c *Client) GetDataSetCreationStatus(ctx context.Context, statusURL string)
 	}
 	var raw rawCreateDataSetStatus
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("pdp.GetDataSetCreationStatus: decode: %w", boundedJSONError(err))
+		return nil, statusDecodeError{fmt.Errorf("%s: decode: %w", op, boundedJSONError(err))}
 	}
 	createMessageHash, err := parseRequiredStatusHash("pdp.GetDataSetCreationStatus", "createMessageHash", raw.CreateMessageHash)
 	if err != nil {
@@ -132,9 +132,9 @@ func (c *Client) GetDataSetCreationStatus(ctx context.Context, statusURL string)
 		OK:                raw.OK,
 	}
 	if raw.DataSetID != "" {
-		id, err := parseBigIntNumber("pdp.GetDataSetCreationStatus", "dataSetId", raw.DataSetID)
+		id, err := parseBigIntNumber(op, "dataSetId", raw.DataSetID)
 		if err != nil {
-			return nil, err
+			return nil, statusDecodeError{err}
 		}
 		out.DataSetID = &id
 	}
