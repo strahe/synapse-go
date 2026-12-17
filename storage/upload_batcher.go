@@ -263,7 +263,8 @@ type uploadBatchFlight struct {
 	slots               []*uploadBatchSlot
 	done                chan struct{}
 	err                 error
-	submissionPublished bool // guarded by batcher.mu
+	submitting          *CommitSubmission // guarded by batcher.mu until the provider handle is registered
+	submissionPublished bool              // guarded by batcher.mu
 }
 
 // uploadBatchFailure is the Flush-visible remainder of a finished error.
@@ -514,6 +515,9 @@ func (b *UploadBatcher) bindContext(parent context.Context) (context.Context, fu
 // terminal error is left unchanged so callers can match it after cancellation,
 // and a commit wait that ended with ctx keeps its last provider status error.
 func uploadBatchContextError(ctx context.Context, fallback error) error {
+	if _, ok := errors.AsType[*CommitRecoveryError](fallback); ok {
+		return fallback
+	}
 	if errors.Is(fallback, ErrClosed) {
 		return ErrClosed
 	}
@@ -956,6 +960,13 @@ func (b *UploadBatcher) commitFlight(flight *uploadBatchFlight, pieces []PieceIn
 				OnSubmitted: registerSubmission,
 			},
 			clientDataSetID: copyBigIntPtr(clientDataSetID),
+			onSubmitting: func(attempt CommitSubmission) {
+				b.mu.Lock()
+				defer b.mu.Unlock()
+				if !b.closed {
+					flight.submitting = &attempt
+				}
+			},
 		})
 	}
 	if submission != nil {
@@ -1298,6 +1309,7 @@ func (b *UploadBatcher) publishSubmission(flight *uploadBatchFlight, pieces []Pi
 	if b.closed || flight.submissionPublished {
 		return nil
 	}
+	flight.submitting = nil
 	flight.submissionPublished = true
 	for _, slot := range flight.slots {
 		if slot.done {
@@ -1331,6 +1343,20 @@ func (b *UploadBatcher) observeSlot(slot *uploadBatchSlot) {
 	delete(b.failedFlights, flight.seq)
 }
 
+func copyUploadBatchError(err error) error {
+	switch e := err.(type) { //nolint:errorlint // Copy only the outer error to preserve wrappers and their causes.
+	case *UploadCommitTimeoutError:
+		out := *e
+		out.Submission = copyCommitSubmission(e.Submission)
+		return &out
+	case *CommitRecoveryError:
+		out := *e
+		return &out
+	default:
+		return err
+	}
+}
+
 // wait returns the commit outcome and the submission the batch published. The
 // submission is set once its validated handle is registered, even if the wait
 // then fails. Nil means the handle was unknown when this waiter returned.
@@ -1347,7 +1373,7 @@ func (task *uploadBatchTask) wait(ctx context.Context, onSubmitted func(string))
 		if task.batcher != nil {
 			task.batcher.observeSlot(task.slot)
 		}
-		return result, submission, err
+		return result, submission, copyUploadBatchError(err)
 	}
 	handleEvent := func(event uploadBatchEvent, allowCallback bool) (*CommitResult, error, bool) {
 		if event.final {
@@ -1361,40 +1387,37 @@ func (task *uploadBatchTask) wait(ctx context.Context, onSubmitted func(string))
 		}
 		return nil, nil, false
 	}
-	drainEvents := func(allowCallback bool) (*CommitResult, error, bool) {
+	stopped := func(cause error) (*CommitResult, *CommitSubmission, error) {
+		var attempt *CommitSubmission
+		if task.batcher != nil {
+			task.batcher.mu.Lock()
+			if flight := task.slot.flight; flight != nil {
+				attempt = flight.submitting
+			}
+			task.batcher.mu.Unlock()
+		}
+		// Publication and clearing the attempt share the same lock. Drain any
+		// registered handle or terminal result before using the earlier snapshot.
 		for {
 			select {
 			case event := <-task.slot.events:
-				if result, err, final := handleEvent(event, allowCallback); final {
-					return result, err, true
+				if result, err, final := handleEvent(event, false); final {
+					return observeFinal(result, err)
 				}
 			default:
-				return nil, nil, false
+				if submission == nil && attempt != nil {
+					cause = newCommitRecoveryError(*attempt, cause)
+				}
+				return nil, submission, cause
 			}
 		}
 	}
 	for {
-		allowCallback := ctx.Err() == nil && (task.batcher == nil || task.batcher.ctx.Err() == nil)
-		if result, err, final := drainEvents(allowCallback); final {
-			return observeFinal(result, err)
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, submission, uploadBatchContextError(ctx, err)
-		}
-		if task.batcher != nil && task.batcher.ctx.Err() != nil {
-			return nil, submission, ErrClosed
-		}
 		select {
 		case <-ctx.Done():
-			if result, err, final := drainEvents(false); final {
-				return observeFinal(result, err)
-			}
-			return nil, submission, uploadBatchContextError(ctx, ctx.Err())
+			return stopped(uploadBatchContextError(ctx, ctx.Err()))
 		case <-batcherDone:
-			if result, err, final := drainEvents(false); final {
-				return observeFinal(result, err)
-			}
-			return nil, submission, ErrClosed
+			return stopped(ErrClosed)
 		case event := <-task.slot.events:
 			allowCallback := ctx.Err() == nil && (task.batcher == nil || task.batcher.ctx.Err() == nil)
 			if result, err, final := handleEvent(event, allowCallback); final {
@@ -1543,7 +1566,7 @@ func (b *UploadBatcher) Flush(ctx context.Context) error {
 		select {
 		case <-flight.done:
 			if flight.err != nil {
-				joined = append(joined, flight.err)
+				joined = append(joined, copyUploadBatchError(flight.err))
 			}
 		case <-ctx.Done():
 			return ctx.Err()
@@ -1553,7 +1576,7 @@ func (b *UploadBatcher) Flush(ctx context.Context) error {
 	}
 	for _, failure := range failures {
 		if failure.err != nil {
-			joined = append(joined, failure.err)
+			joined = append(joined, copyUploadBatchError(failure.err))
 		}
 	}
 	b.mu.Lock()
@@ -1586,33 +1609,33 @@ func (b *UploadBatcher) Close() error {
 		boundContexts = append(boundContexts, cancel)
 		delete(b.boundContexts, id)
 	}
-	var slots []*uploadBatchSlot
+	closeSlot := func(slot *uploadBatchSlot, err error) {
+		if !slot.done {
+			slot.done = true
+			slot.events <- uploadBatchEvent{err: err, final: true}
+		}
+	}
 	for _, window := range b.windows {
 		if window.timer != nil {
 			window.timer.Stop()
 		}
 		for _, slot := range window.slots {
-			if !slot.done {
-				slot.done = true
-				slots = append(slots, slot)
-			}
+			closeSlot(slot, ErrClosed)
 		}
 	}
 	for _, flight := range b.flights {
+		err := ErrClosed
+		if flight.submitting != nil {
+			err = newCommitRecoveryError(*flight.submitting, err)
+		}
 		for _, slot := range flight.slots {
-			if !slot.done {
-				slot.done = true
-				slots = append(slots, slot)
-			}
+			closeSlot(slot, err)
 		}
 	}
 	b.windows = make(map[string]*uploadBatchWindow)
 	b.failedFlights = make(map[uint64]*uploadBatchFailure)
 	b.newTargets = make(map[string]*uploadBatchNewTarget)
 	b.transfers = make(map[string]int)
-	for _, slot := range slots {
-		slot.events <- uploadBatchEvent{err: ErrClosed, final: true}
-	}
 	b.mu.Unlock()
 	for _, cancel := range boundContexts {
 		cancel(ErrClosed)

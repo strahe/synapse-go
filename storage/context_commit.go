@@ -94,6 +94,7 @@ func resumeChainCheck(op, statusURL string, opts []CommitStatusOption) (check co
 type commitRequest struct {
 	CommitRequest
 	clientDataSetID *types.BigInt
+	onSubmitting    func(CommitSubmission)
 }
 
 func createAndAddCommitRequest(req CreateAndAddRequest) commitRequest {
@@ -320,28 +321,34 @@ func (c *contextCore) submitCommit(
 	}
 	if ref != nil {
 		submission.Kind = CommitKindAddPieces
-		dataSet := copyDataSetRef(*ref)
-		submission.DataSet = &dataSet
-
+		submission.DataSet = copyDataSetRefPtr(ref)
+	} else {
+		submission.Kind = CommitKindCreateAndAdd
+		submission.ClientDataSetID = copyBigIntPtr(clientDataSetID)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if req.onSubmitting != nil {
+		req.onSubmitting(copyCommitSubmission(submission))
+	}
+	if ref != nil {
 		added, err := c.client.AddPieces(ctx, ref.dataSetID, pieces, extraData)
 		if err != nil {
-			return nil, fmt.Errorf("%s: add pieces: %w", op, err)
+			return nil, commitSubmissionError(submission, fmt.Errorf("%s: add pieces: %w", op, err))
 		}
 		if added == nil {
-			return nil, errors.New(op + ": add pieces returned nil result")
+			return nil, newCommitRecoveryError(submission, errors.New(op+": add pieces returned nil result"))
 		}
 		submission.TransactionID = added.TxHash.Hex()
 		submission.StatusURL = added.StatusURL
 	} else {
-		submission.Kind = CommitKindCreateAndAdd
-		submission.ClientDataSetID = copyBigIntPtr(clientDataSetID)
-
 		created, err := c.client.CreateDataSetAndAddPieces(ctx, c.recordKeeper, pieces, extraData)
 		if err != nil {
-			return nil, fmt.Errorf("%s: create and add pieces: %w", op, err)
+			return nil, commitSubmissionError(submission, fmt.Errorf("%s: create and add pieces: %w", op, err))
 		}
 		if created == nil {
-			return nil, errors.New(op + ": create and add pieces returned nil result")
+			return nil, newCommitRecoveryError(submission, errors.New(op+": create and add pieces returned nil result"))
 		}
 		submission.TransactionID = created.TxHash.Hex()
 		submission.StatusURL = created.StatusURL
@@ -349,7 +356,9 @@ func (c *contextCore) submitCommit(
 
 	validated, err := c.validateCommitSubmission(op, ref, submission)
 	if err != nil {
-		return nil, err
+		submission.TransactionID = ""
+		submission.StatusURL = ""
+		return nil, newCommitRecoveryError(submission, err)
 	}
 	if req.OnSubmitted != nil {
 		req.OnSubmitted(copyCommitSubmission(validated))
@@ -1185,13 +1194,13 @@ func (c *contextCore) waitForSubmission(
 	}
 	// validateCommitSubmission has already checked the status URL origin.
 	result, err := c.waitForValidatedCommit(ctx, op, ref, validated.StatusURL, clientDataSetID, check)
-	if err != nil {
-		return nil, err
+	if err == nil && len(result.PieceIDs) != len(validated.PieceCIDs) {
+		err = confirmedPieceCountError(op, len(result.PieceIDs), len(validated.PieceCIDs))
 	}
-	if len(result.PieceIDs) != len(validated.PieceCIDs) {
-		return nil, confirmedPieceCountError(op, len(result.PieceIDs), len(validated.PieceCIDs))
+	if err != nil && !errors.Is(err, pdp.ErrTxRejected) {
+		return nil, newCommitRecoveryError(validated, err)
 	}
-	return result, nil
+	return result, err
 }
 
 // requireConfirmedPieceCount returns status unless it confirms a number of

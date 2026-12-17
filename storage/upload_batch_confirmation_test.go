@@ -113,6 +113,12 @@ func checkBatchConfirmation(t *testing.T, ids string, want error) {
 	if !errors.Is(err, want) || posts != 1 || len(submitted) != count {
 		t.Fatalf("Flush=%v, posts=%d, pieces=%d, want %v, 1, %d", err, posts, len(submitted), want, count)
 	}
+	if want != nil {
+		recovery, ok := errors.AsType[*CommitRecoveryError](err)
+		if !ok || recovery.Submission() == nil || !slices.Equal(recovery.PieceCIDs(), submitted) {
+			t.Fatalf("Flush lost the failed batch: %v", err)
+		}
+	}
 	for _, u := range uploads {
 		if !errors.Is(u.err, want) || len(u.added) != 1 {
 			t.Fatalf("upload error=%v, added=%v, want %v and one piece", u.err, u.added, want)
