@@ -215,9 +215,9 @@ type CommitRejectedError struct {
 // length of its PieceCIDs; see [FailedAttempt.Submission] for recovery limits.
 type UploadCommitTimeoutError struct {
 	Submission CommitSubmission
-	// LastStatusError is the error of the provider's latest status query when
-	// that query failed, or nil when that query succeeded. A query that timed
-	// out within the wait keeps the provider's preceding error, if any.
+	// LastStatusError reports the latest provider or batch verification
+	// query failure, if any. A query cut short by the deadline can preserve
+	// the preceding failure.
 	LastStatusError error
 }
 

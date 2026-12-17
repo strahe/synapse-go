@@ -52,6 +52,23 @@ func TestParseConfigRejectsFileFlagWithExtraPath(t *testing.T) {
 }
 
 func TestRunUploadPreparesAndPrintsCopySummary(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		selected, committed int
+		wantComplete        string
+	}{
+		{"all copies", 2, 2, "complete=true"},
+		{"partial selection", 1, 1, "complete=false"},
+		{"partial commit", 2, 1, "complete=false"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testUploadCopies(t, tc.selected, tc.committed, tc.wantComplete)
+		})
+	}
+}
+
+func testUploadCopies(t *testing.T, selected, committed int, wantComplete string) {
+	t.Helper()
 	data := bytes.Repeat([]byte("up"), 128)
 	info, err := piece.CalculateFromBytes(data)
 	if err != nil {
@@ -71,18 +88,22 @@ func TestRunUploadPreparesAndPrintsCopySummary(t *testing.T) {
 			if opts.DataSetMetadata["app"] != "docs" {
 				t.Fatalf("DataSetMetadata=%v", opts.DataSetMetadata)
 			}
-			return &storage.UploadContextSelection{
-				Contexts:        make([]storage.StorageContext, opts.Copies),
+			selection := &storage.UploadContextSelection{
+				Contexts:        make([]storage.StorageContext, selected),
 				RequestedCopies: opts.Copies,
-				Complete:        true,
-			}, nil
+				Complete:        selected == opts.Copies,
+			}
+			if !selection.Complete {
+				return selection, &storage.InsufficientUploadContextsError{Requested: opts.Copies, Available: selected}
+			}
+			return selection, nil
 		},
 		prepareFn: func(_ context.Context, opts *storage.PrepareOptions) (*storage.PrepareResult, error) {
 			if len(opts.PieceSizes) != 1 || opts.PieceSizes[0] != uint64(len(data)) {
 				t.Fatalf("PieceSizes=%v want %d", opts.PieceSizes, len(data))
 			}
-			if len(opts.Contexts) != 2 {
-				t.Fatalf("Prepare Contexts=%d want 2", len(opts.Contexts))
+			if len(opts.Contexts) != selected {
+				t.Fatalf("Prepare Contexts=%d want %d", len(opts.Contexts), selected)
 			}
 			return &storage.PrepareResult{
 				Costs: &costs.MultiContextCosts{
@@ -99,8 +120,8 @@ func TestRunUploadPreparesAndPrintsCopySummary(t *testing.T) {
 			if !bytes.Equal(got, data) {
 				t.Fatal("uploaded data mismatch")
 			}
-			if len(contexts) != 2 {
-				t.Fatalf("contexts=%d want 2", len(contexts))
+			if len(contexts) != selected {
+				t.Fatalf("contexts=%d want %d", len(contexts), selected)
 			}
 			if opts.OnProgress != nil {
 				opts.OnProgress(int64(len(data)))
@@ -111,8 +132,8 @@ func TestRunUploadPreparesAndPrintsCopySummary(t *testing.T) {
 			return &storage.UploadResult{
 				PieceCID:        info.CIDv2,
 				Size:            int64(len(data)),
-				RequestedCopies: 2,
-				Complete:        true,
+				RequestedCopies: len(contexts),
+				Complete:        committed == len(contexts),
 				Copies: []storage.CopyResult{
 					{
 						ProviderID:   types.NewBigInt(7),
@@ -121,7 +142,8 @@ func TestRunUploadPreparesAndPrintsCopySummary(t *testing.T) {
 						Role:         storage.CopyRolePrimary,
 						RetrievalURL: "https://provider.example/piece/" + info.CIDv2.String(),
 					},
-				},
+					{ProviderID: types.NewBigInt(10), Role: storage.CopyRoleSecondary},
+				}[:committed],
 			}, nil
 		},
 	}
@@ -144,6 +166,8 @@ func TestRunUploadPreparesAndPrintsCopySummary(t *testing.T) {
 		"uploadedBytes=256",
 		"storedProviderID=7",
 		"pieceCID=" + info.CIDv2.String(),
+		"requestedCopies=2",
+		wantComplete,
 		"copy.1.dataSetID=8",
 		"copy.1.retrievalURL=https://provider.example/piece/",
 		"downloadCommand=go run ./examples/download-piece",

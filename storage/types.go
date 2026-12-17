@@ -218,7 +218,7 @@ const (
 type CommitState string
 
 const (
-	// CommitStatePending means the provider has not reported a terminal result.
+	// CommitStatePending means provider processing or chain verification is incomplete.
 	CommitStatePending CommitState = "pending"
 	// CommitStateConfirmed means all submitted pieces were added successfully.
 	CommitStateConfirmed CommitState = "confirmed"
@@ -435,16 +435,14 @@ type UploadOptions struct {
 	// OnStored is invoked once the primary provider has confirmed storage of
 	// the piece. It may be nil.
 	OnStored func(providerID types.BigInt, pieceCID cid.Cid)
-	// OnPiecesAdded is invoked after the on-chain AddPieces transaction is
-	// submitted for a provider (primary or secondary), carrying the transaction
-	// hash and the batch of pieces included in that transaction. During
-	// Service.Upload, it may overlap other providers' submission and secondary
-	// callbacks. It may be nil.
+	// OnPiecesAdded runs after a provider submits a transaction. It receives
+	// the transaction hash and only this upload's piece, even when several
+	// uploads share the transaction. It may overlap other providers' submission
+	// and secondary callbacks. It may be nil.
 	OnPiecesAdded func(txHash string, providerID types.BigInt, pieces []SubmittedPiece)
-	// OnPiecesConfirmed is invoked after the on-chain AddPieces transaction is
-	// confirmed (CommitResult received) for a provider, carrying the assigned
-	// on-chain IDs for each piece. During Service.Upload, this callback is
-	// invoked sequentially after all commit workers finish. It may be nil.
+	// OnPiecesConfirmed reports the on-chain ID of this upload's piece after
+	// confirmation for a provider. It runs sequentially after all commit
+	// workers finish. It may be nil.
 	OnPiecesConfirmed func(dataSetID, providerID types.BigInt, pieces []ConfirmedPiece)
 	// OnCopyComplete is invoked once a secondary provider's SP-to-SP pull
 	// completes successfully. It is not fired for the primary (which stores
@@ -482,13 +480,10 @@ type UploadToContextsOptions struct {
 	// OnStored is invoked once the primary provider has confirmed storage of
 	// the piece. It may be nil.
 	OnStored func(providerID types.BigInt, pieceCID cid.Cid)
-	// OnPiecesAdded is invoked after the on-chain AddPieces transaction is
-	// submitted for a provider, carrying the transaction hash and submitted pieces.
-	// It may overlap other providers' submission and secondary callbacks.
-	// It may be nil.
+	// OnPiecesAdded has the same behavior as [UploadOptions.OnPiecesAdded].
 	OnPiecesAdded func(txHash string, providerID types.BigInt, pieces []SubmittedPiece)
-	// OnPiecesConfirmed is invoked after AddPieces is confirmed for a provider,
-	// carrying the assigned on-chain IDs. It runs sequentially in target order
+	// OnPiecesConfirmed reports the on-chain ID of this upload's piece after
+	// confirmation for a provider. It runs sequentially in target order
 	// after all upload workers finish, unless canceled. It may be nil.
 	OnPiecesConfirmed func(dataSetID, providerID types.BigInt, pieces []ConfirmedPiece)
 	// OnCopyComplete is invoked once a secondary provider's SP-to-SP pull
@@ -526,10 +521,10 @@ type ContextUploadOptions struct {
 	// OnStored is invoked once the provider has confirmed storage of the piece.
 	// It may be nil.
 	OnStored func(providerID types.BigInt, pieceCID cid.Cid)
-	// OnPiecesAdded is invoked after the on-chain AddPieces transaction is
-	// submitted, carrying the transaction hash and submitted pieces. It may be nil.
+	// OnPiecesAdded reports the transaction hash and this upload's piece
+	// as described in [UploadOptions.OnPiecesAdded]. It may be nil.
 	OnPiecesAdded func(txHash string, providerID types.BigInt, pieces []SubmittedPiece)
-	// OnPiecesConfirmed is invoked after AddPieces is confirmed, carrying the
-	// assigned on-chain IDs. It may be nil.
+	// OnPiecesConfirmed reports the on-chain ID of this upload's piece
+	// after confirmation. It may be nil.
 	OnPiecesConfirmed func(dataSetID, providerID types.BigInt, pieces []ConfirmedPiece)
 }

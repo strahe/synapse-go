@@ -47,10 +47,10 @@
 // (65,248 bytes). Metadata and signatures consume part of that budget. Existing
 // legacy data sets also have an 80-piece limit, MaxLegacyAddPiecesBatchSize.
 // Configure WithLegacyPieceStorageIDLimit with the chain's first compact data
-// set ID; zero (the standalone default) skips the legacy count check. New and
-// compact data sets have no fixed piece-count limit. Use
-// EstimateAddPiecesMessageSize when constructing a batch; these methods do not
-// split oversized requests.
+// set ID. Zero (the standalone default) skips the legacy count check.
+// [Client.PullPieces] also limits each request to [MaxPullPieces] distinct
+// pieces on all data sets. Use [EstimateAddPiecesMessageSize] to size a batch.
+// These methods do not split oversized requests.
 //
 // # Deletion requests
 //

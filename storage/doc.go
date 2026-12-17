@@ -70,8 +70,9 @@
 // Unbound targets reserve creation space in every window so a terminated shared
 // data set can be replaced without exceeding the message-size limit.
 //
-// Direct add/pull requests to legacy data sets accept at most 80 pieces. New
-// and compact data sets have no fixed count limit; every request must fit
+// Direct add/pull requests to legacy data sets accept at most 80 pieces.
+// Pull requests also have a [pdp.MaxPullPieces] limit on distinct pieces
+// for all data sets. Every add or pull request must fit
 // [pdp.MaxAddPiecesMessageSize], including signatures and metadata. Low-level
 // methods return errors rather than splitting requests. The root client sets
 // the deployment cutoff automatically. Standalone contexts derive it from
@@ -297,23 +298,21 @@
 // WaitForCreateAndAdd on ProviderContext, or SubmitCommit followed by
 // WaitForCommit on DataSetContext.
 //
-// The contract records each add-pieces nonce with the data set and the next
-// piece ID. When the context has an [FWSSDataSetReader] and a payer,
-// waiting started by Upload, or by CreateAndAdd or Commit for a request the SDK
-// signs, reads that record in every polling round in which the provider does
-// not report success. It returns the recorded outcome when the provider
-// reports a failure, its status cannot be read, or the wait ends. A provider
-// success is returned as reported, and a pending status keeps the wait going.
-// Provider status errors do not end such a wait while the reader is open, so
-// give its context a deadline; a wait that ends without a matching record
-// returns the context error, together with the provider's status error when
-// its latest query failed. A record that names another data set, or whose next
-// piece ID is below the piece count, returns an error matching
-// [ErrDataSetCorrelationConflict]. Outcomes taken from the record have no
-// ConfirmedTransactionID and reflect only the chain state the reader currently
-// sees. A request with caller-supplied ExtraData waits on provider status
-// alone: its nonce may also have signed another submission, which the record
-// cannot tell apart.
+// FWSS records the data set and next piece ID for each add-pieces nonce.
+// With an [FWSSDataSetReader] and a payer, Upload, CreateAndAdd and Commit
+// check that record for SDK-signed batches of two or more pieces. A successful
+// provider response must agree with the record on the data set and every ID
+// in submission order. A conflict fails the entire batch with
+// [ErrDataSetCorrelationConflict]. Malformed batch responses fail with
+// [pdp.ErrInvalidStatus]. A single piece can confirm on provider success alone.
+// Caller-supplied ExtraData uses only provider status because the caller may
+// have signed another submission with the same nonce.
+//
+// A matching record can also confirm an SDK-signed submission when the
+// provider rejects it or cannot report its status. A result based solely on
+// the record has no ConfirmedTransactionID and reflects current chain
+// visibility. Set a deadline on waits. Temporary query failures can prolong
+// them while the reader is available.
 //
 // To keep this when resuming an SDK-signed submission, also persist
 // [CommitSubmission.Nonce] and the length of that submission's PieceCIDs, and
@@ -326,22 +325,26 @@
 // and return [CommitStatePending], [CommitStateConfirmed], or
 // [CommitStateRejected]. A rejected status is returned without an error;
 // WaitForCreateAndAdd and WaitForCommit report the same terminal state as
-// [CommitRejectedError]. With [WithCommitNonce], a check reads the record only
-// when the provider reports a failure or its status cannot be read, and
-// reports a matching record as confirmed.
+// [CommitRejectedError]. When a batch needs chain verification, a provider
+// success without a visible record returns [CommitStatePending] with no piece
+// IDs. A failed record read returns the query error.
 //
 // A failed upload carries its validated submission handle in
 // [UploadResult.FailedAttempts] or [CommitError.FailedAttempts] when the SDK
-// registered it before the attempt ended. Cancellation, Close, or a lost response
-// can leave Submission nil even if the provider accepted the submission; nil
-// does not establish that retrying is safe. Handles received after an attempt
-// returns are not added to its result. Resume a
+// registered it before the attempt ended. Resume a
 // create-and-add submission on [Service.NewProviderContext] for its ProviderID
 // and call WaitForCreateAndAdd with its StatusURL and original ClientDataSetID.
 // For add-pieces, open its DataSet with [Service.NewDataSetContext] and call
-// WaitForCommit with StatusURL. A batched submission can include other uploads'
-// pieces. Applications that need a durable CID-to-piece-ID mapping must retain
-// their original request order.
+// WaitForCommit with StatusURL.
+//
+// If the submission response was lost, check the returned error or
+// [FailedAttempt.Err] for a [CommitRecoveryError]. When its Nonce is available,
+// call [warmstorage.Service.FindAddedPiecesByNonce] with the original payer,
+// nonce and the length of the entire PieceCIDs slice, including other uploads
+// in the same batch. Verify the target data set before pairing IDs with CIDs
+// by index. For creation, check the payer, provider and ClientDataSetID.
+// Cancellation or Close before the batch starts submitting can leave no
+// snapshot. Neither a missing snapshot nor an absent record makes a retry safe.
 //
 // For service termination, persist the [TerminateServiceSubmission] returned by
 // SubmitTerminateService or carried by [TerminateServiceError], along with the

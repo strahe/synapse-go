@@ -36,19 +36,18 @@ type commitStatusConfig struct {
 	pieceCount int
 }
 
-// WithCommitNonce supplies the add-pieces nonce and the piece count of the
-// original submission: [CommitSubmission.Nonce] and the length of its
-// PieceCIDs. A provider result that confirms a different number of pieces
+// WithCommitNonce supplies [CommitSubmission.Nonce] and the length of the
+// original submission's PieceCIDs. A provider result with a different count
 // returns an error matching [pdp.ErrInvalidStatus]. With an [FWSSDataSetReader]
 // and a payer, a batch of two or more pieces needs a matching on-chain record
 // even when the provider reports success. The record can also confirm a
 // submission when provider status is unavailable or reports failure.
-// The record holds only the data set and the next piece ID, so it
-// cannot tell the submission apart from another one signed with the same
-// nonce, and any count other than the original yields shifted piece IDs; only
-// a count above the recorded next piece ID returns an error matching
-// [ErrDataSetCorrelationConflict]. The arguments are validated even when the
-// context cannot read the record.
+//
+// The record stores only the data set and the next piece ID. Reusing a nonce
+// makes submissions indistinguishable. An incorrect count can shift the IDs
+// recovered from the record. A count above the next piece ID or a conflicting
+// batch assignment returns an error matching [ErrDataSetCorrelationConflict].
+// The arguments are validated even when the context cannot read the record.
 func WithCommitNonce(nonce types.BigInt, pieceCount int) CommitStatusOption {
 	nonce = copyBigInt(nonce)
 	return func(cfg *commitStatusConfig) {
@@ -151,8 +150,7 @@ func (c *ProviderContext) GetCreateAndAddStatus(
 // and [pdp.ErrInvalidStatusURL]. An origin mismatch also matches
 // [pdp.ErrStatusURLOrigin]. ClientDataSetID must be the value used for the
 // original submission; zero is valid only when that original value was zero.
-// When [WithCommitNonce] takes effect, provider status errors do not end the
-// wait; set a deadline on ctx.
+// Set a deadline on ctx. See [WithCommitNonce] for on-chain confirmation.
 func (c *ProviderContext) WaitForCreateAndAdd(
 	ctx context.Context,
 	statusURL string,
@@ -225,8 +223,8 @@ func (c *DataSetContext) GetCommitStatus(ctx context.Context, statusURL string, 
 // WaitForCommit waits for an add-pieces status URL to confirm or reject. A
 // caller-supplied invalid status URL returns an error matching
 // [ErrInvalidArgument] and [pdp.ErrInvalidStatusURL]. An origin mismatch also
-// matches [pdp.ErrStatusURLOrigin]. When [WithCommitNonce] takes effect,
-// provider status errors do not end the wait; set a deadline on ctx.
+// matches [pdp.ErrStatusURLOrigin]. Set a deadline on ctx.
+// See [WithCommitNonce] for on-chain confirmation.
 func (c *DataSetContext) WaitForCommit(ctx context.Context, statusURL string, opts ...CommitStatusOption) (*CommitResult, error) {
 	if c == nil || c.core == nil {
 		return nil, fmt.Errorf("storage.DataSetContext.WaitForCommit: %w: nil context", ErrInvalidArgument)
@@ -628,10 +626,8 @@ func decideCommitRound(sp commitRoundSP, chain commitRoundChain) commitRoundActi
 	return commitActionWait
 }
 
-// checkCommitRecord reads the on-chain record kept for check.nonce within one
-// round. A matching record is returned as a result; a conflicting one comes
-// with the error to return. verified names a create-and-add data set whose identity an
-// earlier round already checked, or is nil.
+// checkCommitRecord reads the nonce record within one round. verified names
+// a create-and-add data set whose identity an earlier round checked, or is nil.
 func (c *contextCore) checkCommitRecord(
 	ctx context.Context,
 	op string,
@@ -759,8 +755,7 @@ func commitStatusFromRecord(ref *DataSetRef, recorded *CommitResult) *CommitStat
 	}
 }
 
-// commitWaitStoppedError reports a wait that ended with its context after the
-// provider's last status query had failed.
+// commitWaitStoppedError retains the last query failure when a wait expires.
 type commitWaitStoppedError struct {
 	ctxErr     error
 	lastStatus error

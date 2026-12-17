@@ -833,10 +833,8 @@ func requireCompletePieces(requested []cid.Cid, res *PullResult) error {
 }
 
 // CreateAndAdd creates a data set, adds pieces, and waits for confirmation.
-// When the context has an [FWSSDataSetReader] and a payer and the SDK signs the
-// request, provider status errors do not end the wait (see Submission recovery
-// in the package docs); set a deadline on ctx. A request with caller-supplied
-// ExtraData waits on provider status alone.
+// Set a deadline on ctx. See Submission recovery in the package documentation
+// for batch confirmation and [CommitRecoveryError].
 func (c *ProviderContext) CreateAndAdd(ctx context.Context, req CreateAndAddRequest) (*CommitResult, error) {
 	submission, err := c.SubmitCreateAndAdd(ctx, req)
 	if err != nil {
@@ -845,11 +843,9 @@ func (c *ProviderContext) CreateAndAdd(ctx context.Context, req CreateAndAddRequ
 	return c.waitForSubmission(ctx, *submission, len(req.ExtraData) == 0)
 }
 
-// Commit adds pieces to the bound data set and waits for confirmation. When the
-// context has an [FWSSDataSetReader] and a payer and the SDK signs the request,
-// provider status errors do not end the wait (see Submission recovery in the
-// package docs); set a deadline on ctx. A request with caller-supplied
-// ExtraData waits on provider status alone.
+// Commit adds pieces to the bound data set and waits for confirmation.
+// Set a deadline on ctx. See Submission recovery in the package documentation
+// for batch confirmation and [CommitRecoveryError].
 func (c *DataSetContext) Commit(ctx context.Context, req CommitRequest) (*CommitResult, error) {
 	submission, err := c.SubmitCommit(ctx, req)
 	if err != nil {

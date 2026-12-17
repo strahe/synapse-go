@@ -259,7 +259,10 @@ func printUpload(stdout io.Writer, result *storage.UploadResult) error {
 	if err := exampleutil.WriteKV(stdout, "size", result.Size); err != nil {
 		return err
 	}
-	if err := exampleutil.WriteKV(stdout, "complete", result.Complete); err != nil {
+	if err := exampleutil.WriteKV(stdout, "requestedCopies", quickstartCopies); err != nil {
+		return err
+	}
+	if err := exampleutil.WriteKV(stdout, "complete", result.SuccessCount() >= quickstartCopies); err != nil {
 		return err
 	}
 	for i, copy := range result.Copies {
