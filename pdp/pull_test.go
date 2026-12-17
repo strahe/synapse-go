@@ -1,7 +1,6 @@
 package pdp
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/strahe/synapse-go/internal/testutil"
 	"github.com/strahe/synapse-go/piece"
 	"github.com/strahe/synapse-go/types"
 )
@@ -159,10 +159,6 @@ func TestPullPieces_ExistingDataSet(t *testing.T) {
 
 func TestPullPieces_ResponseStatuses(t *testing.T) {
 	pc := testPieceInfoV2(t).CIDv2
-	other, err := piece.CalculateFromBytes(bytes.Repeat([]byte{0xcd}, 512))
-	if err != nil {
-		t.Fatal(err)
-	}
 	items := func(statuses ...PullStatus) []PullPieceStatus {
 		pieces := make([]PullPieceStatus, len(statuses))
 		for i, status := range statuses {
@@ -184,13 +180,6 @@ func TestPullPieces_ResponseStatuses(t *testing.T) {
 		{name: "in progress takes precedence", want: PullResult{Status: PullStatusInProgress, Pieces: items(PullStatusComplete, PullStatusPending, PullStatusInProgress, PullStatusFailed)}},
 		{name: "duplicate complete and pending", want: PullResult{Status: PullStatusPending, Pieces: items(PullStatusComplete, PullStatusPending)}},
 		{name: "duplicate complete and failed", want: PullResult{Status: PullStatusComplete, Pieces: items(PullStatusComplete, PullStatusFailed)}},
-		{
-			name: "extra piece and original order",
-			want: PullResult{Status: PullStatusComplete, Pieces: []PullPieceStatus{
-				{PieceCID: other.CIDv2.String(), Status: PullStatusFailed},
-				{PieceCID: pc.String(), Status: PullStatusComplete},
-			}},
-		},
 		{name: "missing pending pieces", want: PullResult{Status: PullStatusPending}, body: `{"status":"pending"}`},
 		{name: "null pending pieces", want: PullResult{Status: PullStatusPending}, body: `{"status":"pending","pieces":null}`},
 		{name: "empty pending pieces", want: PullResult{Status: PullStatusPending}, body: `{"status":"pending","pieces":[]}`},
@@ -229,9 +218,41 @@ func TestPullPieces_ResponseStatuses(t *testing.T) {
 	}
 }
 
+func TestPullPiecesMatchRequestedPieces(t *testing.T) {
+	info := testPieceInfoV2(t)
+	first := PullPieceInput{PieceCID: info.CIDv2, SourceURL: "https://a.example/piece"}
+	second := PullPieceInput{PieceCID: testutil.PieceCIDv2WithRawSize(t, info.CIDv1, info.RawSize+1), SourceURL: first.SourceURL}
+	req := PullRequest{
+		RecordKeeper: common.HexToAddress("0xabc"),
+		ExtraData:    []byte{1},
+		Pieces:       []PullPieceInput{first, second},
+	}
+	a := PullPieceStatus{PieceCID: first.PieceCID.String(), Status: PullStatusComplete}
+	b := PullPieceStatus{PieceCID: second.PieceCID.String(), Status: PullStatusFailed}
+	pending := PullPieceStatus{PieceCID: first.PieceCID.String(), Status: PullStatusPending}
+	for _, tc := range []struct {
+		name string
+		want PullResult
+	}{
+		{"partial progress", PullResult{Status: PullStatusPending, Pieces: []PullPieceStatus{pending}}},
+		{"reordered mixed result", PullResult{Status: PullStatusComplete, Pieces: []PullPieceStatus{b, a}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(tc.want)
+			}))
+			got, err := client.PullPieces(t.Context(), req)
+			if err != nil || got.Status != tc.want.Status || !slices.Equal(got.Pieces, tc.want.Pieces) {
+				t.Fatalf("result=%+v err=%v, want %+v", got, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestWaitForPullComplete_RejectsInvalidResponseBeforeProgress(t *testing.T) {
 	info := testPieceInfoV2(t)
 	pc := info.CIDv2
+	otherSize := testutil.PieceCIDv2WithRawSize(t, info.CIDv1, info.RawSize+1)
 	for _, tt := range []struct {
 		name      string
 		body      string
@@ -242,8 +263,8 @@ func TestWaitForPullComplete_RejectsInvalidResponseBeforeProgress(t *testing.T) 
 		{name: "missing status", body: `{"pieces":[]}`},
 		{name: "unknown piece status", body: fmt.Sprintf(`{"status":"pending","pieces":[{"pieceCid":%q,"status":"queued"}]}`, pc.String())},
 		{name: "missing piece status", body: fmt.Sprintf(`{"status":"pending","pieces":[{"pieceCid":%q}]}`, pc.String())},
-		{name: "complete with empty pieces", body: `{"status":"complete","pieces":[]}`},
-		{name: "failed with empty pieces", body: `{"status":"failed"}`},
+		{name: "complete with empty pieces", body: `{"status":"complete","pieces":[]}`, wantCause: ErrPullFailed},
+		{name: "failed with empty pieces", body: `{"status":"failed"}`, wantCause: ErrPullFailed},
 		{name: "retrying with empty pieces", body: `{"status":"retrying","pieces":null}`},
 		{name: "in progress with empty pieces", body: `{"status":"inProgress","pieces":[]}`},
 		{name: "malformed JSON", body: `{"status":`, syntax: true},
@@ -251,6 +272,8 @@ func TestWaitForPullComplete_RejectsInvalidResponseBeforeProgress(t *testing.T) 
 		{name: "invalid CID", body: `{"status":"complete","pieces":[{"pieceCid":"invalid","status":"complete"}]}`},
 		{name: "missing CID", body: `{"status":"complete","pieces":[{"status":"complete"}]}`},
 		{name: "v1 CID", body: fmt.Sprintf(`{"status":"complete","pieces":[{"pieceCid":%q,"status":"complete"}]}`, info.CIDv1.String()), wantCause: piece.ErrNotV2},
+		{name: "wrong size", body: fmt.Sprintf(`{"status":"complete","pieces":[{"pieceCid":%q,"status":"complete"}]}`, otherSize.String())},
+		{name: "extra pending piece", body: fmt.Sprintf(`{"status":"pending","pieces":[{"pieceCid":%q,"status":"complete"},{"pieceCid":%q,"status":"pending"}]}`, pc.String(), otherSize.String())},
 		{name: "complete before pending", body: fmt.Sprintf(`{"status":"complete","pieces":[{"pieceCid":%q,"status":"complete"},{"pieceCid":%q,"status":"pending"}]}`, pc.String(), pc.String())},
 		{name: "failed with completed record", body: fmt.Sprintf(`{"status":"failed","pieces":[{"pieceCid":%q,"status":"complete"},{"pieceCid":%q,"status":"failed"}]}`, pc.String(), pc.String())},
 		{name: "pending before retrying", body: fmt.Sprintf(`{"status":"pending","pieces":[{"pieceCid":%q,"status":"pending"},{"pieceCid":%q,"status":"retrying"}]}`, pc.String(), pc.String())},
@@ -717,6 +740,27 @@ func TestPullPieces_RejectsV1(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected PieceCIDv2 validation error")
+	}
+}
+
+func TestPullPiecesLimitCountsDistinctPieces(t *testing.T) {
+	info := testPieceInfoV2(t)
+	req := PullRequest{RecordKeeper: common.HexToAddress("0xabc"), ExtraData: []byte{1}}
+	for i := range 109 {
+		pc := testutil.PieceCIDv2WithRawSize(t, info.CIDv1, info.RawSize+uint64(i))
+		req.Pieces = append(req.Pieces, PullPieceInput{PieceCID: pc, SourceURL: "https://sp.example.com/piece/" + pc.String()})
+	}
+	requests := 0
+	client, _ := pullTestServer(t, func(_ pullPiecesBody, _ int) (int, pullResponse) {
+		requests++
+		return http.StatusOK, pullResponse{Status: "pending"}
+	})
+	if _, err := client.PullPieces(t.Context(), req); !errors.Is(err, ErrTooManyPieces) || requests != 0 {
+		t.Fatalf("109 distinct pieces: err=%v requests=%d", err, requests)
+	}
+	req.Pieces[108] = req.Pieces[0]
+	if _, err := client.PullPieces(t.Context(), req); err != nil || requests != 1 {
+		t.Fatalf("108 distinct pieces: err=%v requests=%d", err, requests)
 	}
 }
 

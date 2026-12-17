@@ -27,8 +27,12 @@ const (
 	PullStatusFailed     PullStatus = "failed"
 )
 
-// ErrPullFailed is returned by WaitForPullComplete when the server reports
-// that the overall pull status is "failed".
+// MaxPullPieces limits the number of distinct (PieceCIDv1, raw size) pairs
+// in a single pull request.
+const MaxPullPieces = 108
+
+// ErrPullFailed matches a terminal response missing a requested piece.
+// WaitForPullComplete also returns it for an overall "failed" status.
 var ErrPullFailed = errors.New("pdp: pull failed")
 
 // PullPieceInput is one entry in a pull request.
@@ -86,10 +90,14 @@ type pullPieceWireItem struct {
 // This makes it safe to poll for status using repeated calls. Transient
 // failures are retried. When the provider's pull queue is full, the error
 // matches ErrPullQueueFull and is returned without retrying; send the same
-// request again after the wrapped *HTTPError's RetryAfter. Requests
-// exceeding MaxAddPiecesMessageSize are rejected before submission. Existing
+// request again after the wrapped *HTTPError's RetryAfter. Requests exceeding
+// MaxPullPieces or MaxAddPiecesMessageSize are rejected before submission. Existing
 // legacy data sets also have a MaxLegacyAddPiecesBatchSize count limit when
 // WithLegacyPieceStorageIDLimit configures their deployment's cutoff.
+//
+// Unrequested pieces cause [ErrInvalidStatus]. If a terminal response omits
+// a requested piece, the partial result accompanies an error matching both
+// [ErrInvalidStatus] and [ErrPullFailed].
 func (c *Client) PullPieces(ctx context.Context, req PullRequest) (*PullResult, error) {
 	if err := c.validateLegacyAddPiecesBatch("pdp.PullPieces", req.DataSetID, len(req.Pieces)); err != nil {
 		return nil, err
@@ -120,9 +128,15 @@ func (c *Client) PullPieces(ctx context.Context, req PullRequest) (*PullResult, 
 		wire.DataSetID = &ds
 	}
 
+	// A validated PieceCIDv2 identifies both the commitment and its raw size.
+	requested := make(map[cid.Cid]bool, min(len(req.Pieces), MaxPullPieces))
 	for i, p := range req.Pieces {
 		if err := validateUploadPieceCID("pdp.PullPieces", i, p.PieceCID); err != nil {
 			return nil, err
+		}
+		requested[p.PieceCID] = false
+		if len(requested) > MaxPullPieces {
+			return nil, fmt.Errorf("pdp.PullPieces: %w: max %d distinct pieces", ErrTooManyPieces, MaxPullPieces)
 		}
 		if p.SourceURL == "" {
 			return nil, errors.New("pdp.PullPieces: empty sourceURL in input")
@@ -146,16 +160,26 @@ func (c *Client) PullPieces(ctx context.Context, req PullRequest) (*PullResult, 
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, fmt.Errorf("pdp.PullPieces: %w: decode response: %w", ErrInvalidStatus, boundedJSONError(err))
 	}
-	if err := validatePullResult(out); err != nil {
+	if err := validatePullResult(out, requested); err != nil {
 		return nil, err
+	}
+	if out.Status == PullStatusComplete || out.Status == PullStatusFailed {
+		for _, reported := range requested {
+			if !reported {
+				return &out, fmt.Errorf("pdp.PullPieces: %w: %w: missing requested piece", ErrInvalidStatus, ErrPullFailed)
+			}
+		}
 	}
 	return &out, nil
 }
 
-func validatePullResult(result PullResult) error {
+func validatePullResult(result PullResult, requested map[cid.Cid]bool) error {
 	const op = "pdp.PullPieces"
 	if !validPullStatus(result.Status) {
 		return invalidStatusf(op, `unknown overall status "%s"`, providerErrorText(string(result.Status)))
+	}
+	if len(result.Pieces) == 0 && (result.Status == PullStatusComplete || result.Status == PullStatusFailed) {
+		return fmt.Errorf("%s: %w: %w: no piece statuses", op, ErrInvalidStatus, ErrPullFailed)
 	}
 	var hasRetrying, hasInProgress, hasPending, hasComplete bool
 	failedCount := 0
@@ -170,6 +194,10 @@ func validatePullResult(result PullResult) error {
 		if _, err := piece.ParseV2(pieceCID); err != nil {
 			return fmt.Errorf("%s: %w: piece %d CID: %w", op, ErrInvalidStatus, i, err)
 		}
+		if _, ok := requested[pieceCID]; !ok {
+			return invalidStatusf(op, "piece %d was not requested", i)
+		}
+		requested[pieceCID] = true
 		switch item.Status {
 		case PullStatusRetrying:
 			hasRetrying = true
@@ -278,7 +306,7 @@ func pullQueueFullDelay(err error) time.Duration {
 // An overall "complete" result can contain failed pieces when another piece
 // completed; callers requiring every piece must inspect the per-piece statuses.
 //
-// onStatus is invoked after each poll (may be nil). A zero pollInterval
+// onStatus is invoked after each valid poll (may be nil). A zero pollInterval
 // defaults to 4 seconds.
 func (c *Client) WaitForPullComplete(
 	ctx context.Context,
@@ -309,7 +337,7 @@ func (c *Client) WaitForPullComplete(
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return res, err
 		}
 
 		if onStatus != nil {

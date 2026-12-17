@@ -122,6 +122,8 @@ func TestSubmitTerminateService_ProviderBoundary(t *testing.T) {
 		{"accepted", 202, "", false, false},
 		{"queued", 409, `{"code":1}`, true, false},
 		{"terminated", 409, `{"code":0,"serviceTerminationEpoch":42}`, false, true},
+		{"zero epoch", 409, `{"code":0,"serviceTerminationEpoch":0}`, false, false},
+		{"missing epoch", 409, `{"code":0}`, false, false},
 		{"unsupported", 503, "unsupported", false, false},
 		{"unrecognized", 502, "unknown", false, false},
 	}
@@ -170,6 +172,9 @@ func TestSubmitTerminateService_ProviderBoundary(t *testing.T) {
 				var staged *TerminateServiceError
 				if sub != nil || !errors.As(err, &staged) || staged.Stage != TerminateServiceStageSubmit || staged.Submission == nil || staged.Submission.Accepted || calls != 0 {
 					t.Fatalf("submission=%+v error=%v callbacks=%d", sub, err, calls)
+				}
+				if tc.status == http.StatusConflict && !errors.Is(err, pdp.ErrInvalidStatus) {
+					t.Fatalf("error=%v, want invalid termination status", err)
 				}
 				if tc.status == 503 {
 					if _, ok := errors.AsType[*pdp.TerminateServiceNotSupportedError](err); !ok {

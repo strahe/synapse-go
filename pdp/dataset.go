@@ -256,14 +256,19 @@ func (d *DataSet) UnmarshalJSON(data []byte) error {
 }
 
 // GetDataSet calls GET /pdp/data-sets/{dataSetId}.
+// A response for another data set returns an error matching [ErrInvalidStatus].
 func (c *Client) GetDataSet(ctx context.Context, dataSetID types.BigInt) (*DataSet, error) {
+	const op = "pdp.GetDataSet"
 	var raw rawDataSet
 	if err := c.getJSON(ctx, path.Join("pdp/data-sets", dataSetID.String()), &raw); err != nil {
 		return nil, err
 	}
-	out, err := dataSetFromRaw("pdp.GetDataSet", raw)
+	out, err := dataSetFromRaw(op, raw)
 	if err != nil {
 		return nil, err
+	}
+	if !out.ID.Equal(dataSetID) {
+		return nil, invalidStatusf(op, "response ID %s does not match requested ID %s", out.ID, dataSetID)
 	}
 	return &out, nil
 }

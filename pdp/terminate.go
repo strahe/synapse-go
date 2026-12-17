@@ -116,9 +116,9 @@ func (c *Client) mapTerminateServiceError(err error, body []byte) error {
 		}
 		switch conflict.Code {
 		case 0:
-			epoch, convErr := epochFromJSONNumber(conflict.ServiceTerminationEpoch)
+			epoch, convErr := parseTerminationEpoch("pdp.TerminateService", conflict.ServiceTerminationEpoch)
 			if convErr != nil {
-				return fmt.Errorf("pdp.TerminateService: decode terminated epoch: %w", convErr)
+				return convErr
 			}
 			return &ServiceAlreadyTerminatedError{ServiceTerminationEpoch: epoch, Message: conflict.Message}
 		case 1:
@@ -167,9 +167,9 @@ func parseTerminateStatus(wire terminateStatusWire) (*TerminateServiceStatus, er
 	if wire.FWSSTerminated == nil || !*wire.FWSSTerminated {
 		return &TerminateServiceStatus{TerminationTxHash: hash, ConfirmedTxHash: confirmedHash}, nil
 	}
-	epoch, err := epochFromJSONNumber(wire.ServiceTerminationEpoch)
+	epoch, err := parseTerminationEpoch("pdp.GetTerminateServiceStatus", wire.ServiceTerminationEpoch)
 	if err != nil {
-		return nil, fmt.Errorf("pdp.GetTerminateServiceStatus: decode serviceTerminationEpoch: %w", err)
+		return nil, err
 	}
 	return &TerminateServiceStatus{
 		TerminationTxHash:       hash,
@@ -284,21 +284,13 @@ func (c *Client) postJSONRetry429(ctx context.Context, path string, payload any,
 	return nil, nil, fmt.Errorf("pdp: postJSONRetry429: retry loop exited without result")
 }
 
-func epochFromJSONNumber(v *json.Number) (types.Epoch, error) {
+func parseTerminationEpoch(op string, v *json.Number) (types.Epoch, error) {
 	if v == nil {
-		return 0, fmt.Errorf("missing epoch")
+		return 0, invalidStatusf(op, "missing serviceTerminationEpoch")
 	}
-	raw := v.String()
-	if raw == "-0" {
-		return 0, nil
-	}
-	epoch, err := strconv.ParseUint(raw, 10, 64)
-	if err != nil {
-		const maxInputBytes = 32
-		if len(raw) > maxInputBytes {
-			raw = fmt.Sprintf("%s... (%d bytes)", raw[:maxInputBytes], len(raw))
-		}
-		return 0, fmt.Errorf("invalid epoch %q", raw)
+	epoch, err := strconv.ParseUint(v.String(), 10, 64)
+	if err != nil || epoch == 0 {
+		return 0, invalidStatusf(op, "serviceTerminationEpoch must be a positive integer")
 	}
 	return types.Epoch(epoch), nil
 }

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"math/big"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -1103,6 +1104,59 @@ func TestContextSubmitPullErrors(t *testing.T) {
 	}
 }
 
+func TestContextPullLimitBeforeResolvingSources(t *testing.T) {
+	info := mustPieceInfo(t)
+	req := PullRequest{
+		ExtraData: []byte{1},
+		From: func(cid.Cid) string {
+			t.Fatal("resolved a source for an oversized pull")
+			return ""
+		},
+	}
+	for i := range pdp.MaxPullPieces + 1 {
+		req.Pieces = append(req.Pieces, testutil.PieceCIDv2WithRawSize(t, info.CIDv1, info.RawSize+uint64(i)))
+	}
+	c := mustDataSetContext(t, &fakePDPProviderClient{}, testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)), WithRecordKeeper(testRecordKeeper()))
+	for _, pull := range []func(context.Context, PullRequest) (*PullResult, error){c.Pull, c.SubmitPull} {
+		if _, err := pull(t.Context(), req); !errors.Is(err, pdp.ErrTooManyPieces) || !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("oversized pull error=%v", err)
+		}
+	}
+}
+
+func TestContextPullRejectsUnrelatedOrMissingPiecesBeforeProgress(t *testing.T) {
+	info := mustPieceInfo(t)
+	other := testutil.PieceCIDv2WithRawSize(t, info.CIDv1, chain.MinUploadSize)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"status":"complete","pieces":[{"pieceCid":%q,"status":"complete"}]}`, info.CIDv2.String())
+	}))
+	defer server.Close()
+	client, err := pdp.New(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := mustDataSetContext(t, client, testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)), WithRecordKeeper(testRecordKeeper()))
+	for name, pull := range map[string]func(context.Context, PullRequest) (*PullResult, error){"pull": c.Pull, "submit": c.SubmitPull} {
+		t.Run(name, func(t *testing.T) {
+			req := PullRequest{
+				Pieces:     []cid.Cid{other},
+				ExtraData:  []byte{1},
+				From:       func(cid.Cid) string { return "https://source.example.com/piece" },
+				OnProgress: func(cid.Cid, PullStatus) { t.Error("reported invalid progress") },
+			}
+			got, err := pull(t.Context(), req)
+			if got != nil || !errors.Is(err, pdp.ErrInvalidStatus) {
+				t.Fatalf("unrelated piece: result=%+v err=%v", got, err)
+			}
+			req.Pieces = append(req.Pieces, info.CIDv2)
+			got, err = pull(t.Context(), req)
+			if !errors.Is(err, pdp.ErrPullFailed) || got == nil || len(got.Pieces) != 1 || got.Pieces[0].PieceCID != info.CIDv2 {
+				t.Fatalf("missing piece: result=%+v err=%v", got, err)
+			}
+		})
+	}
+}
+
 func TestContextSubmitPullReturnsEveryProviderStatus(t *testing.T) {
 	info := mustPieceInfo(t)
 	other := testutil.PieceCIDv2WithRawSize(t, info.CIDv1, chain.MinUploadSize)
@@ -1120,7 +1174,7 @@ func TestContextSubmitPullReturnsEveryProviderStatus(t *testing.T) {
 	c := mustDataSetContext(t, client, testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)), WithRecordKeeper(testRecordKeeper()))
 	var progress []PullPieceResult
 	res, err := c.SubmitPull(context.Background(), PullRequest{
-		Pieces:    []cid.Cid{info.CIDv2},
+		Pieces:    []cid.Cid{other, info.CIDv2},
 		From:      func(cid.Cid) string { return "https://source.example.com/piece" },
 		ExtraData: []byte{0x01},
 		OnProgress: func(pieceCID cid.Cid, status PullStatus) {

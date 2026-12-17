@@ -695,7 +695,7 @@ func (c *contextCore) pull(ctx context.Context, op string, ref *DataSetRef, req 
 		if statusErr != nil {
 			return
 		}
-		out, err := pullResultFromPDP(snapshot)
+		out, err := pullResultFromPDP(snapshot, nil)
 		if err != nil {
 			statusErr = err
 			cancel()
@@ -706,18 +706,12 @@ func (c *contextCore) pull(ctx context.Context, op string, ref *DataSetRef, req 
 	if statusErr != nil {
 		return nil, fmt.Errorf("%s: %w", op, statusErr)
 	}
-	if waitErr != nil && (res == nil || !errors.Is(waitErr, pdp.ErrPullFailed)) {
-		return nil, fmt.Errorf("%s: %w", op, waitErr)
-	}
-	out, err := pullResultFromPDP(res)
+	out, err := pullResultFromPDP(res, waitErr)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", op, err)
+		return out, fmt.Errorf("%s: %w", op, err)
 	}
 	if err := requireCompletePieces(req.Pieces, out); err != nil {
 		return out, fmt.Errorf("%s: %w", op, err)
-	}
-	if waitErr != nil {
-		return out, fmt.Errorf("%s: %w", op, waitErr)
 	}
 	return out, nil
 }
@@ -727,13 +721,9 @@ func (c *contextCore) submitPull(ctx context.Context, op string, ref *DataSetRef
 	if err != nil {
 		return nil, err
 	}
-	res, err := c.client.PullPieces(ctx, pdpReq)
+	out, err := pullResultFromPDP(c.client.PullPieces(ctx, pdpReq))
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", op, err)
-	}
-	out, err := pullResultFromPDP(res)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", op, err)
+		return out, fmt.Errorf("%s: %w", op, err)
 	}
 	reportPullProgress(req.OnProgress, out)
 	return out, nil
@@ -752,6 +742,15 @@ func (c *contextCore) buildPullRequest(op string, ref *DataSetRef, req PullReque
 	}
 	if len(req.ExtraData) == 0 {
 		return pdp.PullRequest{}, fmt.Errorf("%s: %w: empty extraData", op, ErrInvalidArgument)
+	}
+	if len(req.Pieces) > pdp.MaxPullPieces {
+		distinct := make(map[cid.Cid]struct{}, pdp.MaxPullPieces)
+		for _, pc := range req.Pieces {
+			distinct[pc] = struct{}{}
+			if len(distinct) > pdp.MaxPullPieces {
+				return pdp.PullRequest{}, fmt.Errorf("%s: %w: %w: max %d distinct pieces", op, ErrInvalidArgument, pdp.ErrTooManyPieces, pdp.MaxPullPieces)
+			}
+		}
 	}
 	if err := validateAddPiecesMessageSize(op, req.Pieces, req.ExtraData); err != nil {
 		return pdp.PullRequest{}, err
@@ -784,8 +783,11 @@ func (c *contextCore) buildPullRequest(op string, ref *DataSetRef, req PullReque
 	return pdpReq, nil
 }
 
-// pullResultFromPDP keeps every piece status the provider reports.
-func pullResultFromPDP(res *pdp.PullResult) (*PullResult, error) {
+// pullResultFromPDP preserves partial results on pull failure.
+func pullResultFromPDP(res *pdp.PullResult, pullErr error) (*PullResult, error) {
+	if pullErr != nil && (res == nil || !errors.Is(pullErr, pdp.ErrPullFailed)) {
+		return nil, pullErr
+	}
 	out := &PullResult{Status: PullStatus(res.Status)}
 	for _, pieceStatus := range res.Pieces {
 		pieceCID, err := cid.Parse(pieceStatus.PieceCID)
@@ -797,7 +799,7 @@ func pullResultFromPDP(res *pdp.PullResult) (*PullResult, error) {
 			Status:   PullStatus(pieceStatus.Status),
 		})
 	}
-	return out, nil
+	return out, pullErr
 }
 
 func reportPullProgress(onProgress func(cid.Cid, PullStatus), res *PullResult) {
