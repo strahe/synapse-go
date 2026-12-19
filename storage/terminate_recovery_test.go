@@ -278,6 +278,30 @@ func TestWaitForTerminateService_ReconciliationFactsAndErrors(t *testing.T) {
 	}
 }
 
+func TestWaitForTerminateService_ReconcilesZeroProviderEpoch(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"fwssTerminated":true,"serviceTerminationEpoch":0}`)
+	}))
+	defer server.Close()
+	client, err := pdp.New(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := TerminateServiceSubmission{DataSetID: types.NewBigInt(7), ProviderID: testProvider().ID, Accepted: true}
+	for _, epoch := range []types.Epoch{0, 42} {
+		reader := fakeTerminationDataSetReader{info: &warmstorage.DataSetInfo{PDPEndEpoch: epoch}}
+		target := terminationRecoveryContext(t, client, WithFWSSDataSetReader(reader))
+		result, err := target.WaitForTerminateService(t.Context(), sub, nil)
+		if epoch == 0 {
+			if result != nil || !errors.Is(err, pdp.ErrInvalidStatus) {
+				t.Fatalf("active data set: result=%+v err=%v", result, err)
+			}
+		} else if err != nil || result == nil || result.EndEpoch != epoch {
+			t.Fatalf("terminated data set: result=%+v err=%v, want epoch %d", result, err, epoch)
+		}
+	}
+}
+
 func TestWaitForTerminateService_QueuedMissingStatusRemainsNotFound(t *testing.T) {
 	client := &fakePDPProviderClient{waitTerminateFn: func(context.Context, types.BigInt, time.Duration, func(common.Hash), ...pdp.WaitForTerminateServiceOption) (*pdp.TerminateServiceStatus, error) {
 		return nil, &pdp.WaitForTerminateServiceNotFoundError{}

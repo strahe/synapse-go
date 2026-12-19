@@ -248,8 +248,9 @@ Low-level `CreateAndAdd`, `Commit`, and `Pull` requests are sent as one
 request and are not split. A request must fit 65,248 bytes of encoded
 calldata, including metadata and signatures; otherwise it fails with
 `pdp.ErrAddPiecesMessageTooLarge`. Data sets created before compact piece
-storage also accept at most 80 pieces per request (`pdp.ErrTooManyPieces`).
-High-level `Upload` sizes batches for you.
+storage also accept at most 80 pieces per request. On all data sets, a
+`Pull` request can include at most 108 distinct pieces. Both count limits
+return `pdp.ErrTooManyPieces`. High-level `Upload` sizes batches for you.
 
 ### Recovering Submissions
 
@@ -270,14 +271,16 @@ result, err := providerCtx.WaitForCreateAndAdd(ctx, submitted.StatusURL, *submit
 ```
 
 After a restart, open the provider with `NewProviderContext` and call
-`WaitForCreateAndAdd` with the saved values. The nonce lets the wait confirm
-the submission from the chain when the provider cannot report it. Provider
-errors then do not end the wait, so give `ctx` a deadline. For an existing
-data set, use `DataSetContext.SubmitCommit` and `WaitForCommit` and persist the
-data set ID with the status URL, nonce, and piece count. A failed high-level
-upload reports these values in `FailedAttempt.Submission`. See the
-[storage package docs](https://pkg.go.dev/github.com/strahe/synapse-go/storage#hdr-Submission_recovery)
-for recovery when the provider response itself is lost.
+`WaitForCreateAndAdd` with the saved values. For an existing data set, use
+`DataSetContext.SubmitCommit` and `WaitForCommit` and save the data set ID,
+status URL, nonce and piece count. Give `ctx` a deadline. Multi-piece
+submissions with `WithCommitNonce` wait for a matching on-chain record.
+
+For a failed upload, check `FailedAttempt.Submission` for the provider handle.
+If the first response was lost, look for `*storage.CommitRecoveryError` in
+`FailedAttempt.Err` or the direct submission error. See
+[submission recovery](https://pkg.go.dev/github.com/strahe/synapse-go/storage#hdr-Submission_recovery)
+for how to check the original batch before retrying.
 
 ## Discovery And Lifecycle
 

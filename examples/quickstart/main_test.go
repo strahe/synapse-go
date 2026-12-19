@@ -80,6 +80,23 @@ func TestLoadPayloadReadsFile(t *testing.T) {
 }
 
 func TestRunQuickstartPreparesUploadsAndDownloads(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		selected, committed int
+		wantComplete        string
+	}{
+		{"all copies", 2, 2, "complete=true"},
+		{"partial selection", 1, 1, "complete=false"},
+		{"partial commit", 2, 1, "complete=false"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testQuickstartCopies(t, tc.selected, tc.committed, tc.wantComplete)
+		})
+	}
+}
+
+func testQuickstartCopies(t *testing.T, selected, committed int, wantComplete string) {
+	t.Helper()
 	payload := bytes.Repeat([]byte("qs"), 128)
 	info, err := piece.CalculateFromBytes(payload)
 	if err != nil {
@@ -88,23 +105,27 @@ func TestRunQuickstartPreparesUploadsAndDownloads(t *testing.T) {
 
 	var executedPrepare bool
 	var uploaded bool
-	selectedContexts := make([]storage.StorageContext, quickstartCopies)
+	selectedContexts := make([]storage.StorageContext, selected)
 	fake := &fakeQuickstartStorage{
 		selectFn: func(_ context.Context, opts storage.SelectUploadContextsOptions) (*storage.UploadContextSelection, error) {
 			if opts.Copies != quickstartCopies {
 				t.Fatalf("Copies=%d want %d", opts.Copies, quickstartCopies)
 			}
-			return &storage.UploadContextSelection{
+			selection := &storage.UploadContextSelection{
 				Contexts:        selectedContexts,
-				RequestedCopies: quickstartCopies,
-				Complete:        true,
-			}, nil
+				RequestedCopies: opts.Copies,
+				Complete:        selected == opts.Copies,
+			}
+			if !selection.Complete {
+				return selection, &storage.InsufficientUploadContextsError{Requested: opts.Copies, Available: selected}
+			}
+			return selection, nil
 		},
 		prepareFn: func(_ context.Context, opts *storage.PrepareOptions) (*storage.PrepareResult, error) {
 			if len(opts.PieceSizes) != 1 || opts.PieceSizes[0] != uint64(len(payload)) {
 				t.Fatalf("PieceSizes=%v want %d", opts.PieceSizes, len(payload))
 			}
-			if len(opts.Contexts) != quickstartCopies || &opts.Contexts[0] != &selectedContexts[0] {
+			if len(opts.Contexts) != selected || &opts.Contexts[0] != &selectedContexts[0] {
 				t.Fatalf("Prepare Contexts=%d want selected contexts", len(opts.Contexts))
 			}
 			return &storage.PrepareResult{
@@ -141,8 +162,8 @@ func TestRunQuickstartPreparesUploadsAndDownloads(t *testing.T) {
 			return &storage.UploadResult{
 				PieceCID:        info.CIDv2,
 				Size:            int64(len(payload)),
-				RequestedCopies: 2,
-				Complete:        true,
+				RequestedCopies: len(contexts),
+				Complete:        committed == len(contexts),
 				Copies: []storage.CopyResult{
 					{
 						ProviderID:   types.NewBigInt(101),
@@ -151,7 +172,8 @@ func TestRunQuickstartPreparesUploadsAndDownloads(t *testing.T) {
 						Role:         storage.CopyRolePrimary,
 						RetrievalURL: "https://provider.example/piece/" + info.CIDv2.String(),
 					},
-				},
+					{ProviderID: types.NewBigInt(102), Role: storage.CopyRoleSecondary},
+				}[:committed],
 			}, nil
 		},
 		downloadFn: func(_ context.Context, pieceCID cid.Cid, opts *storage.DownloadOptions) (io.ReadCloser, error) {
@@ -182,6 +204,8 @@ func TestRunQuickstartPreparesUploadsAndDownloads(t *testing.T) {
 		"depositNeeded=1234",
 		"prepare.txHash=0x0000000000000000000000000000000000000000000000000000000000001234",
 		"pieceCID=" + info.CIDv2.String(),
+		"requestedCopies=2",
+		wantComplete,
 		"copy.1.providerID=101",
 		"verified=true",
 	} {

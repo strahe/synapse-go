@@ -1046,6 +1046,16 @@ func TestGetDataSet(t *testing.T) {
 	}
 }
 
+func TestGetDataSetRejectsMismatchedID(t *testing.T) {
+	c, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprint(w, `{"id":18446744073709551623,"pieces":[]}`)
+	}))
+	ds, err := c.GetDataSet(t.Context(), types.NewBigInt(7))
+	if ds != nil || !errors.Is(err, ErrInvalidStatus) {
+		t.Fatalf("GetDataSet returned %+v, %v, want nil, ErrInvalidStatus", ds, err)
+	}
+}
+
 func TestDataSetJSONPreservesIDNumbers(t *testing.T) {
 	raw := []byte(`{"id":7,"nextChallengeEpoch":1000,"pieces":[{"pieceCid":"bafy","pieceId":1,"subPieceCid":"bafy","subPieceOffset":0}]}`)
 	var ds DataSet

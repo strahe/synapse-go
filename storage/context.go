@@ -619,9 +619,8 @@ func presignCommitAuthorization(
 // request until the pull ends, so it also resumes a pull started by
 // [ProviderContext.SubmitPull]. While the provider's pull queue is full, it
 // waits for the provider's Retry-After and tries again. It succeeds only when
-// every requested piece completes. Otherwise the error matches
-// [pdp.ErrPullFailed] and the result carries each piece status the provider
-// reported.
+// every requested piece completes. On [pdp.ErrPullFailed], check for a
+// non-nil result before inspecting the reported piece statuses.
 func (c *ProviderContext) Pull(ctx context.Context, req PullRequest) (*PullResult, error) {
 	return c.pull(ctx, req, false)
 }
@@ -636,9 +635,9 @@ func (c *ProviderContext) pull(ctx context.Context, req PullRequest, failWhenQue
 // without retrying; read the delay with errors.AsType[*pdp.HTTPError] and
 // resend the same request after RetryAfter. Other transient provider errors
 // are retried. Resending the original request reports the existing pull's
-// progress, because providers identify a pull by its ExtraData. The result
-// lists every piece status the provider reports, and a failed pull is returned
-// as a status rather than an error.
+// progress, because providers identify a pull by its ExtraData. A valid
+// failed status is returned without an error. See [pdp.Client.PullPieces]
+// for terminal responses missing requested pieces.
 // ExtraData must be a create-and-add authorization with default storage terms
 // and the context's CDN setting, such as one from [ProviderContext.PresignForCommit].
 // Pull and SubmitPull can use it without a local signer or payer. After every
@@ -655,9 +654,8 @@ func (c *ProviderContext) SubmitPull(ctx context.Context, req PullRequest) (*Pul
 // the request until the pull ends, so it also resumes a pull started by
 // [DataSetContext.SubmitPull]. While the provider's pull queue is full, it
 // waits for the provider's Retry-After and tries again. It succeeds only when
-// every requested piece completes. Otherwise the error matches
-// [pdp.ErrPullFailed] and the result carries each piece status the provider
-// reported.
+// every requested piece completes. On [pdp.ErrPullFailed], check for a
+// non-nil result before inspecting the reported piece statuses.
 func (c *DataSetContext) Pull(ctx context.Context, req PullRequest) (*PullResult, error) {
 	return c.pull(ctx, req, false)
 }
@@ -672,9 +670,9 @@ func (c *DataSetContext) pull(ctx context.Context, req PullRequest, failWhenQueu
 // without retrying; read the delay with errors.AsType[*pdp.HTTPError] and
 // resend the same request after RetryAfter. Other transient provider errors
 // are retried. Resending the original request reports the existing pull's
-// progress, because providers identify a pull by its ExtraData. The result
-// lists every piece status the provider reports, and a failed pull is returned
-// as a status rather than an error.
+// progress, because providers identify a pull by its ExtraData. A valid
+// failed status is returned without an error. See [pdp.Client.PullPieces]
+// for terminal responses missing requested pieces.
 // ExtraData is required; after every piece completes, the same ExtraData can
 // authorize [DataSetContext.SubmitCommit].
 func (c *DataSetContext) SubmitPull(ctx context.Context, req PullRequest) (*PullResult, error) {
@@ -707,7 +705,7 @@ func (c *contextCore) pull(ctx context.Context, op string, ref *DataSetRef, req 
 		if statusErr != nil {
 			return
 		}
-		out, err := pullResultFromPDP(snapshot)
+		out, err := pullResultFromPDP(snapshot, nil)
 		if err != nil {
 			statusErr = err
 			cancel()
@@ -718,18 +716,12 @@ func (c *contextCore) pull(ctx context.Context, op string, ref *DataSetRef, req 
 	if statusErr != nil {
 		return nil, fmt.Errorf("%s: %w", op, statusErr)
 	}
-	if waitErr != nil && (res == nil || !errors.Is(waitErr, pdp.ErrPullFailed)) {
-		return nil, fmt.Errorf("%s: %w", op, waitErr)
-	}
-	out, err := pullResultFromPDP(res)
+	out, err := pullResultFromPDP(res, waitErr)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", op, err)
+		return out, fmt.Errorf("%s: %w", op, err)
 	}
 	if err := requireCompletePieces(req.Pieces, out); err != nil {
 		return out, fmt.Errorf("%s: %w", op, err)
-	}
-	if waitErr != nil {
-		return out, fmt.Errorf("%s: %w", op, waitErr)
 	}
 	return out, nil
 }
@@ -739,13 +731,9 @@ func (c *contextCore) submitPull(ctx context.Context, op string, ref *DataSetRef
 	if err != nil {
 		return nil, err
 	}
-	res, err := c.client.PullPieces(ctx, pdpReq)
+	out, err := pullResultFromPDP(c.client.PullPieces(ctx, pdpReq))
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", op, err)
-	}
-	out, err := pullResultFromPDP(res)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", op, err)
+		return out, fmt.Errorf("%s: %w", op, err)
 	}
 	reportPullProgress(req.OnProgress, out)
 	return out, nil
@@ -764,6 +752,15 @@ func (c *contextCore) buildPullRequest(op string, ref *DataSetRef, req PullReque
 	}
 	if len(req.ExtraData) == 0 {
 		return pdp.PullRequest{}, fmt.Errorf("%s: %w: empty extraData", op, ErrInvalidArgument)
+	}
+	if len(req.Pieces) > pdp.MaxPullPieces {
+		distinct := make(map[cid.Cid]struct{}, pdp.MaxPullPieces)
+		for _, pc := range req.Pieces {
+			distinct[pc] = struct{}{}
+			if len(distinct) > pdp.MaxPullPieces {
+				return pdp.PullRequest{}, fmt.Errorf("%s: %w: %w: max %d distinct pieces", op, ErrInvalidArgument, pdp.ErrTooManyPieces, pdp.MaxPullPieces)
+			}
+		}
 	}
 	if err := validateAddPiecesMessageSize(op, req.Pieces, req.ExtraData); err != nil {
 		return pdp.PullRequest{}, err
@@ -798,8 +795,11 @@ func (c *contextCore) buildPullRequest(op string, ref *DataSetRef, req PullReque
 	return pdpReq, nil
 }
 
-// pullResultFromPDP keeps every piece status the provider reports.
-func pullResultFromPDP(res *pdp.PullResult) (*PullResult, error) {
+// pullResultFromPDP preserves partial results on pull failure.
+func pullResultFromPDP(res *pdp.PullResult, pullErr error) (*PullResult, error) {
+	if pullErr != nil && (res == nil || !errors.Is(pullErr, pdp.ErrPullFailed)) {
+		return nil, pullErr
+	}
 	out := &PullResult{Status: PullStatus(res.Status)}
 	for _, pieceStatus := range res.Pieces {
 		pieceCID, err := cid.Parse(pieceStatus.PieceCID)
@@ -811,7 +811,7 @@ func pullResultFromPDP(res *pdp.PullResult) (*PullResult, error) {
 			Status:   PullStatus(pieceStatus.Status),
 		})
 	}
-	return out, nil
+	return out, pullErr
 }
 
 func reportPullProgress(onProgress func(cid.Cid, PullStatus), res *PullResult) {
@@ -845,10 +845,8 @@ func requireCompletePieces(requested []cid.Cid, res *PullResult) error {
 }
 
 // CreateAndAdd creates a data set, adds pieces, and waits for confirmation.
-// When the context has an [FWSSDataSetReader] and a payer and the SDK signs the
-// request, provider status errors do not end the wait (see Submission recovery
-// in the package docs); set a deadline on ctx. A request with caller-supplied
-// ExtraData waits on provider status alone.
+// Set a deadline on ctx. See Submission recovery in the package documentation
+// for batch confirmation and [CommitRecoveryError].
 func (c *ProviderContext) CreateAndAdd(ctx context.Context, req CreateAndAddRequest) (*CommitResult, error) {
 	submission, err := c.SubmitCreateAndAdd(ctx, req)
 	if err != nil {
@@ -857,11 +855,9 @@ func (c *ProviderContext) CreateAndAdd(ctx context.Context, req CreateAndAddRequ
 	return c.waitForSubmission(ctx, *submission, len(req.ExtraData) == 0)
 }
 
-// Commit adds pieces to the bound data set and waits for confirmation. When the
-// context has an [FWSSDataSetReader] and a payer and the SDK signs the request,
-// provider status errors do not end the wait (see Submission recovery in the
-// package docs); set a deadline on ctx. A request with caller-supplied
-// ExtraData waits on provider status alone.
+// Commit adds pieces to the bound data set and waits for confirmation.
+// Set a deadline on ctx. See Submission recovery in the package documentation
+// for batch confirmation and [CommitRecoveryError].
 func (c *DataSetContext) Commit(ctx context.Context, req CommitRequest) (*CommitResult, error) {
 	submission, err := c.SubmitCommit(ctx, req)
 	if err != nil {
@@ -1068,8 +1064,12 @@ func isLegacyDataSet(id types.BigInt, limit uint64) bool {
 	return limit != 0 && id.Cmp(types.NewBigInt(limit)) < 0
 }
 
+func exceedsLegacyBatchLimit(ref *DataSetRef, limit uint64, count int) bool {
+	return count > pdp.MaxLegacyAddPiecesBatchSize && ref != nil && isLegacyDataSet(ref.dataSetID, limit)
+}
+
 func validateLegacyAddPiecesBatch(op string, ref *DataSetRef, limit uint64, count int) error {
-	if ref != nil && isLegacyDataSet(ref.dataSetID, limit) && count > pdp.MaxLegacyAddPiecesBatchSize {
+	if exceedsLegacyBatchLimit(ref, limit, count) {
 		return fmt.Errorf("%s: %w: %w: got %d, max %d", op, ErrInvalidArgument, pdp.ErrTooManyPieces, count, pdp.MaxLegacyAddPiecesBatchSize)
 	}
 	return nil

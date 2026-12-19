@@ -1504,6 +1504,8 @@ func (c *fakeUploadContext) waitForCommit(ctx context.Context, submission Commit
 	return c.WaitForCommit(ctx, submission)
 }
 
+func (c *fakeUploadContext) canCheckCommitRecord() bool { return c.findDataSetFn != nil }
+
 func (c *fakeUploadContext) Upload(context.Context, io.Reader, *ContextUploadOptions) (*UploadResult, error) {
 	return nil, errors.New("unexpected Upload")
 }

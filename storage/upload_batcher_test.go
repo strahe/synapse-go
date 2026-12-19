@@ -917,9 +917,9 @@ func TestUploadBatcherTransferInvalidatesFiredIdleTimer(t *testing.T) {
 		t.Fatalf("reserve: %v", err)
 	}
 	defer reservation.release()
-	key, _, err := uploadBatchTargetKey(target)
+	key, _, err := uploadBatchWindowKey(target)
 	if err != nil {
-		t.Fatalf("uploadBatchTargetKey: %v", err)
+		t.Fatalf("uploadBatchWindowKey: %v", err)
 	}
 
 	// Fire the idle timer while the batcher lock is held, so its callback runs
@@ -2700,6 +2700,7 @@ func TestUploadBatcherWaitsForCreatedDataSetVisibility(t *testing.T) {
 		batcher := mustUploadBatcher(t, identity, mustTestSigner(t), WithoutUploadIdleWait(), WithoutUploadMaxWait(), withSharedDataSetPolling(time.Millisecond, time.Second))
 		target := sharedBatchTestTarget(identity, 1)
 		commits := recordSharedBatchCommits(target)
+		withoutReader := *target
 		var lookups atomic.Int32
 		target.findDataSetFn = func(context.Context, types.BigInt) (DataSetRef, bool, error) {
 			if lookups.Add(1) < 3 {
@@ -2711,6 +2712,10 @@ func TestUploadBatcherWaitsForCreatedDataSetVisibility(t *testing.T) {
 		if err := batcher.Flush(context.Background()); err != nil {
 			t.Fatalf("Flush first: %v", err)
 		}
+		enqueueBatchTestPiece(t, batcher, &withoutReader, batchTestPiece(t, "provider-only"))
+		if err := batcher.Flush(t.Context()); err != nil {
+			t.Fatalf("Flush without a reader: %v", err)
+		}
 		task := enqueueBatchTestPiece(t, batcher, target, batchTestPiece(t, "visible-second"))
 		if err := batcher.Flush(context.Background()); err != nil {
 			t.Fatalf("Flush second: %v", err)
@@ -2721,8 +2726,8 @@ func TestUploadBatcherWaitsForCreatedDataSetVisibility(t *testing.T) {
 		if got := lookups.Load(); got != 3 {
 			t.Fatalf("lookups=%d, want add-pieces after the data set became visible", got)
 		}
-		if got := commits.snapshot(); len(got) != 2 || got[1].create {
-			t.Fatalf("commits=%+v, want add-pieces after visibility", got)
+		if got := commits.snapshot(); len(got) != 3 || !got[0].create || got[1].create || got[2].create {
+			t.Fatalf("commits=%+v, want one creation and two appends", got)
 		}
 	})
 	t.Run("timeout", func(t *testing.T) {
@@ -2744,8 +2749,11 @@ func TestUploadBatcherWaitsForCreatedDataSetVisibility(t *testing.T) {
 		if _, _, err := task.wait(context.Background(), nil); !errors.Is(err, ErrDataSetUnavailable) {
 			t.Fatalf("wait error=%v, want ErrDataSetUnavailable", err)
 		}
+		target.findDataSetFn = func(context.Context, types.BigInt) (DataSetRef, bool, error) {
+			return DataSetRef{}, false, ErrUninitialized
+		}
 		enqueueBatchTestPiece(t, batcher, target, batchTestPiece(t, "hidden-third"))
-		if err := batcher.Flush(context.Background()); !errors.Is(err, ErrDataSetUnavailable) {
+		if err := batcher.Flush(context.Background()); !errors.Is(err, ErrDataSetUnavailable) || !errors.Is(err, ErrUninitialized) {
 			t.Fatalf("Flush third error=%v, want ErrDataSetUnavailable", err)
 		}
 		if got := commits.snapshot(); len(got) != 1 {

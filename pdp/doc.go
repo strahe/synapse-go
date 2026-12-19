@@ -35,10 +35,9 @@
 // and returns the existing pull status for repeated calls. A full provider
 // pull queue (HTTP 429) is not retried: PullPieces returns an error matching
 // ErrPullQueueFull, and WaitForPullComplete waits for the provider's
-// Retry-After before sending the request again. Other
-// state-changing POST/DELETE endpoints are not retried: a client-side
-// retry after a server-side partial success can cause duplicate work or
-// inconsistent state.
+// Retry-After before sending the request again. [Client.AddPieces] and
+// [Client.CreateDataSetAndAddPieces] never follow redirects, even when the
+// HTTP client supplied through [WithHTTPClient] allows them.
 //
 // # Add-pieces limits
 //
@@ -47,10 +46,10 @@
 // (65,248 bytes). Metadata and signatures consume part of that budget. Existing
 // legacy data sets also have an 80-piece limit, MaxLegacyAddPiecesBatchSize.
 // Configure WithLegacyPieceStorageIDLimit with the chain's first compact data
-// set ID; zero (the standalone default) skips the legacy count check. New and
-// compact data sets have no fixed piece-count limit. Use
-// EstimateAddPiecesMessageSize when constructing a batch; these methods do not
-// split oversized requests.
+// set ID. Zero (the standalone default) skips the legacy count check.
+// [Client.PullPieces] also limits each request to [MaxPullPieces] distinct
+// pieces on all data sets. Use [EstimateAddPiecesMessageSize] to size a batch.
+// These methods do not split oversized requests.
 //
 // # Deletion requests
 //

@@ -220,10 +220,10 @@ func WithLogger(l *slog.Logger) ClientOption {
 // timeout, PDP streaming requests and FilBeam have no client-wide timeout, and
 // Storage URL downloads keep their 24-hour timeout.
 //
-// A non-nil client is passed through unchanged. Its Timeout bounds control and
-// streaming requests, including response body reads. The caller configures
-// SSRF protection, proxy policy, and redirects. [Client.Close] does not close
-// a caller-provided client.
+// A non-nil client's Timeout bounds control and streaming requests, including
+// response body reads. The caller configures SSRF protection, proxy policy,
+// and redirects subject to PDP endpoint restrictions. The SDK does not
+// modify or close a caller-provided client.
 func WithHTTPClient(c *http.Client) ClientOption {
 	return func(cfg *clientConfig) { cfg.httpClient = c }
 }

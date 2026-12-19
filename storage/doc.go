@@ -43,12 +43,11 @@
 // # Upload batching
 //
 // The root synapse Client enables commit batching for high-level Upload calls
-// by default. Ready pieces are submitted together once no other upload to the
-// same target is in progress and three seconds pass without a new piece. There
-// is no time limit by default, so a slow upload, including a copy waiting for
-// a busy provider to accept its pull, delays the others for that target. At
-// most four batches are signed and submitted at once; provider confirmation
-// waits do not consume that limit. Configure the root coordinator
+// by default. Uploads to the same target with the same access to commit
+// records share a three-second idle wait. A slow transfer, including a copy
+// waiting for a busy provider to accept its pull, can delay submission
+// indefinitely. At most four batches are signed and submitted at once.
+// Confirmation waits do not consume that limit. Configure the root coordinator
 // with [synapse.WithUploadBatching], or disable it with
 // [synapse.WithoutUploadBatching].
 //
@@ -66,12 +65,14 @@
 // metadata. Uploads to the same new target share one data set for the
 // coordinator's lifetime, across windows and sequential uploads, without
 // binding or mutating the source ProviderContext.
-// Different layout cutoffs split windows but still share the same data set.
+// Uploads with different layout cutoffs or different access to commit records
+// use separate windows but still share the same data set.
 // Unbound targets reserve creation space in every window so a terminated shared
 // data set can be replaced without exceeding the message-size limit.
 //
-// Direct add/pull requests to legacy data sets accept at most 80 pieces. New
-// and compact data sets have no fixed count limit; every request must fit
+// Direct add/pull requests to legacy data sets accept at most 80 pieces.
+// Pull requests also have a [pdp.MaxPullPieces] limit on distinct pieces
+// for all data sets. Every add or pull request must fit
 // [pdp.MaxAddPiecesMessageSize], including signatures and metadata. Low-level
 // methods return errors rather than splitting requests. The root client sets
 // the deployment cutoff automatically. Standalone contexts derive it from
@@ -269,9 +270,11 @@
 // current chain state; it is not evidence that the provider rejected the
 // request. Applications own polling and deadline policy.
 //
-// A nil ClientDataSetID preserves the default random-ID behavior, but an ID
-// generated inside a request cannot be recovered if the provider handle is
-// lost. Client data-set IDs and add-pieces nonces share a payer-scoped on-chain
+// A nil ClientDataSetID generates a random ID. For create-and-add,
+// [CommitRecoveryError.ClientDataSetID] can return the generated ID even
+// when the provider handle is lost. For standalone CreateDataSet, supply and
+// persist the ID before submitting if you need to recover without a handle.
+// Client data-set IDs and add-pieces nonces share a payer-scoped on-chain
 // namespace. Never reuse a consumed value, including after data-set deletion.
 // The ID is a correlation key, not an HTTP idempotency key; create POSTs are
 // sent once and are not automatically retried.
@@ -294,51 +297,55 @@
 // WaitForCreateAndAdd on ProviderContext, or SubmitCommit followed by
 // WaitForCommit on DataSetContext.
 //
-// The contract records each add-pieces nonce with the data set and the next
-// piece ID. When the context has an [FWSSDataSetReader] and a payer,
-// waiting started by Upload, or by CreateAndAdd or Commit for a request the SDK
-// signs, reads that record in every polling round in which the provider does
-// not report success. It returns the recorded outcome when the provider
-// reports a failure, its status cannot be read, or the wait ends. A provider
-// success is returned as reported, and a pending status keeps the wait going.
-// Provider status errors do not end such a wait while the reader is open, so
-// give its context a deadline; a wait that ends without a matching record
-// returns the context error, together with the provider's status error when
-// its latest query failed. A record that names another data set, or whose next
-// piece ID is below the piece count, returns an error matching
-// [ErrDataSetCorrelationConflict]. Outcomes taken from the record have no
-// ConfirmedTransactionID and reflect only the chain state the reader currently
-// sees. A request with caller-supplied ExtraData waits on provider status
-// alone: its nonce may also have signed another submission, which the record
-// cannot tell apart.
+// FWSS records the data set and next piece ID for each add-pieces nonce.
+// With an [FWSSDataSetReader] and a payer, Upload, CreateAndAdd and Commit
+// check that record for SDK-signed batches of two or more pieces. A successful
+// provider response must agree with the record on the data set and every ID
+// in submission order. A conflict fails the entire batch with
+// [ErrDataSetCorrelationConflict]. Malformed batch responses fail with
+// [pdp.ErrInvalidStatus]. A single piece can confirm on provider success alone.
+// Caller-supplied ExtraData uses only provider status because the caller may
+// have signed another submission with the same nonce.
 //
-// To keep this when resuming an SDK-signed submission, also persist
-// [CommitSubmission.Nonce] and the length of that submission's PieceCIDs, and
-// pass them with [WithCommitNonce] to WaitForCreateAndAdd, WaitForCommit,
-// GetCreateAndAddStatus, or GetCommitStatus. The count must match the original
-// submission; see [WithCommitNonce].
+// A matching record can also confirm an SDK-signed submission when the
+// provider rejects it or cannot report its status. If the provider reports
+// pending, a single check returns pending. A wait keeps polling for the
+// confirmed transaction hash. On cancellation or timeout, a still-valid
+// match can yield success if no provider confirmation awaits verification.
+// A chain-only result has no ConfirmedTransactionID. Set a deadline on waits.
+//
+// To resume chain verification for an SDK-signed submission, persist
+// [CommitSubmission.Nonce] and the full length of its PieceCIDs. Pass both
+// with [WithCommitNonce] to WaitForCreateAndAdd, WaitForCommit,
+// GetCreateAndAddStatus, or GetCommitStatus.
 // [warmstorage.Service.FindAddedPiecesByNonce] reads the same record directly.
 //
 // GetCreateAndAddStatus and GetCommitStatus perform one logical status check
 // and return [CommitStatePending], [CommitStateConfirmed], or
-// [CommitStateRejected]. A rejected status is returned without an error;
-// WaitForCreateAndAdd and WaitForCommit report the same terminal state as
-// [CommitRejectedError]. With [WithCommitNonce], a check reads the record only
-// when the provider reports a failure or its status cannot be read, and
-// reports a matching record as confirmed.
+// [CommitStateRejected]. A rejected status carries no error, even if the
+// record could not be read. WaitForCreateAndAdd and WaitForCommit report
+// that terminal state as [CommitRejectedError]. When a provider reports
+// success for a batch that needs chain verification, the check returns
+// [CommitStatePending] without piece IDs if the record is not yet visible,
+// or the query error if the read fails.
 //
 // A failed upload carries its validated submission handle in
 // [UploadResult.FailedAttempts] or [CommitError.FailedAttempts] when the SDK
-// registered it before the attempt ended. Cancellation, Close, or a lost response
-// can leave Submission nil even if the provider accepted the submission; nil
-// does not establish that retrying is safe. Handles received after an attempt
-// returns are not added to its result. Resume a
-// create-and-add submission on [Service.NewProviderContext] for its ProviderID
-// and call WaitForCreateAndAdd with its StatusURL and original ClientDataSetID.
-// For add-pieces, open its DataSet with [Service.NewDataSetContext] and call
-// WaitForCommit with StatusURL. A batched submission can include other uploads'
-// pieces. Applications that need a durable CID-to-piece-ID mapping must retain
-// their original request order.
+// registered it before the attempt ended. To resume create-and-add, call
+// [Service.NewProviderContext] with the original ProviderID. For add-pieces,
+// call [Service.NewDataSetContext] with the original DataSet. Pass
+// [WithCommitNonce] to the wait method to retain batch verification.
+//
+// If the submission response was lost, check the returned error or
+// [FailedAttempt.Err] for a [CommitRecoveryError]. For SDK-signed requests,
+// call [warmstorage.Service.FindAddedPiecesByNonce] with the original payer,
+// nonce and the length of the entire PieceCIDs slice, including other uploads
+// in the same batch. For caller-supplied ExtraData, use this mapping only if
+// you can verify that the nonce was signed exclusively for this request.
+// Verify the target data set before pairing IDs with CIDs by index. For
+// creation, check the payer, provider and ClientDataSetID.
+// Cancellation or Close before the batch starts submitting can leave no
+// snapshot. Neither a missing snapshot nor an absent record makes a retry safe.
 //
 // For service termination, persist the [TerminateServiceSubmission] returned by
 // SubmitTerminateService or carried by [TerminateServiceError], along with the
@@ -356,9 +363,10 @@
 // [pdp.HTTPError]. Pull waits for that delay itself. To resume after a
 // restart, persist the piece CIDs, their source URLs, and ExtraData, then
 // resend the original request unchanged: SubmitPull reports progress, and
-// Pull waits. SubmitPull returns failed statuses without an error; Pull
-// returns an error matching [pdp.ErrPullFailed] unless every requested piece
-// completes. New ExtraData starts a separate pull, and a failed pull stays
+// Pull waits. SubmitPull returns a valid failed status without an error.
+// Pull requires every requested piece to complete. For terminal responses
+// missing pieces, both methods follow [pdp.Client.PullPieces].
+// New ExtraData starts a separate pull, and a failed pull stays
 // failed until retried with new ExtraData. Providers keep pull records for a
 // limited time, so commit soon after every piece completes; the same ExtraData
 // authorizes the commit. A pull through ProviderContext does not create a data

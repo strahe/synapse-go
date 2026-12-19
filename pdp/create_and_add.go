@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"path"
-	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -57,29 +56,9 @@ func (c *Client) CreateDataSetAndAddPieces(
 		})
 	}
 
-	resp, _, err := c.postJSON(ctx, "pdp/data-sets/create-and-add", wire,
-		http.StatusCreated, http.StatusOK, http.StatusAccepted)
+	tx, statusURL, err := c.postCommit(ctx, "pdp/data-sets/create-and-add", wire)
 	if err != nil {
 		return nil, err
-	}
-	loc := resp.Header.Get("Location")
-	hashHex := lastPathSegment(loc)
-	if loc == "" || hashHex == "" {
-		return nil, fmt.Errorf("%w: missing transaction status location", ErrLocationHeader)
-	}
-	if !strings.HasPrefix(hashHex, "0x") {
-		hashHex = "0x" + hashHex
-	}
-	if !common.IsHexHash(hashHex) {
-		return nil, fmt.Errorf("%w: invalid transaction hash in Location", ErrLocationHeader)
-	}
-	tx := common.HexToHash(hashHex)
-	if tx == (common.Hash{}) {
-		return nil, fmt.Errorf("%w: zero transaction hash in Location", ErrLocationHeader)
-	}
-	statusURL, err := c.resolveStatusURL(loc)
-	if err != nil {
-		return nil, fmt.Errorf("pdp.CreateDataSetAndAddPieces: resolve status URL: %w", err)
 	}
 	return &CreateDataSetResult{TxHash: tx, StatusURL: statusURL}, nil
 }
@@ -159,14 +138,8 @@ func (c *Client) WaitForCreateDataSetAndAddPieces(
 		if err != nil {
 			return status.Add, err
 		}
-		if status.Add != nil {
-			disposition, err := classifyAddPiecesStatus("pdp.WaitForCreateDataSetAndAddPieces", status.Add)
-			if err != nil {
-				return status.Add, err
-			}
-			if disposition == transactionConfirmed {
-				return status.Add, nil
-			}
+		if status.Add != nil && status.Add.PiecesAdded {
+			return status.Add, nil
 		}
 		select {
 		case <-ctx.Done():

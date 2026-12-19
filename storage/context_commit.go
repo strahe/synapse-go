@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -35,18 +36,18 @@ type commitStatusConfig struct {
 	pieceCount int
 }
 
-// WithCommitNonce supplies the add-pieces nonce and the piece count of the
-// original submission: [CommitSubmission.Nonce] and the length of its
-// PieceCIDs. A provider result that confirms a different number of pieces
-// returns an error matching [pdp.ErrInvalidStatus]. When the context has an
-// [FWSSDataSetReader] and a payer, the record the contract keeps for that nonce
-// also confirms the submission when the provider reports a failure or cannot be
-// queried. The record holds only the data set and the next piece ID, so it
-// cannot tell the submission apart from another one signed with the same
-// nonce, and any count other than the original yields shifted piece IDs; only
-// a count above the recorded next piece ID returns an error matching
-// [ErrDataSetCorrelationConflict]. The arguments are validated even when the
-// context cannot read the record.
+// WithCommitNonce supplies [CommitSubmission.Nonce] and the length of the
+// original submission's PieceCIDs. A provider result that confirms a different
+// number of pieces returns an error matching [pdp.ErrInvalidStatus]. With an
+// [FWSSDataSetReader] and a payer, a batch of two or more pieces needs a matching
+// on-chain record even when the provider reports success. The record can also
+// confirm a submission when provider status is unavailable or reports failure.
+//
+// The record stores only the data set and the next piece ID. Reusing a nonce
+// makes submissions indistinguishable. An incorrect count can shift the IDs
+// recovered from the record. A count above the next piece ID or a conflicting
+// batch assignment returns an error matching [ErrDataSetCorrelationConflict].
+// The arguments are validated even when the context cannot read the record.
 func WithCommitNonce(nonce types.BigInt, pieceCount int) CommitStatusOption {
 	nonce = copyBigInt(nonce)
 	return func(cfg *commitStatusConfig) {
@@ -92,6 +93,7 @@ func resumeChainCheck(op, statusURL string, opts []CommitStatusOption) (check co
 type commitRequest struct {
 	CommitRequest
 	clientDataSetID *types.BigInt
+	onSubmitting    func(CommitSubmission)
 }
 
 func createAndAddCommitRequest(req CreateAndAddRequest) commitRequest {
@@ -148,8 +150,7 @@ func (c *ProviderContext) GetCreateAndAddStatus(
 // and [pdp.ErrInvalidStatusURL]. An origin mismatch also matches
 // [pdp.ErrStatusURLOrigin]. ClientDataSetID must be the value used for the
 // original submission; zero is valid only when that original value was zero.
-// When [WithCommitNonce] takes effect, provider status errors do not end the
-// wait; set a deadline on ctx.
+// Set a deadline on ctx. See [WithCommitNonce] for on-chain confirmation.
 func (c *ProviderContext) WaitForCreateAndAdd(
 	ctx context.Context,
 	statusURL string,
@@ -222,8 +223,8 @@ func (c *DataSetContext) GetCommitStatus(ctx context.Context, statusURL string, 
 // WaitForCommit waits for an add-pieces status URL to confirm or reject. A
 // caller-supplied invalid status URL returns an error matching
 // [ErrInvalidArgument] and [pdp.ErrInvalidStatusURL]. An origin mismatch also
-// matches [pdp.ErrStatusURLOrigin]. When [WithCommitNonce] takes effect,
-// provider status errors do not end the wait; set a deadline on ctx.
+// matches [pdp.ErrStatusURLOrigin]. Set a deadline on ctx.
+// See [WithCommitNonce] for on-chain confirmation.
 func (c *DataSetContext) WaitForCommit(ctx context.Context, statusURL string, opts ...CommitStatusOption) (*CommitResult, error) {
 	if c == nil || c.core == nil {
 		return nil, fmt.Errorf("storage.DataSetContext.WaitForCommit: %w: nil context", ErrInvalidArgument)
@@ -318,28 +319,34 @@ func (c *contextCore) submitCommit(
 	}
 	if ref != nil {
 		submission.Kind = CommitKindAddPieces
-		dataSet := copyDataSetRef(*ref)
-		submission.DataSet = &dataSet
-
+		submission.DataSet = copyDataSetRefPtr(ref)
+	} else {
+		submission.Kind = CommitKindCreateAndAdd
+		submission.ClientDataSetID = copyBigIntPtr(clientDataSetID)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if req.onSubmitting != nil {
+		req.onSubmitting(copyCommitSubmission(submission))
+	}
+	if ref != nil {
 		added, err := c.client.AddPieces(ctx, ref.dataSetID, pieces, extraData)
 		if err != nil {
-			return nil, fmt.Errorf("%s: add pieces: %w", op, err)
+			return nil, commitSubmissionError(submission, fmt.Errorf("%s: add pieces: %w", op, err))
 		}
 		if added == nil {
-			return nil, errors.New(op + ": add pieces returned nil result")
+			return nil, newCommitRecoveryError(submission, errors.New(op+": add pieces returned nil result"))
 		}
 		submission.TransactionID = added.TxHash.Hex()
 		submission.StatusURL = added.StatusURL
 	} else {
-		submission.Kind = CommitKindCreateAndAdd
-		submission.ClientDataSetID = copyBigIntPtr(clientDataSetID)
-
 		created, err := c.client.CreateDataSetAndAddPieces(ctx, c.recordKeeper, pieces, extraData)
 		if err != nil {
-			return nil, fmt.Errorf("%s: create and add pieces: %w", op, err)
+			return nil, commitSubmissionError(submission, fmt.Errorf("%s: create and add pieces: %w", op, err))
 		}
 		if created == nil {
-			return nil, errors.New(op + ": create and add pieces returned nil result")
+			return nil, newCommitRecoveryError(submission, errors.New(op+": create and add pieces returned nil result"))
 		}
 		submission.TransactionID = created.TxHash.Hex()
 		submission.StatusURL = created.StatusURL
@@ -347,7 +354,9 @@ func (c *contextCore) submitCommit(
 
 	validated, err := c.validateCommitSubmission(op, ref, submission)
 	if err != nil {
-		return nil, err
+		submission.TransactionID = ""
+		submission.StatusURL = ""
+		return nil, newCommitRecoveryError(submission, err)
 	}
 	if req.OnSubmitted != nil {
 		req.OnSubmitted(copyCommitSubmission(validated))
@@ -526,41 +535,19 @@ func (c *contextCore) getCommitStatus(
 	if err != nil {
 		return nil, err
 	}
-	if !ok {
-		return c.getValidatedCommitStatus(ctx, op, ref, statusURL, clientDataSetID)
-	}
-	if !c.canCheckCommitRecord() {
-		status, err := c.getValidatedCommitStatus(ctx, op, ref, statusURL, clientDataSetID)
+	if !ok || !c.canCheckCommitRecord() {
+		obs, err := c.getValidatedCommitStatus(ctx, op, ref, statusURL, clientDataSetID)
 		if err != nil {
 			return nil, err
 		}
-		return requireConfirmedPieceCount(op, status, check.pieceCount)
+		if !ok {
+			return obs.status, nil
+		}
+		return requireConfirmedPieceCount(op, obs.status, check.pieceCount)
 	}
 
-	status, _, statusErr := c.queryCommitStatus(ctx, op, ref, statusURL, clientDataSetID)
-	if statusErr != nil && (errors.Is(statusErr, ErrInvalidArgument) || ctx.Err() != nil) {
-		return nil, statusErr
-	}
-	round, err := commitRoundFromStatus(op, status, statusErr)
-	if err != nil {
-		return nil, err
-	}
-	// A provider success or pending status is returned as reported, so a single
-	// check reads the record only after a failure or a query error.
-	if round == commitSPConfirmed || round == commitSPPending {
-		return requireConfirmedPieceCount(op, status, check.pieceCount)
-	}
-	chain, recorded, conflict := c.checkCommitRecord(ctx, op, ref, clientDataSetID, check, nil)
-	switch decideCommitRound(round, chain) {
-	case commitActionReturnChain:
-		return commitStatusFromRecord(ref, recorded), nil
-	case commitActionConflict:
-		return nil, conflict
-	}
-	if statusErr != nil {
-		return nil, statusErr
-	}
-	return status, nil
+	state := commitReconciliation{check: check}
+	return c.readCommitRound(ctx, op, ref, statusURL, clientDataSetID, &state, false)
 }
 
 // canCheckCommitRecord reports whether this context can read the on-chain
@@ -585,6 +572,13 @@ func (c *contextCore) commitRoundTimeout(ctx context.Context) time.Duration {
 	return timeout
 }
 
+// A confirmed creation can precede the add status or survive an add query failure.
+type commitObservation struct {
+	status   *CommitStatus
+	creation *pdp.CreateDataSetStatus
+	reorged  bool
+}
+
 // queryCommitStatus reads the provider status once, including its retries,
 // within one round. expired reports a query that failed because the round ran
 // out of time while ctx was still live.
@@ -594,12 +588,12 @@ func (c *contextCore) queryCommitStatus(
 	ref *DataSetRef,
 	statusURL string,
 	clientDataSetID types.BigInt,
-) (status *CommitStatus, expired bool, err error) {
+) (obs commitObservation, expired bool, err error) {
 	roundCtx, cancel := context.WithTimeout(ctx, c.commitRoundTimeout(ctx))
 	defer cancel()
-	status, err = c.getValidatedCommitStatus(roundCtx, op, ref, statusURL, clientDataSetID)
+	obs, err = c.getValidatedCommitStatus(roundCtx, op, ref, statusURL, clientDataSetID)
 	expired = errors.Is(err, context.DeadlineExceeded) && roundCtx.Err() != nil && ctx.Err() == nil
-	return status, expired, err
+	return obs, expired, err
 }
 
 // commitRoundSP is one provider status reading in a wait that can confirm from
@@ -636,7 +630,7 @@ const (
 	commitActionReturnChain
 	commitActionReject
 	commitActionConflict
-	// commitActionStatusError ends the wait with the provider's status error.
+	// commitActionStatusError ends the wait with the last query error.
 	commitActionStatusError
 )
 
@@ -656,14 +650,10 @@ func commitRoundFromStatus(op string, status *CommitStatus, statusErr error) (co
 	}
 }
 
-// decideCommitRound decides the next step of a wait from one provider status
-// reading and the on-chain record. A provider success is returned as reported.
-// While the provider reports pending, the wait continues even when the record
-// matches, so the result keeps the provider's confirmed transaction hash. Once
-// the reader cannot read the record, a provider status error ends the wait as
-// it does without a reader.
+// A confirmed single piece needs no chain read. A batch needs a matching
+// record. Pending provider status keeps the wait open for the confirmed hash.
 func decideCommitRound(sp commitRoundSP, chain commitRoundChain) commitRoundAction {
-	if sp == commitSPConfirmed {
+	if sp == commitSPConfirmed && (chain == commitChainNotRead || chain == commitChainMatch) {
 		return commitActionReturnSP
 	}
 	switch chain {
@@ -684,32 +674,25 @@ func decideCommitRound(sp commitRoundSP, chain commitRoundChain) commitRoundActi
 	return commitActionWait
 }
 
-// checkCommitRecord reads the on-chain record kept for check.nonce within one
-// round. A matching record is returned as a result; a conflicting one comes
-// with the error to return. Read failures do not fail the wait and are logged
-// at debug level. verified names a create-and-add data set whose identity an
-// earlier round already checked, or is nil.
+// checkCommitRecord reads the nonce record and verifies the create target
+// when it differs from the last match.
 func (c *contextCore) checkCommitRecord(
 	ctx context.Context,
 	op string,
 	ref *DataSetRef,
 	clientDataSetID types.BigInt,
-	check commitChainCheck,
-	verified *types.BigInt,
-) (commitRoundChain, *CommitResult, error) {
+	state *commitReconciliation,
+) (commitRoundChain, *CommitStatus, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.commitRoundTimeout(ctx))
 	defer cancel()
+	check := state.check
 	added, err := c.dataSetReader.FindAddedPiecesByNonce(ctx, c.payer, check.nonce, check.pieceCount)
-	switch {
-	case errors.Is(err, warmstorage.ErrNotFound):
-		return commitChainNone, nil, nil
-	case errors.Is(err, warmstorage.ErrDataSetCorrelationConflict):
-		return commitChainConflict, nil, fmt.Errorf("%s: %w", op, err)
-	case err != nil:
-		return c.commitRecordReadFailed(op, err), nil, nil
-	case added == nil || len(added.PieceIDs) != check.pieceCount:
-		c.logCommitRecordUnavailable(op, errors.New("reader returned an incomplete record"))
-		return commitChainUnreadable, nil, nil
+	if err != nil {
+		return c.commitLookupError(op, err)
+	}
+	if added == nil || len(added.PieceIDs) != check.pieceCount {
+		err = errors.New("reader returned an incomplete record")
+		return c.commitRecordReadFailed(op, err), nil, err
 	}
 
 	if ref != nil {
@@ -722,29 +705,38 @@ func (c *contextCore) checkCommitRecord(
 				ref.DataSetID().String(),
 			)
 		}
-		return commitChainMatch, &CommitResult{
+		return commitChainMatch, &CommitStatus{
+			Kind:          CommitKindAddPieces,
+			State:         CommitStateConfirmed,
 			TransactionID: check.transactionID,
-			DataSet:       copyDataSetRef(*ref),
+			DataSet:       copyDataSetRefPtr(ref),
 			PieceIDs:      copyBigInts(added.PieceIDs),
 		}, nil
 	}
 
 	var mismatch string
-	if verified == nil || !verified.Equal(added.DataSetID) {
+	if state.matched == nil || !state.matched.DataSet.DataSetID().Equal(added.DataSetID) {
+		// Cancellation during verification must not return a superseded record.
+		state.matched = nil
 		info, err := c.dataSetReader.GetDataSet(ctx, added.DataSetID)
 		if err != nil || info == nil {
 			if err == nil {
 				err = errors.New("reader returned no data-set record")
 			}
-			return c.commitRecordReadFailed(op, err), nil, nil
+			return c.commitRecordReadFailed(op, err), nil, err
 		}
 		mismatch = c.dataSetIdentityMismatch(info, clientDataSetID)
 		if mismatch == "" && !info.DataSetID.Equal(added.DataSetID) {
 			mismatch = fmt.Sprintf("record dataSetID %s does not match nonce record %s", info.DataSetID.String(), added.DataSetID.String())
 		}
-		if mismatch != "" && !c.commitRecordRepeats(ctx, check, added.DataSetID, info) {
-			c.logCommitRecordUnavailable(op, fmt.Errorf("unconfirmed data-set mismatch: %s", mismatch))
-			return commitChainUnreadable, nil, nil
+		if mismatch != "" {
+			repeated, err := c.commitRecordRepeats(ctx, check, added, info)
+			if err != nil {
+				return c.commitLookupError(op, err)
+			}
+			if !repeated {
+				return commitChainNone, nil, nil
+			}
 		}
 	}
 	dataSet, err := NewDataSetRef(c.provider.ID, added.DataSetID, clientDataSetID)
@@ -754,11 +746,12 @@ func (c *contextCore) checkCommitRecord(
 	if mismatch != "" {
 		return commitChainConflict, nil, fmt.Errorf("%s: %w: %s", op, ErrDataSetCorrelationConflict, mismatch)
 	}
-	return commitChainMatch, &CommitResult{
+	return commitChainMatch, &CommitStatus{
+		Kind:          CommitKindCreateAndAdd,
+		State:         CommitStateConfirmed,
 		TransactionID: check.transactionID,
-		DataSet:       dataSet,
+		DataSet:       &dataSet,
 		PieceIDs:      copyBigInts(added.PieceIDs),
-		IsNewDataSet:  true,
 	}, nil
 }
 
@@ -769,25 +762,41 @@ func (c *contextCore) checkCommitRecord(
 func (c *contextCore) commitRecordRepeats(
 	ctx context.Context,
 	check commitChainCheck,
-	dataSetID types.BigInt,
+	record *warmstorage.AddedPieces,
 	first *warmstorage.DataSetInfo,
-) bool {
+) (bool, error) {
 	added, err := c.dataSetReader.FindAddedPiecesByNonce(ctx, c.payer, check.nonce, check.pieceCount)
-	if err != nil || added == nil || !added.DataSetID.Equal(dataSetID) {
-		return false
+	if err != nil || added == nil || !added.DataSetID.Equal(record.DataSetID) ||
+		!slices.EqualFunc(added.PieceIDs, record.PieceIDs, types.BigInt.Equal) {
+		return false, err
 	}
-	current, err := c.dataSetReader.GetDataSet(ctx, dataSetID)
-	return err == nil && sameRecoveryCorrelation(first, current)
+	current, err := c.dataSetReader.GetDataSet(ctx, record.DataSetID)
+	return err == nil && sameRecoveryCorrelation(first, current), err
+}
+
+func (c *contextCore) commitLookupError(op string, err error) (commitRoundChain, *CommitStatus, error) {
+	switch {
+	case errors.Is(err, warmstorage.ErrNotFound):
+		return commitChainNone, nil, nil
+	case errors.Is(err, ErrDataSetCorrelationConflict):
+		return commitChainConflict, nil, fmt.Errorf("%s: %w", op, err)
+	default:
+		return c.commitRecordReadFailed(op, err), nil, err
+	}
 }
 
 // commitRecordReadFailed logs a failed record read and classifies it: a closed
 // or uninitialized reader cannot read the record again.
 func (c *contextCore) commitRecordReadFailed(op string, err error) commitRoundChain {
 	c.logCommitRecordUnavailable(op, err)
-	if errors.Is(err, warmstorage.ErrClosed) || errors.Is(err, warmstorage.ErrUninitialized) {
+	if commitReaderUnavailable(err) {
 		return commitChainNoReader
 	}
 	return commitChainUnreadable
+}
+
+func commitReaderUnavailable(err error) bool {
+	return errors.Is(err, warmstorage.ErrClosed) || errors.Is(err, warmstorage.ErrUninitialized)
 }
 
 func (c *contextCore) logCommitRecordUnavailable(op string, err error) {
@@ -798,23 +807,14 @@ func (c *contextCore) logCommitRecordUnavailable(op string, err error) {
 		"providerId", c.provider.ID.String(), "error", err)
 }
 
-func commitStatusFromRecord(ref *DataSetRef, recorded *CommitResult) *CommitStatus {
-	kind := CommitKindCreateAndAdd
-	if ref != nil {
-		kind = CommitKindAddPieces
+func commitStatusKind(ref *DataSetRef) CommitKind {
+	if ref == nil {
+		return CommitKindCreateAndAdd
 	}
-	dataSet := copyDataSetRef(recorded.DataSet)
-	return &CommitStatus{
-		Kind:          kind,
-		State:         CommitStateConfirmed,
-		TransactionID: recorded.TransactionID,
-		DataSet:       &dataSet,
-		PieceIDs:      copyBigInts(recorded.PieceIDs),
-	}
+	return CommitKindAddPieces
 }
 
-// commitWaitStoppedError reports a wait that ended with its context after the
-// provider's last status query had failed.
+// commitWaitStoppedError retains the last query failure when a wait expires.
 type commitWaitStoppedError struct {
 	ctxErr     error
 	lastStatus error
@@ -835,38 +835,52 @@ func (c *contextCore) getValidatedCommitStatus(
 	ref *DataSetRef,
 	statusURL string,
 	clientDataSetID types.BigInt,
-) (*CommitStatus, error) {
+) (commitObservation, error) {
 	if ref != nil {
 		return c.getAddPiecesCommitStatus(ctx, op, *ref, statusURL)
 	}
 	return c.getCreateAndAddCommitStatus(ctx, op, statusURL, clientDataSetID)
 }
 
+type confirmedTargetMismatchError struct {
+	txHash common.Hash
+	count  int
+}
+
+func (*confirmedTargetMismatchError) Error() string {
+	return "confirmed dataSetID does not match context"
+}
+
+func (*confirmedTargetMismatchError) Unwrap() error { return pdp.ErrInvalidStatus }
+
 func (c *contextCore) getAddPiecesCommitStatus(
 	ctx context.Context,
 	op string,
 	ref DataSetRef,
 	statusURL string,
-) (*CommitStatus, error) {
+) (commitObservation, error) {
 	snapshot, err := c.client.GetAddPiecesStatus(ctx, statusURL)
 	rejected := errors.Is(err, pdp.ErrTxRejected)
 	if err != nil && !rejected {
-		return nil, wrapRecoveryStatusError(op, "get add-pieces status", err)
+		return commitObservation{}, wrapRecoveryStatusError(op, "get add-pieces status", err)
 	}
 	if snapshot == nil {
-		return nil, invalidCommitStatusf(op, "nil add-pieces status")
-	}
-	if !snapshot.DataSetID.Equal(ref.DataSetID()) {
-		return nil, invalidCommitStatusf(op, "dataSetID does not match context")
+		return commitObservation{}, invalidCommitStatusf(op, "nil add-pieces status")
 	}
 	if snapshot.TxHash == (common.Hash{}) {
-		return nil, invalidCommitStatusf(op, "zero transactionID")
-	}
-	if err := validateLegacyAddPiecesBatch(op, &ref, c.legacyPieceStorageIDLimit, snapshot.PieceCount); err != nil {
-		return nil, err
+		return commitObservation{}, invalidCommitStatusf(op, "zero transactionID")
 	}
 	if !rejected && snapshot.PiecesAdded && (snapshot.PieceCount <= 0 || snapshot.PieceCount != len(snapshot.ConfirmedPieceIDs)) {
-		return nil, invalidCommitStatusf(op, "confirmed piece counts differ")
+		return commitObservation{}, invalidCommitStatusf(op, "confirmed piece counts differ")
+	}
+	if exceedsLegacyBatchLimit(&ref, c.legacyPieceStorageIDLimit, snapshot.PieceCount) {
+		return commitObservation{}, fmt.Errorf("%s: %w: %w: got %d, max %d", op, pdp.ErrInvalidStatus, pdp.ErrTooManyPieces, snapshot.PieceCount, pdp.MaxLegacyAddPiecesBatchSize)
+	}
+	if !snapshot.DataSetID.Equal(ref.DataSetID()) {
+		if !rejected && snapshot.PiecesAdded && !snapshot.DataSetID.IsZero() {
+			return commitObservation{}, fmt.Errorf("%s: %w", op, &confirmedTargetMismatchError{snapshot.TxHash, snapshot.PieceCount})
+		}
+		return commitObservation{}, invalidCommitStatusf(op, "dataSetID does not match context")
 	}
 
 	state := CommitStatePending
@@ -885,7 +899,7 @@ func (c *contextCore) getAddPiecesCommitStatus(
 	if state == CommitStateConfirmed {
 		status.PieceIDs = copyBigInts(snapshot.ConfirmedPieceIDs)
 	}
-	return status, nil
+	return commitObservation{status: status, reorged: snapshot.TxStatus == "reorged"}, nil
 }
 
 func (c *contextCore) getCreateAndAddCommitStatus(
@@ -893,36 +907,44 @@ func (c *contextCore) getCreateAndAddCommitStatus(
 	op string,
 	statusURL string,
 	clientDataSetID types.BigInt,
-) (*CommitStatus, error) {
+) (commitObservation, error) {
 	snapshot, err := c.client.GetCreateDataSetAndAddPiecesStatus(ctx, statusURL)
+	var obs commitObservation
+	if snapshot != nil && snapshot.Create != nil {
+		create := snapshot.Create
+		if create.TxStatus == "confirmed" && create.OK != nil && *create.OK &&
+			create.DataSetCreated && create.DataSetID != nil && !create.DataSetID.IsZero() {
+			obs.creation = create
+		}
+	}
 	rejected := errors.Is(err, pdp.ErrTxRejected)
 	if err != nil && !rejected {
-		return nil, wrapRecoveryStatusError(op, "get create-and-add status", err)
+		return obs, wrapRecoveryStatusError(op, "get create-and-add status", err)
 	}
 	if snapshot == nil || snapshot.Create == nil {
-		return nil, invalidCommitStatusf(op, "nil create status")
+		return commitObservation{}, invalidCommitStatusf(op, "nil create status")
 	}
 	if snapshot.Create.CreateMessageHash == (common.Hash{}) {
-		return nil, invalidCommitStatusf(op, "zero transactionID")
+		return commitObservation{}, invalidCommitStatusf(op, "zero transactionID")
 	}
 
 	confirmedHash := snapshot.Create.ConfirmedTxHash
 	if snapshot.Add != nil {
 		if snapshot.Add.TxHash != snapshot.Create.CreateMessageHash {
-			return nil, invalidCommitStatusf(op, "create and add transactionIDs differ")
+			return commitObservation{}, invalidCommitStatusf(op, "create and add transactionIDs differ")
 		}
 		if snapshot.Create.DataSetID == nil || !snapshot.Add.DataSetID.Equal(*snapshot.Create.DataSetID) {
-			return nil, invalidCommitStatusf(op, "create and add dataSetIds differ")
+			return commitObservation{}, invalidCommitStatusf(op, "create and add dataSetIds differ")
 		}
 		if confirmedHash != (common.Hash{}) && snapshot.Add.ConfirmedTxHash != (common.Hash{}) && confirmedHash != snapshot.Add.ConfirmedTxHash {
-			return nil, invalidCommitStatusf(op, "create and add confirmed transactionIDs differ")
+			return commitObservation{}, invalidCommitStatusf(op, "create and add confirmed transactionIDs differ")
 		}
 		if snapshot.Add.ConfirmedTxHash != (common.Hash{}) {
 			confirmedHash = snapshot.Add.ConfirmedTxHash
 		}
 		if !rejected && snapshot.Add.PiecesAdded &&
 			(snapshot.Add.PieceCount <= 0 || snapshot.Add.PieceCount != len(snapshot.Add.ConfirmedPieceIDs)) {
-			return nil, invalidCommitStatusf(op, "confirmed piece counts differ")
+			return commitObservation{}, invalidCommitStatusf(op, "confirmed piece counts differ")
 		}
 	}
 
@@ -945,12 +967,14 @@ func (c *contextCore) getCreateAndAddCommitStatus(
 			clientDataSetID,
 		)
 		if err != nil {
-			return nil, invalidCommitStatusf(op, "invalid confirmed data-set identity")
+			return commitObservation{}, invalidCommitStatusf(op, "invalid confirmed data-set identity")
 		}
 		status.DataSet = &dataSet
 		status.PieceIDs = copyBigInts(snapshot.Add.ConfirmedPieceIDs)
 	}
-	return status, nil
+	obs.status = status
+	obs.reorged = snapshot.Create.TxStatus == "reorged" || (snapshot.Add != nil && snapshot.Add.TxStatus == "reorged")
+	return obs, nil
 }
 
 func (c *contextCore) waitForCommit(
@@ -992,7 +1016,11 @@ func (c *contextCore) waitForValidatedCommit(
 	if check == nil || !c.canCheckCommitRecord() {
 		return c.pollProviderCommit(ctx, op, ref, statusURL, clientDataSetID)
 	}
-	return c.reconcileCommit(ctx, op, ref, statusURL, clientDataSetID, *check)
+	status, err := c.reconcileCommit(ctx, op, ref, statusURL, clientDataSetID, *check)
+	if err != nil {
+		return nil, err
+	}
+	return commitResultFromStatus(op, status)
 }
 
 // pollProviderCommit waits on provider status alone.
@@ -1004,10 +1032,11 @@ func (c *contextCore) pollProviderCommit(
 	clientDataSetID types.BigInt,
 ) (*CommitResult, error) {
 	for {
-		status, err := c.getValidatedCommitStatus(ctx, op, ref, statusURL, clientDataSetID)
+		obs, err := c.getValidatedCommitStatus(ctx, op, ref, statusURL, clientDataSetID)
 		if err != nil {
 			return nil, err
 		}
+		status := obs.status
 		switch status.State {
 		case CommitStateConfirmed:
 			return commitResultFromStatus(op, status)
@@ -1025,11 +1054,174 @@ func (c *contextCore) pollProviderCommit(
 	}
 }
 
-// reconcileCommit waits on provider status and falls back to the on-chain
-// record wherever the provider cannot report success. Provider status errors
-// do not end the wait while the reader can read the record; only ctx does. The
-// record is read again in every round the provider does not report success, so
-// a record that has since disappeared is not returned.
+// A batch keeps its target and piece IDs until a reorg, even if the
+// provider withdraws its confirmation.
+type commitReconciliation struct {
+	check       commitChainCheck
+	dataSetID   *types.BigInt
+	pieceIDs    []types.BigInt
+	confirmed   *CommitStatus
+	matched     *CommitStatus
+	providerErr error
+	recordErr   error
+}
+
+func (s *commitReconciliation) observeBatch(op string, obs commitObservation) error {
+	if obs.reorged {
+		s.dataSetID, s.pieceIDs = nil, nil
+		s.confirmed, s.matched = nil, nil
+		return nil
+	}
+	if status := obs.status; status != nil && status.State == CommitStateConfirmed {
+		if !s.matchesAssignment(status) {
+			return fmt.Errorf("%s: %w: provider changed the confirmed batch", op, ErrDataSetCorrelationConflict)
+		}
+		s.dataSetID = &status.DataSet.dataSetID
+		s.pieceIDs = status.PieceIDs
+		s.confirmed = status
+		return nil
+	}
+	if obs.status != nil {
+		s.confirmed = nil
+	}
+
+	create := obs.creation
+	if create == nil || create.CreateMessageHash.Hex() != s.check.transactionID {
+		return nil
+	}
+	if s.dataSetID != nil && !s.dataSetID.Equal(*create.DataSetID) {
+		return fmt.Errorf("%s: %w: provider changed the created data set", op, ErrDataSetCorrelationConflict)
+	}
+	s.dataSetID = copyBigIntPtr(create.DataSetID)
+	if s.matched != nil && !s.matchesAssignment(s.matched) {
+		s.matched = nil
+	}
+	if s.confirmed != nil && create.ConfirmedTxHash != (common.Hash{}) &&
+		create.ConfirmedTxHash.Hex() != s.confirmed.ConfirmedTransactionID {
+		s.confirmed = nil
+	}
+	return nil
+}
+
+func (s *commitReconciliation) matchesAssignment(status *CommitStatus) bool {
+	return (s.dataSetID == nil || s.dataSetID.Equal(status.DataSet.dataSetID)) &&
+		(s.pieceIDs == nil || slices.EqualFunc(s.pieceIDs, status.PieceIDs, types.BigInt.Equal))
+}
+
+func (s *commitReconciliation) observeRecord(op string, chain commitRoundChain, record *CommitStatus) error {
+	if chain != commitChainMatch {
+		if s.check.pieceCount > 1 || chain == commitChainNone {
+			s.matched = nil
+		}
+		return nil
+	}
+	if !s.matchesAssignment(record) {
+		return fmt.Errorf("%s: %w: provider batch differs from add-pieces record", op, ErrDataSetCorrelationConflict)
+	}
+	s.matched = record
+	return nil
+}
+
+func (c *contextCore) readCommitRound(
+	ctx context.Context,
+	op string,
+	ref *DataSetRef,
+	statusURL string,
+	clientDataSetID types.BigInt,
+	state *commitReconciliation,
+	wait bool,
+) (*CommitStatus, error) {
+	obs, expired, statusErr := c.queryCommitStatus(ctx, op, ref, statusURL, clientDataSetID)
+	batch := state.check.pieceCount > 1
+	if statusErr != nil {
+		if !wait && ctx.Err() != nil {
+			return nil, errors.Join(ctx.Err(), statusErr)
+		}
+		if mismatch, ok := errors.AsType[*confirmedTargetMismatchError](statusErr); ok && batch &&
+			mismatch.count == state.check.pieceCount && mismatch.txHash.Hex() == state.check.transactionID {
+			chain, _, err := c.checkCommitRecord(ctx, op, ref, clientDataSetID, state)
+			if chain == commitChainMatch {
+				err = ErrDataSetCorrelationConflict
+			}
+			return nil, errors.Join(statusErr, err)
+		}
+		if errors.Is(statusErr, ErrInvalidArgument) || errors.Is(statusErr, pdp.ErrTooManyPieces) ||
+			(batch && errors.Is(statusErr, pdp.ErrInvalidStatus)) {
+			return nil, statusErr
+		}
+	}
+	status := obs.status
+	sp, err := commitRoundFromStatus(op, status, statusErr)
+	if err != nil {
+		return nil, err
+	}
+	if sp == commitSPConfirmed {
+		if _, err := requireConfirmedPieceCount(op, status, state.check.pieceCount); err != nil {
+			return nil, err
+		}
+	}
+	if !wait && sp == commitSPPending {
+		return status, nil
+	}
+	if batch {
+		if err := state.observeBatch(op, obs); err != nil {
+			return nil, errors.Join(err, statusErr)
+		}
+	}
+	if wait && statusErr != nil && ctx.Err() != nil {
+		return state.stopped(ctx)
+	}
+	if !expired || state.providerErr == nil {
+		state.providerErr = statusErr
+	}
+	chain := commitChainNotRead
+	var readErr error
+	if batch || sp != commitSPConfirmed {
+		var record *CommitStatus
+		chain, record, readErr = c.checkCommitRecord(ctx, op, ref, clientDataSetID, state)
+		if wait && sp != commitSPRejected && chain == commitChainUnreadable &&
+			ctx.Err() != nil && isContextError(readErr) {
+			return state.stopped(ctx)
+		}
+		if err := state.observeRecord(op, chain, record); err != nil {
+			return nil, err
+		}
+	}
+	if batch && sp != commitSPRejected && chain != commitChainConflict {
+		if state.recordErr == nil || !errors.Is(readErr, context.DeadlineExceeded) {
+			state.recordErr = readErr
+		}
+		if readErr != nil && (chain == commitChainNoReader || !wait) {
+			return nil, errors.Join(state.providerErr, fmt.Errorf("%s: read commit record: %w", op, readErr))
+		}
+	}
+	if state.confirmed != nil && sp == commitSPQueryError {
+		status, sp = state.confirmed, commitSPConfirmed
+	}
+	switch decideCommitRound(sp, chain) {
+	case commitActionConflict:
+		return nil, readErr
+	case commitActionReturnSP:
+		return status, nil
+	case commitActionReturnChain:
+		return state.matched, nil
+	case commitActionReject:
+		return status, nil
+	case commitActionStatusError:
+		if state.matched != nil {
+			return state.matched, nil
+		}
+		return nil, state.providerErr
+	}
+	if !wait && statusErr != nil {
+		return nil, statusErr
+	}
+	return &CommitStatus{
+		Kind: commitStatusKind(ref), State: CommitStatePending,
+		TransactionID: state.check.transactionID, DataSet: copyDataSetRefPtr(ref),
+	}, nil
+}
+
 func (c *contextCore) reconcileCommit(
 	ctx context.Context,
 	op string,
@@ -1037,75 +1229,34 @@ func (c *contextCore) reconcileCommit(
 	statusURL string,
 	clientDataSetID types.BigInt,
 	check commitChainCheck,
-) (*CommitResult, error) {
-	// matched is the result of the latest readable chain check.
-	var matched *CommitResult
-	var verified *types.BigInt
-	// lastStatusErr is the error of the latest provider query. A query that
-	// runs out of round time keeps an earlier provider error, which says more
-	// about the provider than the round timeout does.
-	var lastStatusErr error
+) (*CommitStatus, error) {
+	state := commitReconciliation{check: check}
 	for {
-		status, expired, statusErr := c.queryCommitStatus(ctx, op, ref, statusURL, clientDataSetID)
-		if statusErr != nil && errors.Is(statusErr, ErrInvalidArgument) {
-			return nil, statusErr
-		}
-		if statusErr != nil && ctx.Err() != nil {
-			return stoppedCommitWait(ctx, matched, lastStatusErr)
-		}
-		round, err := commitRoundFromStatus(op, status, statusErr)
+		status, err := c.readCommitRound(ctx, op, ref, statusURL, clientDataSetID, &state, true)
 		if err != nil {
 			return nil, err
 		}
-		if !expired || lastStatusErr == nil {
-			lastStatusErr = statusErr
-		}
-
-		chain := commitChainNotRead
-		if round != commitSPConfirmed {
-			var recorded *CommitResult
-			var conflict error
-			chain, recorded, conflict = c.checkCommitRecord(ctx, op, ref, clientDataSetID, check, verified)
-			switch chain {
-			case commitChainConflict:
-				return nil, conflict
-			case commitChainMatch:
-				matched = recorded
-				if ref == nil {
-					id := recorded.DataSet.DataSetID()
-					verified = &id
-				}
-			case commitChainNone:
-				matched = nil
-			}
-		}
-
-		switch decideCommitRound(round, chain) {
-		case commitActionReturnSP:
-			return commitResultFromStatus(op, status)
-		case commitActionReturnChain:
-			return copyCommitResult(*matched), nil
-		case commitActionReject:
+		switch status.State {
+		case CommitStateConfirmed:
+			return status, nil
+		case CommitStateRejected:
 			return nil, newCommitRejectedError(c.provider.ID, *status)
-		case commitActionStatusError:
-			if matched != nil {
-				return copyCommitResult(*matched), nil
-			}
-			return nil, lastStatusErr
 		}
 		select {
 		case <-ctx.Done():
-			return stoppedCommitWait(ctx, matched, lastStatusErr)
+			return state.stopped(ctx)
 		case <-time.After(commitPollInterval):
 		}
 	}
 }
 
-// stoppedCommitWait ends a wait whose context is done. A matching on-chain
-// record seen earlier is still returned as the outcome.
-func stoppedCommitWait(ctx context.Context, matched *CommitResult, lastStatusErr error) (*CommitResult, error) {
-	if matched != nil {
-		return copyCommitResult(*matched), nil
+func (s *commitReconciliation) stopped(ctx context.Context) (*CommitStatus, error) {
+	if s.matched != nil && s.confirmed == nil {
+		return s.matched, nil
+	}
+	lastStatusErr := s.providerErr
+	if s.recordErr != nil {
+		lastStatusErr = errors.Join(lastStatusErr, s.recordErr)
 	}
 	if lastStatusErr == nil {
 		return nil, ctx.Err()
@@ -1124,13 +1275,6 @@ func commitResultFromStatus(op string, status *CommitStatus) (*CommitResult, err
 		PieceIDs:               copyBigInts(status.PieceIDs),
 		IsNewDataSet:           status.Kind == CommitKindCreateAndAdd,
 	}, nil
-}
-
-func copyCommitResult(in CommitResult) *CommitResult {
-	out := in
-	out.DataSet = copyDataSetRef(in.DataSet)
-	out.PieceIDs = copyBigInts(in.PieceIDs)
-	return &out
 }
 
 // waitForSubmission waits for a submission this context made. sdkSigned
@@ -1162,13 +1306,13 @@ func (c *contextCore) waitForSubmission(
 	}
 	// validateCommitSubmission has already checked the status URL origin.
 	result, err := c.waitForValidatedCommit(ctx, op, ref, validated.StatusURL, clientDataSetID, check)
-	if err != nil {
-		return nil, err
+	if err == nil && len(result.PieceIDs) != len(validated.PieceCIDs) {
+		err = confirmedPieceCountError(op, len(result.PieceIDs), len(validated.PieceCIDs))
 	}
-	if len(result.PieceIDs) != len(validated.PieceCIDs) {
-		return nil, confirmedPieceCountError(op, len(result.PieceIDs), len(validated.PieceCIDs))
+	if err != nil && !errors.Is(err, pdp.ErrTxRejected) {
+		return nil, newCommitRecoveryError(validated, err)
 	}
-	return result, nil
+	return result, err
 }
 
 // requireConfirmedPieceCount returns status unless it confirms a number of

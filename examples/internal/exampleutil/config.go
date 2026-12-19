@@ -191,6 +191,23 @@ func PrintPrepare(w io.Writer, result *storage.PrepareResult) error {
 	return WriteKV(w, "needsFWSSApproval", result.Costs.NeedsFWSSMaxApproval)
 }
 
+// PrintUploadSummary reports completion against the originally requested copy count.
+func PrintUploadSummary(w io.Writer, result *storage.UploadResult, requestedCopies int) error {
+	if result == nil {
+		return errors.New("upload returned nil result")
+	}
+	if err := WriteKV(w, "pieceCID", result.PieceCID); err != nil {
+		return err
+	}
+	if err := WriteKV(w, "size", result.Size); err != nil {
+		return err
+	}
+	if err := WriteKV(w, "requestedCopies", requestedCopies); err != nil {
+		return err
+	}
+	return WriteKV(w, "complete", result.SuccessCount() >= requestedCopies)
+}
+
 // WriteTx writes the transaction hash from an executed SDK write.
 func WriteTx(w io.Writer, prefix string, result *types.WriteResult) error {
 	if result == nil {

@@ -10,10 +10,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ipfs/go-cid"
 
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/types"
+	"github.com/strahe/synapse-go/warmstorage"
 )
 
 func TestUploadBatcherCommitTimeoutRetainsRegisteredSubmission(t *testing.T) {
@@ -64,6 +66,73 @@ func TestUploadBatcherCommitTimeoutRetainsRegisteredSubmission(t *testing.T) {
 			t.Fatal("timeout diagnostics alias the caller's submission")
 		}
 	})
+}
+
+func TestUploadBatcherTerminalStatusAtDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		terminal error
+	}{
+		{"invalid status", pdp.ErrInvalidStatus},
+		{"closed reader", warmstorage.ErrClosed},
+		{"uninitialized reader", warmstorage.ErrUninitialized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				checkTerminalStatusAtDeadline(t, tc.terminal)
+			})
+		})
+	}
+}
+
+func checkTerminalStatusAtDeadline(t *testing.T, terminal error) {
+	t.Helper()
+	batcher := chainCheckUploadBatcher(t, WithoutUploadIdleWait(), WithUploadCommitTimeout(time.Second))
+	reader := &fakeFWSSDataSetReader{
+		addedFn: func(ctx context.Context, _ common.Address, _ types.BigInt, _ int) (*warmstorage.AddedPieces, error) {
+			<-ctx.Done()
+			time.Sleep(time.Second)
+			if errors.Is(terminal, pdp.ErrInvalidStatus) {
+				return nil, ctx.Err()
+			}
+			return nil, terminal
+		},
+	}
+	target := chainCheckDataSetContext(t, &fakePDPProviderClient{
+		addPiecesFn: func(context.Context, types.BigInt, []pdp.AddPieceInput, []byte) (*pdp.AddPiecesResult, error) {
+			return &pdp.AddPiecesResult{TxHash: common.HexToHash(chainCheckTx), StatusURL: chainCheckStatusURL()}, nil
+		},
+		getAddedFn: func(ctx context.Context, _ string) (*pdp.AddPiecesStatus, error) {
+			if !errors.Is(terminal, pdp.ErrInvalidStatus) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			status := confirmedAddStatus(common.HexToHash("0xbb"), 8, 9)
+			status.DataSetID = types.NewBigInt(43)
+			return status, nil
+		},
+	}, reader)
+	first := enqueueBatchTestPiece(t, batcher, target, batchTestPiece(t, "first"))
+	second := enqueueBatchTestPiece(t, batcher, target, batchTestPiece(t, "second"))
+	check := func(err error) {
+		t.Helper()
+		recovery, ok := errors.AsType[*CommitRecoveryError](err)
+		if !ok || !errors.Is(err, terminal) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("error=%v, want %v with the round deadline", err, terminal)
+		}
+		if _, timedOut := errors.AsType[*UploadCommitTimeoutError](err); timedOut {
+			t.Fatalf("terminal failure misclassified as a timeout: %v", err)
+		}
+		if sub := recovery.Submission(); sub == nil || sub.Nonce == nil || len(sub.PieceCIDs) != 2 {
+			t.Fatalf("submission=%+v, want the complete handle", sub)
+		}
+		*recovery = CommitRecoveryError{}
+	}
+	check(batcher.Flush(t.Context()))
+	for _, task := range []*uploadBatchTask{first, second} {
+		_, _, err := task.wait(t.Context(), nil)
+		check(err)
+	}
 }
 
 func TestUploadBatcherCommitDeadlineOutcomes(t *testing.T) {
@@ -263,6 +332,14 @@ func TestUploadBatcherRecoversCreateAfterConfirmationTimeout(t *testing.T) {
 			t.Fatal("create did not return a confirmation timeout")
 		}
 		first := commits.snapshot()[0]
+		_, extra, err := batcher.authorizePull(t.Context(), target, []PieceInput{batchTestPiece(t, "no-reader")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := decodeCreateAndAddIdentity("test", extra, identity.Payer, target.CDNEnabled())
+		if err != nil || !id.Equal(first.clientDataSetID) {
+			t.Fatalf("pull client data-set ID=%v err=%v, want %v", id, err, first.clientDataSetID)
+		}
 		ref := testCommitDataSetRefWithClientID(t, 1, 555, first.clientDataSetID)
 		lookups := 0
 		target.findDataSetFn = func(_ context.Context, id types.BigInt) (DataSetRef, bool, error) {
@@ -281,6 +358,50 @@ func TestUploadBatcherRecoversCreateAfterConfirmationTimeout(t *testing.T) {
 		got := commits.snapshot()
 		if err != nil || result == nil || !result.DataSet.Equal(ref) || len(got) != 2 || got[1].create || lookups == 0 {
 			t.Fatalf("recovery result=%+v error=%v commits=%+v lookups=%d", result, err, got, lookups)
+		}
+	})
+}
+
+func TestUploadBatcherSharedLookupCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		batcher := chainCheckUploadBatcher(t)
+		defer func() { _ = batcher.Close() }()
+		target := sharedBatchTestTarget(serviceTestIdentity(), 1)
+		commits := recordSharedBatchCommits(target)
+		first := enqueueBatchTestPiece(t, batcher, target, batchTestPiece(t, "create"))
+		if _, _, err := first.wait(t.Context(), nil); err != nil {
+			t.Fatal(err)
+		}
+		reader := *target
+		reader.findDataSetFn = func(ctx context.Context, _ types.BigInt) (DataSetRef, bool, error) {
+			<-ctx.Done()
+			return DataSetRef{}, false, ctx.Err()
+		}
+		lookup := enqueueBatchTestPiece(t, batcher, &reader, batchTestPiece(t, "lookup"))
+		synctest.Wait()
+		waiter := enqueueBatchTestPiece(t, batcher, target, batchTestPiece(t, "no-reader"))
+		ctx, cancel := context.WithCancel(t.Context())
+		pieces := []PieceInput{batchTestPiece(t, "pull")}
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := batcher.authorizePull(ctx, target, pieces)
+			done <- err
+		}()
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("pull authorization error=%v, want caller cancellation", err)
+		}
+		if err := batcher.Close(); err != nil {
+			t.Fatal(err)
+		}
+		for _, task := range []*uploadBatchTask{lookup, waiter} {
+			if _, _, err := task.wait(t.Context(), nil); !errors.Is(err, ErrClosed) {
+				t.Fatalf("wait error=%v, want ErrClosed", err)
+			}
+		}
+		if got := commits.snapshot(); len(got) != 1 {
+			t.Fatalf("commits=%+v, want only the original creation", got)
 		}
 	})
 }

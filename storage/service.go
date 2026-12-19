@@ -41,6 +41,7 @@ type storageContextOps interface {
 	pull(ctx context.Context, req PullRequest, failWhenQueueFull bool) (*PullResult, error)
 	submitCommit(context.Context, commitRequest) (*CommitSubmission, error)
 	waitForCommit(context.Context, CommitSubmission) (*CommitResult, error)
+	canCheckCommitRecord() bool
 }
 
 // StorageContext is a sealed immutable upload target implemented by
@@ -397,11 +398,9 @@ func (s *Service) Flush(ctx context.Context) error {
 // resolution, presign, Store, Pull, and validation. After acceptance, ctx
 // stops this caller's wait and later callbacks, but the batcher continues the
 // commit on its own lifecycle context. A context error therefore does not
-// prove that no transaction will be submitted. Without batching, ctx continues
-// to control the commit wait; when the upload context has an
-// [FWSSDataSetReader] and a payer, provider status errors do not end that wait
-// (see Submission recovery in the package docs), so give ctx a deadline. The
-// Service itself imposes no upload deadline.
+// prove that no transaction will be submitted. Without batching, ctx controls
+// the commit wait. Set a deadline because temporary status query failures can
+// prolong the wait. The Service itself imposes no upload deadline.
 // Its built-in 24-hour HTTP timeout affects only URL-based downloads; Upload,
 // Pull, and Commit use the StorageContext implementation's HTTP client.
 func (s *Service) Upload(ctx context.Context, r io.Reader, opts *UploadOptions) (*UploadResult, error) {

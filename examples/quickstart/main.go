@@ -250,16 +250,7 @@ func tryDownloadAndVerify(ctx context.Context, svc quickstartStorage, pieceCID c
 }
 
 func printUpload(stdout io.Writer, result *storage.UploadResult) error {
-	if result == nil {
-		return errors.New("upload returned nil result")
-	}
-	if err := exampleutil.WriteKV(stdout, "pieceCID", result.PieceCID); err != nil {
-		return err
-	}
-	if err := exampleutil.WriteKV(stdout, "size", result.Size); err != nil {
-		return err
-	}
-	if err := exampleutil.WriteKV(stdout, "complete", result.Complete); err != nil {
+	if err := exampleutil.PrintUploadSummary(stdout, result, quickstartCopies); err != nil {
 		return err
 	}
 	for i, copy := range result.Copies {

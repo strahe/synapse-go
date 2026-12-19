@@ -159,7 +159,7 @@ func runUpload(ctx context.Context, cfg uploadConfig, svc uploadStorage, stdout 
 	if callbackErr != nil {
 		return callbackErr
 	}
-	return printUpload(stdout, result)
+	return printUpload(stdout, result, cfg.Copies)
 }
 
 type uploadStorage interface {
@@ -184,20 +184,8 @@ func (w storageWorkflow) UploadToContexts(ctx context.Context, r io.Reader, cont
 	return w.svc.UploadToContexts(ctx, r, contexts, opts)
 }
 
-func printUpload(stdout io.Writer, result *storage.UploadResult) error {
-	if result == nil {
-		return errors.New("upload returned nil result")
-	}
-	if err := exampleutil.WriteKV(stdout, "pieceCID", result.PieceCID); err != nil {
-		return err
-	}
-	if err := exampleutil.WriteKV(stdout, "size", result.Size); err != nil {
-		return err
-	}
-	if err := exampleutil.WriteKV(stdout, "requestedCopies", result.RequestedCopies); err != nil {
-		return err
-	}
-	if err := exampleutil.WriteKV(stdout, "complete", result.Complete); err != nil {
+func printUpload(stdout io.Writer, result *storage.UploadResult, requestedCopies int) error {
+	if err := exampleutil.PrintUploadSummary(stdout, result, requestedCopies); err != nil {
 		return err
 	}
 	for i, copy := range result.Copies {

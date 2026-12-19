@@ -601,8 +601,8 @@ func TestGetAddPiecesStatus_BadJSON(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{invalid json`)
 	}))
 	_, err := c.GetAddPiecesStatus(context.Background(), c.BaseURL().String()+"status/"+testTxOne)
-	if err == nil {
-		t.Error("expected JSON decode error")
+	if !errors.Is(err, ErrInvalidStatus) {
+		t.Errorf("error=%v, want ErrInvalidStatus", err)
 	}
 }
 
@@ -617,7 +617,7 @@ func TestGetAddPiecesStatus_BadDataSetID(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `{"txHash":%q,"txStatus":"confirmed","dataSetId":%s,"pieceCount":1,"addMessageOk":true,"piecesAdded":true}`, testTxOne, tt.raw)
 			}))
 			_, err := c.GetAddPiecesStatus(context.Background(), c.BaseURL().String()+"status/"+testTxOne)
-			if err == nil || !strings.Contains(err.Error(), "bad dataSetId") {
+			if !errors.Is(err, ErrInvalidStatus) || !strings.Contains(err.Error(), "bad dataSetId") {
 				t.Fatalf("want bad dataSetId error, got %v", err)
 			}
 			if len(err.Error()) > 256 {
@@ -638,7 +638,7 @@ func TestGetAddPiecesStatus_BadConfirmedPieceID(t *testing.T) {
 				_, _ = fmt.Fprintf(w, `{"txHash":%q,"txStatus":"confirmed","dataSetId":5,"pieceCount":1,"addMessageOk":true,"piecesAdded":true,"confirmedPieceIds":[%s]}`, testTxOne, tt.raw)
 			}))
 			_, err := c.GetAddPiecesStatus(context.Background(), c.BaseURL().String()+"status/"+testTxOne)
-			if err == nil || !strings.Contains(err.Error(), "bad confirmedPieceId") {
+			if !errors.Is(err, ErrInvalidStatus) || !strings.Contains(err.Error(), "bad confirmedPieceId") {
 				t.Fatalf("want bad confirmedPieceId error, got %v", err)
 			}
 			if len(err.Error()) > 256 {
@@ -666,8 +666,8 @@ func TestGetDataSetCreationStatus_BadJSON(t *testing.T) {
 		_, _ = fmt.Fprint(w, `not json`)
 	}))
 	_, err := c.GetDataSetCreationStatus(context.Background(), c.BaseURL().String()+"status/"+testTxOne)
-	if err == nil {
-		t.Error("expected JSON decode error")
+	if !errors.Is(err, ErrInvalidStatus) {
+		t.Errorf("error=%v, want ErrInvalidStatus", err)
 	}
 }
 
@@ -677,7 +677,7 @@ func TestGetDataSetCreationStatus_BadDataSetID(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"createMessageHash":"0x0000000000000000000000000000000000000000000000000000000000000001","service":"svc","txStatus":"confirmed","dataSetCreated":true,"ok":true,"dataSetId":1.5}`)
 	}))
 	_, err := c.GetDataSetCreationStatus(context.Background(), c.BaseURL().String()+"status/"+testTxOne)
-	if err == nil || !strings.Contains(err.Error(), "bad dataSetId") {
+	if !errors.Is(err, ErrInvalidStatus) || !strings.Contains(err.Error(), "bad dataSetId") {
 		t.Errorf("want bad dataSetId error, got %v", err)
 	}
 }

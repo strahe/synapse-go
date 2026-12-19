@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -89,6 +91,11 @@ func invalidStatusf(op, format string, args ...any) error {
 	return fmt.Errorf("%s: %w: %s", op, ErrInvalidStatus, fmt.Sprintf(format, args...))
 }
 
+type statusDecodeError struct{ error }
+
+func (statusDecodeError) Is(target error) bool { return target == ErrInvalidStatus }
+func (e statusDecodeError) Unwrap() error      { return e.error }
+
 func classifyCreateDataSetStatus(op string, status *CreateDataSetStatus) (transactionStatus, error) {
 	if status == nil {
 		return transactionPending, invalidStatusf(op, "nil response")
@@ -171,6 +178,13 @@ func classifyAddPiecesStatus(op string, status *AddPiecesStatus) (transactionSta
 				len(status.ConfirmedPieceIDs),
 			)
 		}
+		want := status.ConfirmedPieceIDs[0].Big()
+		for i := 1; i < status.PieceCount; i++ {
+			want.Add(want, big.NewInt(1))
+			if want.Cmp(status.ConfirmedPieceIDs[i].Big()) != 0 {
+				return transactionPending, invalidStatusf(op, "nonconsecutive confirmedPieceIds at index %d", i)
+			}
+		}
 	}
 
 	switch status.TxStatus {
@@ -201,6 +215,39 @@ func classifyAddPiecesStatus(op string, status *AddPiecesStatus) (transactionSta
 	default:
 		return transactionPending, invalidStatusf(op, `unknown txStatus "%s"`, providerErrorText(status.TxStatus))
 	}
+}
+
+func (c *Client) postCommit(ctx context.Context, endpoint string, payload any) (common.Hash, string, error) {
+	req, err := c.newPostJSONRequest(ctx, endpoint, payload)
+	if err != nil {
+		return common.Hash{}, "", err
+	}
+	client := *c.httpClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, _, err := c.doWithClient(&client, req, http.StatusCreated, http.StatusOK, http.StatusAccepted)
+	if err != nil {
+		return common.Hash{}, "", err
+	}
+
+	ref, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil {
+		return common.Hash{}, "", fmt.Errorf("%w: %w", ErrLocationHeader, ErrInvalidStatusURL)
+	}
+	// A relative Location must supply its own hash, even if the base path ends in one.
+	switch path.Base(ref.Path) {
+	case ".", "..", "/":
+		return common.Hash{}, "", fmt.Errorf("%w: %w: missing transaction hash", ErrLocationHeader, ErrInvalidStatusURL)
+	}
+	u := req.URL.ResolveReference(ref)
+	if err := c.validateStatusURL(&url.URL{Scheme: u.Scheme, Host: u.Host}); err != nil {
+		return common.Hash{}, "", fmt.Errorf("%w: %w", ErrLocationHeader, err)
+	}
+	statusURL := u.String()
+	tx, err := StatusURLTransactionHash(statusURL)
+	if err != nil {
+		return common.Hash{}, "", fmt.Errorf("%w: %w", ErrLocationHeader, err)
+	}
+	return tx, statusURL, nil
 }
 
 func (c *Client) resolveStatusURL(ref string) (string, error) {

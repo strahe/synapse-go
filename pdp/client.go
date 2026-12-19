@@ -370,20 +370,28 @@ func (c *Client) doRetryableWithExecutor(
 // callers that need retry behavior must implement it at the business layer
 // with appropriate deduplication.
 func (c *Client) postJSON(ctx context.Context, path string, payload any, expect ...int) (*http.Response, []byte, error) {
+	req, err := c.newPostJSONRequest(ctx, path, payload)
+	if err != nil {
+		return nil, nil, err
+	}
+	return c.do(req, expect...)
+}
+
+func (c *Client) newPostJSONRequest(ctx context.Context, path string, payload any) (*http.Request, error) {
 	u, err := c.resolve(path)
 	if err != nil {
-		return nil, nil, fmt.Errorf("pdp: resolve %s: %w", path, err)
+		return nil, fmt.Errorf("pdp: resolve %s: %w", path, err)
 	}
 	buf, err := json.Marshal(payload)
 	if err != nil {
-		return nil, nil, fmt.Errorf("pdp: marshal %s: %w", path, err)
+		return nil, fmt.Errorf("pdp: marshal %s: %w", path, err)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(buf))
 	if err != nil {
-		return nil, nil, fmt.Errorf("pdp: build POST %s: %w", path, err)
+		return nil, fmt.Errorf("pdp: build POST %s: %w", path, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	return c.do(req, expect...)
+	return req, nil
 }
 
 // getJSON performs GET and decodes the JSON response into dst (may be nil

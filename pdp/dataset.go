@@ -110,7 +110,7 @@ func (c *Client) GetDataSetCreationStatus(ctx context.Context, statusURL string)
 	}
 	var raw rawCreateDataSetStatus
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("pdp.GetDataSetCreationStatus: decode: %w", boundedJSONError(err))
+		return nil, statusDecodeError{fmt.Errorf("%s: decode: %w", op, boundedJSONError(err))}
 	}
 	createMessageHash, err := parseRequiredStatusHash("pdp.GetDataSetCreationStatus", "createMessageHash", raw.CreateMessageHash)
 	if err != nil {
@@ -132,9 +132,9 @@ func (c *Client) GetDataSetCreationStatus(ctx context.Context, statusURL string)
 		OK:                raw.OK,
 	}
 	if raw.DataSetID != "" {
-		id, err := parseBigIntNumber("pdp.GetDataSetCreationStatus", "dataSetId", raw.DataSetID)
+		id, err := parseBigIntNumber(op, "dataSetId", raw.DataSetID)
 		if err != nil {
-			return nil, err
+			return nil, statusDecodeError{err}
 		}
 		out.DataSetID = &id
 	}
@@ -256,14 +256,19 @@ func (d *DataSet) UnmarshalJSON(data []byte) error {
 }
 
 // GetDataSet calls GET /pdp/data-sets/{dataSetId}.
+// A response for another data set returns an error matching [ErrInvalidStatus].
 func (c *Client) GetDataSet(ctx context.Context, dataSetID types.BigInt) (*DataSet, error) {
+	const op = "pdp.GetDataSet"
 	var raw rawDataSet
 	if err := c.getJSON(ctx, path.Join("pdp/data-sets", dataSetID.String()), &raw); err != nil {
 		return nil, err
 	}
-	out, err := dataSetFromRaw("pdp.GetDataSet", raw)
+	out, err := dataSetFromRaw(op, raw)
 	if err != nil {
 		return nil, err
+	}
+	if !out.ID.Equal(dataSetID) {
+		return nil, invalidStatusf(op, "response ID %s does not match requested ID %s", out.ID, dataSetID)
 	}
 	return &out, nil
 }

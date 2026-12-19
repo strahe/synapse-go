@@ -53,9 +53,9 @@ type uploadBatcherConfig struct {
 // ignored.
 type UploadBatcherOption func(*uploadBatcherConfig)
 
-// WithUploadIdleWait sets how long a batch waits without a new piece before it
-// is submitted. The wait starts once no other upload to the same target is in
-// progress; zero submits as soon as that is true.
+// WithUploadIdleWait sets how long a batch waits without a new piece.
+// The wait starts once all transfers with the same target and access to
+// commit records have ended. Zero submits as soon as that is true.
 func WithUploadIdleWait(wait time.Duration) UploadBatcherOption {
 	return func(cfg *uploadBatcherConfig) {
 		cfg.idleWait = wait
@@ -102,9 +102,7 @@ func WithUploadCommitTimeout(timeout time.Duration) UploadBatcherOption {
 }
 
 // WithoutUploadCommitTimeout lets confirmations wait until completion or Close.
-// When the upload context has an [FWSSDataSetReader] and a payer, provider
-// status errors do not end these waits (see Submission recovery in the package
-// docs).
+// See Submission recovery in the package documentation for confirmation rules.
 func WithoutUploadCommitTimeout() UploadBatcherOption {
 	return func(cfg *uploadBatcherConfig) { cfg.commitTimeoutEnabled = false }
 }
@@ -154,13 +152,13 @@ type UploadBatcher struct {
 	nextBinding     uint64
 	reservations    map[uint64]chan struct{}
 	boundContexts   map[uint64]context.CancelCauseFunc
-	windows         map[string]*uploadBatchWindow
+	windows         map[uploadWindowKey]*uploadBatchWindow
 	flights         map[uint64]*uploadBatchFlight
 	failedFlights   map[uint64]*uploadBatchFailure
 	flushes         map[uint64]*uploadBatchFlush
 	datasetGates    map[string]*uploadBatchDataSetGate
 	newTargets      map[string]*uploadBatchNewTarget
-	transfers       map[string]int
+	transfers       map[uploadWindowKey]int
 	submissionSlots chan struct{}
 }
 
@@ -220,8 +218,13 @@ type uploadBatchDataSetGate struct {
 	refs int
 }
 
+type uploadWindowKey struct {
+	target      string
+	checkRecord bool
+}
+
 type uploadBatchWindow struct {
-	key             string
+	key             uploadWindowKey
 	target          StorageContext
 	ref             *DataSetRef
 	slots           []*uploadBatchSlot
@@ -263,7 +266,8 @@ type uploadBatchFlight struct {
 	slots               []*uploadBatchSlot
 	done                chan struct{}
 	err                 error
-	submissionPublished bool // guarded by batcher.mu
+	submitting          *CommitSubmission // guarded by batcher.mu until the provider handle is registered
+	submissionPublished bool              // guarded by batcher.mu
 }
 
 // uploadBatchFailure is the Flush-visible remainder of a finished error.
@@ -291,19 +295,18 @@ type uploadReservation struct {
 	transfers []*uploadBatchTransfer
 }
 
-// uploadBatchTransfer marks a Store or Pull that may still join a target's
-// window. While any transfer for a target is open, that window's idle wait
-// does not start.
+// uploadBatchTransfer marks a Store or Pull that may still join a window
+// and delays its idle wait until the last compatible transfer ends.
 type uploadBatchTransfer struct {
 	batcher *UploadBatcher
-	key     string
+	key     uploadWindowKey
 	ended   bool // guarded by batcher.mu
 }
 
-// NewUploadBatcher creates an independent batching coordinator. By default, a
-// batch is submitted three seconds after its last new piece once no other
-// upload to the same target is in progress, with no maximum batch formation
-// wait, and up to four batches may be signed and submitted concurrently.
+// NewUploadBatcher creates an independent batching coordinator. By default,
+// batches have a three-second idle wait (see [WithUploadIdleWait]) and no
+// maximum formation time. Up to four batches can be signed and submitted
+// concurrently.
 // Each successful provider submission has a five-minute confirmation limit;
 // [WithUploadCommitTimeout] changes it and [WithoutUploadCommitTimeout] disables
 // it. [UploadCommitTimeoutError] retains the submission for continued confirmation.
@@ -362,13 +365,13 @@ func NewUploadBatcher(opts UploadBatcherOptions, options ...UploadBatcherOption)
 		cancel:          cancel,
 		reservations:    make(map[uint64]chan struct{}),
 		boundContexts:   make(map[uint64]context.CancelCauseFunc),
-		windows:         make(map[string]*uploadBatchWindow),
+		windows:         make(map[uploadWindowKey]*uploadBatchWindow),
 		flights:         make(map[uint64]*uploadBatchFlight),
 		failedFlights:   make(map[uint64]*uploadBatchFailure),
 		flushes:         make(map[uint64]*uploadBatchFlush),
 		datasetGates:    make(map[string]*uploadBatchDataSetGate),
 		newTargets:      make(map[string]*uploadBatchNewTarget),
-		transfers:       make(map[string]int),
+		transfers:       make(map[uploadWindowKey]int),
 		submissionSlots: make(chan struct{}, cfg.maxConcurrentSubmissions),
 	}, nil
 }
@@ -419,7 +422,7 @@ func (r *uploadReservation) beginTransfer(target StorageContext) (*uploadBatchTr
 	if r == nil || r.batcher == nil {
 		return nil, fmt.Errorf("%s: %w: nil reservation", op, ErrInvalidArgument)
 	}
-	key, _, err := uploadBatchTargetKey(target)
+	key, _, err := uploadBatchWindowKey(target)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
@@ -435,7 +438,7 @@ func (r *uploadReservation) beginTransfer(target StorageContext) (*uploadBatchTr
 	return b.beginTransferLocked(r, key), nil
 }
 
-func (b *UploadBatcher) beginTransferLocked(r *uploadReservation, key string) *uploadBatchTransfer {
+func (b *UploadBatcher) beginTransferLocked(r *uploadReservation, key uploadWindowKey) *uploadBatchTransfer {
 	transfer := &uploadBatchTransfer{batcher: b, key: key}
 	b.transfers[key]++
 	r.transfers = append(r.transfers, transfer)
@@ -457,9 +460,8 @@ func (t *uploadBatchTransfer) end() {
 	b.launchFlights([]*uploadBatchFlight{flight})
 }
 
-// endTransferLocked ends transfer. With reschedule, the last transfer for a
-// target restarts that window's idle wait, or submits it when the idle wait is
-// zero.
+// With reschedule, the last transfer for a window key restarts the idle
+// wait or submits the window when the wait is zero.
 func (b *UploadBatcher) endTransferLocked(transfer *uploadBatchTransfer, reschedule bool) *uploadBatchFlight {
 	if transfer == nil || transfer.ended {
 		return nil
@@ -514,6 +516,9 @@ func (b *UploadBatcher) bindContext(parent context.Context) (context.Context, fu
 // terminal error is left unchanged so callers can match it after cancellation,
 // and a commit wait that ended with ctx keeps its last provider status error.
 func uploadBatchContextError(ctx context.Context, fallback error) error {
+	if _, ok := errors.AsType[*CommitRecoveryError](fallback); ok {
+		return fallback
+	}
 	if errors.Is(fallback, ErrClosed) {
 		return ErrClosed
 	}
@@ -622,7 +627,7 @@ func (b *UploadBatcher) enqueue(ctx context.Context, reservation uint64, target 
 	if _, err := validateCommitPieces(op, []PieceInput{piece}); err != nil {
 		return nil, err
 	}
-	key, ref, err := uploadBatchTargetKey(target)
+	key, ref, err := uploadBatchWindowKey(target)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
@@ -639,7 +644,7 @@ func (b *UploadBatcher) enqueue(ctx context.Context, reservation uint64, target 
 	}
 	var sizeClientDataSetID *types.BigInt
 	if ref == nil {
-		state, stateErr := b.newTargetLocked(key)
+		state, stateErr := b.newTargetLocked(key.target)
 		if stateErr != nil {
 			b.mu.Unlock()
 			return nil, fmt.Errorf("%s: %w", op, stateErr)
@@ -748,6 +753,18 @@ func (b *UploadBatcher) validateCandidate(target StorageContext, ref *DataSetRef
 		return err
 	}
 	return validateAddPiecesMessageSize("storage.UploadBatcher", pieceCIDs, extraData)
+}
+
+func (c *ProviderContext) canCheckCommitRecord() bool { return c.core.canCheckCommitRecord() }
+
+func (c *DataSetContext) canCheckCommitRecord() bool { return c.core.canCheckCommitRecord() }
+
+func uploadBatchWindowKey(target StorageContext) (uploadWindowKey, *DataSetRef, error) {
+	key, ref, err := uploadBatchTargetKey(target)
+	if err != nil {
+		return uploadWindowKey{}, nil, err
+	}
+	return uploadWindowKey{target: key, checkRecord: target.canCheckCommitRecord()}, ref, nil
 }
 
 func uploadBatchTargetKey(target StorageContext) (string, *DataSetRef, error) {
@@ -862,7 +879,7 @@ func (b *UploadBatcher) sealWindowLocked(window *uploadBatchWindow) *uploadBatch
 	flight := &uploadBatchFlight{
 		seq:            b.nextBatch,
 		minReservation: window.slots[0].reservation,
-		key:            window.key,
+		key:            window.key.target,
 		target:         window.target,
 		ref:            copyDataSetRefPtr(window.ref),
 		slots:          append([]*uploadBatchSlot(nil), window.slots...),
@@ -991,6 +1008,13 @@ func (b *UploadBatcher) commitFlight(flight *uploadBatchFlight, pieces []PieceIn
 				OnSubmitted: registerSubmission,
 			},
 			clientDataSetID: copyBigIntPtr(clientDataSetID),
+			onSubmitting: func(attempt CommitSubmission) {
+				b.mu.Lock()
+				defer b.mu.Unlock()
+				if !b.closed {
+					flight.submitting = &attempt
+				}
+			},
 		})
 	}
 	if submission != nil {
@@ -1024,11 +1048,13 @@ func (b *UploadBatcher) commitFlight(flight *uploadBatchFlight, pieces []PieceIn
 	}
 	result, err := target.waitForCommit(waitCtx, *registeredSubmission)
 	if isContextError(err) && waitCtx.Err() == context.DeadlineExceeded && b.ctx.Err() == nil {
-		timeout := &UploadCommitTimeoutError{Submission: copyCommitSubmission(*registeredSubmission)}
+		var lastStatus error
 		if stopped, ok := errors.AsType[*commitWaitStoppedError](err); ok {
-			timeout.LastStatusError = stopped.lastStatus
+			lastStatus = stopped.lastStatus
+		} else if errors.Is(err, pdp.ErrInvalidStatus) || errors.Is(err, ErrDataSetCorrelationConflict) || commitReaderUnavailable(err) {
+			return nil, err
 		}
-		err = timeout
+		err = &UploadCommitTimeoutError{Submission: copyCommitSubmission(*registeredSubmission), LastStatusError: lastStatus}
 	}
 	err = uploadBatchContextError(b.ctx, err)
 	if err == nil {
@@ -1048,6 +1074,7 @@ func (b *UploadBatcher) commitFlight(flight *uploadBatchFlight, pieces []PieceIn
 // plan without ref makes a create=true caller the only creator, which must call
 // finishSharedCreate.
 func (b *UploadBatcher) resolveSharedDataSet(ctx context.Context, key string, unbound uploadBatchUnboundTarget, create bool) (uploadBatchSharedPlan, error) {
+	canLookup := unbound.canCheckCommitRecord()
 	for {
 		b.mu.Lock()
 		if b.closed {
@@ -1061,7 +1088,7 @@ func (b *UploadBatcher) resolveSharedDataSet(ctx context.Context, key string, un
 		}
 		idle := state.phase == uploadBatchNewTargetIdle
 		switch {
-		case state.ref != nil && state.refVisible:
+		case idle && state.ref != nil && (state.refVisible || !canLookup):
 			ref := copyDataSetRef(*state.ref)
 			b.mu.Unlock()
 			target, err := unbound.forDataSet(ref)
@@ -1076,7 +1103,7 @@ func (b *UploadBatcher) resolveSharedDataSet(ctx context.Context, key string, un
 			if err := b.waitSharedDataSetVisible(ctx, state, unbound, ref); err != nil {
 				return uploadBatchSharedPlan{}, err
 			}
-		case idle && state.needsLookup:
+		case idle && state.needsLookup && canLookup:
 			state.phase = uploadBatchNewTargetLookingUp
 			clientDataSetID := copyBigInt(state.clientDataSetID)
 			b.mu.Unlock()
@@ -1119,9 +1146,6 @@ func (b *UploadBatcher) waitSharedDataSetVisible(ctx context.Context, state *upl
 				state.ref = &found
 				state.refVisible = true
 			})
-			return nil
-		case errors.Is(err, ErrUninitialized):
-			b.finishSharedLookup(state, func() { state.refVisible = true })
 			return nil
 		case err != nil && ctx.Err() != nil:
 			b.finishSharedLookup(state, func() {})
@@ -1170,8 +1194,7 @@ func (b *UploadBatcher) lookupSharedDataSet(ctx context.Context, state *uploadBa
 			state.ref = &ref
 			state.refVisible = true
 			state.needsLookup = false
-		case err == nil, errors.Is(err, ErrUninitialized):
-			// Without a chain reader, keep the ID so at most one create can succeed.
+		case err == nil:
 			state.needsLookup = false
 		case errors.Is(err, ErrDataSetCorrelationConflict):
 			state.clientDataSetID = replacementID
@@ -1200,8 +1223,8 @@ func (b *UploadBatcher) markSharedCreateSubmitted(state *uploadBatchNewTarget) {
 	}
 }
 
-// finishSharedCreate records the outcome of the creating batch. Any failure may
-// have reached the chain, so the next attempt looks the data set up first.
+// finishSharedCreate records the outcome of the creating batch. After a
+// failure, the next caller with a reader checks for the data set on chain.
 func (b *UploadBatcher) finishSharedCreate(state *uploadBatchNewTarget, clientDataSetID, providerID types.BigInt, result *CommitResult, err error) error {
 	if err == nil && (!result.DataSet.valid() ||
 		!result.DataSet.ProviderID().Equal(providerID) ||
@@ -1333,6 +1356,7 @@ func (b *UploadBatcher) publishSubmission(flight *uploadBatchFlight, pieces []Pi
 	if b.closed || flight.submissionPublished {
 		return nil
 	}
+	flight.submitting = nil
 	flight.submissionPublished = true
 	for _, slot := range flight.slots {
 		if slot.done {
@@ -1366,6 +1390,20 @@ func (b *UploadBatcher) observeSlot(slot *uploadBatchSlot) {
 	delete(b.failedFlights, flight.seq)
 }
 
+func copyUploadBatchError(err error) error {
+	switch e := err.(type) { //nolint:errorlint // Copy only the outer error to preserve wrappers and their causes.
+	case *UploadCommitTimeoutError:
+		out := *e
+		out.Submission = copyCommitSubmission(e.Submission)
+		return &out
+	case *CommitRecoveryError:
+		out := *e
+		return &out
+	default:
+		return err
+	}
+}
+
 // wait returns the commit outcome and the submission the batch published. The
 // submission is set once its validated handle is registered, even if the wait
 // then fails. Nil means the handle was unknown when this waiter returned.
@@ -1382,7 +1420,7 @@ func (task *uploadBatchTask) wait(ctx context.Context, onSubmitted func(string))
 		if task.batcher != nil {
 			task.batcher.observeSlot(task.slot)
 		}
-		return result, submission, err
+		return result, submission, copyUploadBatchError(err)
 	}
 	handleEvent := func(event uploadBatchEvent, allowCallback bool) (*CommitResult, error, bool) {
 		if event.final {
@@ -1396,40 +1434,37 @@ func (task *uploadBatchTask) wait(ctx context.Context, onSubmitted func(string))
 		}
 		return nil, nil, false
 	}
-	drainEvents := func(allowCallback bool) (*CommitResult, error, bool) {
+	stopped := func(cause error) (*CommitResult, *CommitSubmission, error) {
+		var attempt *CommitSubmission
+		if task.batcher != nil {
+			task.batcher.mu.Lock()
+			if flight := task.slot.flight; flight != nil {
+				attempt = flight.submitting
+			}
+			task.batcher.mu.Unlock()
+		}
+		// Publication and clearing the attempt share the same lock. Drain any
+		// registered handle or terminal result before using the earlier snapshot.
 		for {
 			select {
 			case event := <-task.slot.events:
-				if result, err, final := handleEvent(event, allowCallback); final {
-					return result, err, true
+				if result, err, final := handleEvent(event, false); final {
+					return observeFinal(result, err)
 				}
 			default:
-				return nil, nil, false
+				if submission == nil && attempt != nil {
+					cause = newCommitRecoveryError(*attempt, cause)
+				}
+				return nil, submission, cause
 			}
 		}
 	}
 	for {
-		allowCallback := ctx.Err() == nil && (task.batcher == nil || task.batcher.ctx.Err() == nil)
-		if result, err, final := drainEvents(allowCallback); final {
-			return observeFinal(result, err)
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, submission, uploadBatchContextError(ctx, err)
-		}
-		if task.batcher != nil && task.batcher.ctx.Err() != nil {
-			return nil, submission, ErrClosed
-		}
 		select {
 		case <-ctx.Done():
-			if result, err, final := drainEvents(false); final {
-				return observeFinal(result, err)
-			}
-			return nil, submission, uploadBatchContextError(ctx, ctx.Err())
+			return stopped(uploadBatchContextError(ctx, ctx.Err()))
 		case <-batcherDone:
-			if result, err, final := drainEvents(false); final {
-				return observeFinal(result, err)
-			}
-			return nil, submission, ErrClosed
+			return stopped(ErrClosed)
 		case event := <-task.slot.events:
 			allowCallback := ctx.Err() == nil && (task.batcher == nil || task.batcher.ctx.Err() == nil)
 			if result, err, final := handleEvent(event, allowCallback); final {
@@ -1563,7 +1598,11 @@ func (b *UploadBatcher) Flush(ctx context.Context) error {
 		if left != right {
 			return left < right
 		}
-		return windows[i].key < windows[j].key
+		leftKey, rightKey := windows[i].key, windows[j].key
+		if leftKey.target != rightKey.target {
+			return leftKey.target < rightKey.target
+		}
+		return !leftKey.checkRecord && rightKey.checkRecord
 	})
 	for _, window := range windows {
 		launches = append(launches, b.sealWindowLocked(window))
@@ -1585,7 +1624,7 @@ func (b *UploadBatcher) Flush(ctx context.Context) error {
 		select {
 		case <-flight.done:
 			if flight.err != nil {
-				joined = append(joined, flight.err)
+				joined = append(joined, copyUploadBatchError(flight.err))
 			}
 		case <-ctx.Done():
 			return ctx.Err()
@@ -1595,7 +1634,7 @@ func (b *UploadBatcher) Flush(ctx context.Context) error {
 	}
 	for _, failure := range failures {
 		if failure.err != nil {
-			joined = append(joined, failure.err)
+			joined = append(joined, copyUploadBatchError(failure.err))
 		}
 	}
 	b.mu.Lock()
@@ -1628,33 +1667,33 @@ func (b *UploadBatcher) Close() error {
 		boundContexts = append(boundContexts, cancel)
 		delete(b.boundContexts, id)
 	}
-	var slots []*uploadBatchSlot
+	closeSlot := func(slot *uploadBatchSlot, err error) {
+		if !slot.done {
+			slot.done = true
+			slot.events <- uploadBatchEvent{err: err, final: true}
+		}
+	}
 	for _, window := range b.windows {
 		if window.timer != nil {
 			window.timer.Stop()
 		}
 		for _, slot := range window.slots {
-			if !slot.done {
-				slot.done = true
-				slots = append(slots, slot)
-			}
+			closeSlot(slot, ErrClosed)
 		}
 	}
 	for _, flight := range b.flights {
+		err := ErrClosed
+		if flight.submitting != nil {
+			err = newCommitRecoveryError(*flight.submitting, err)
+		}
 		for _, slot := range flight.slots {
-			if !slot.done {
-				slot.done = true
-				slots = append(slots, slot)
-			}
+			closeSlot(slot, err)
 		}
 	}
-	b.windows = make(map[string]*uploadBatchWindow)
+	b.windows = make(map[uploadWindowKey]*uploadBatchWindow)
 	b.failedFlights = make(map[uint64]*uploadBatchFailure)
 	b.newTargets = make(map[string]*uploadBatchNewTarget)
-	b.transfers = make(map[string]int)
-	for _, slot := range slots {
-		slot.events <- uploadBatchEvent{err: ErrClosed, final: true}
-	}
+	b.transfers = make(map[uploadWindowKey]int)
 	b.mu.Unlock()
 	for _, cancel := range boundContexts {
 		cancel(ErrClosed)

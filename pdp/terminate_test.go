@@ -25,9 +25,9 @@ func TestGetTerminateServiceStatusEpochBounds(t *testing.T) {
 		want    types.Epoch
 		wantErr bool
 	}{
-		{name: "zero", raw: "0"},
-		{name: "negative zero", raw: "-0"},
-		{name: "quoted negative zero", raw: `"-0"`},
+		{name: "zero", raw: "0", wantErr: true},
+		{name: "negative zero", raw: "-0", wantErr: true},
+		{name: "quoted negative zero", raw: `"-0"`, wantErr: true},
 		{name: "maximum", raw: "18446744073709551615", want: types.Epoch(math.MaxUint64)},
 		{name: "overflow", raw: "18446744073709551616", wantErr: true},
 		{name: "negative", raw: "-1", wantErr: true},
@@ -42,8 +42,8 @@ func TestGetTerminateServiceStatusEpochBounds(t *testing.T) {
 			}))
 			got, err := c.GetTerminateServiceStatus(context.Background(), types.NewBigInt(7))
 			if tt.wantErr {
-				if err == nil {
-					t.Fatal("expected invalid epoch error")
+				if got != nil || !errors.Is(err, ErrInvalidStatus) {
+					t.Fatalf("status=%+v err=%v, want ErrInvalidStatus", got, err)
 				}
 				if len(err.Error()) > 256 {
 					t.Fatalf("error contains %d bytes for an invalid epoch", len(err.Error()))
