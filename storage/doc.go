@@ -287,10 +287,27 @@
 // Pass the returned DataSetRef to [ProviderContext.ForDataSet] to obtain a
 // DataSetContext. Waiting does not require an FWSS reader.
 //
+// OnSubmitted runs after the provider accepts the create request and returns a
+// transaction handle, and before confirmation waiting starts. Errors raised
+// before that point mean the create was not submitted and OnSubmitted does not
+// run: invalid arguments or signing failures, and every error from the create
+// HTTP request itself. That request carries only the signed authorization; the
+// provider records or broadcasts the transaction, and the SDK derives the
+// transaction hash from the CreateDataSetResult returned by the provider rather
+// than from a broadcast it performs itself. A create response matching
+// [pdp.ErrLocationHeader] is therefore a pre-submission error too: the provider
+// answered with a success status but no usable Location header, so no
+// transaction is identified and no handle can be persisted. Errors from the
+// wait inside CreateDataSet, or from a standalone WaitForDataSetCreated, happen
+// after OnSubmitted and may leave the outcome unknown; reconcile with
+// FindDataSetByClientDataSetID instead of submitting another create.
+//
 // [ProviderContext.CreateAndAdd] and [DataSetContext.Commit] are convenience
 // methods that submit once and wait for confirmation. Their OnSubmitted
 // callback receives an independent runtime [CommitSubmission] after the
-// provider handle is validated and before confirmation starts. For
+// provider handle is validated and before confirmation starts. Errors from
+// their submit step mean nothing was submitted and OnSubmitted does not run;
+// errors from the following wait may leave the outcome unknown. For
 // create-and-add, persist StatusURL and the original ClientDataSetID. For
 // add-pieces, persist StatusURL with the target DataSetRef.
 // For explicit recovery control, prefer SubmitCreateAndAdd followed by

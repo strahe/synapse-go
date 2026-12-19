@@ -279,6 +279,18 @@ upload reports these values in `FailedAttempt.Submission`. See the
 [storage package docs](https://pkg.go.dev/github.com/strahe/synapse-go/storage#hdr-Submission_recovery)
 for recovery when the provider response itself is lost.
 
+`CreateDataSet` and the `Submit*` methods run the callback passed in their
+options, if any, once the provider accepts the request and returns a
+transaction handle, before confirmation waiting starts. The provider records or
+broadcasts the transaction; the SDK does not submit it. Errors raised before
+that handle exists mean nothing was submitted and the callback does not run:
+invalid arguments, signing failures, and failure of the provider request
+itself, including a response matching `pdp.ErrLocationHeader` when the provider
+answers with a success status but no usable transaction location. Errors from
+the wait that follows happen after the callback and can leave the outcome
+unknown; reconcile with `FindDataSetByClientDataSetID` or the saved status URL
+instead of submitting again. `CreateAndAdd` and `Commit` behave the same way.
+
 ## Discovery And Lifecycle
 
 - `FindDataSets`: list data sets owned by your account or another payer.
