@@ -556,6 +556,42 @@ func (b *UploadBatcher) validateTarget(target StorageContext) error {
 	return nil
 }
 
+// Check a known shared target before transferring bytes. The commit path
+// waits for newly created data sets to become visible and replaces ended ones.
+func (b *UploadBatcher) checkSharedUpload(ctx context.Context, target StorageContext) error {
+	key, _, err := uploadBatchTargetKey(target)
+	if err != nil {
+		return err
+	}
+	var snapshot batchTargetSnapshot
+	b.mu.Lock()
+	state := b.newTargets[key]
+	if state == nil || (state.ref == nil && !state.needsLookup) {
+		b.mu.Unlock()
+		return nil
+	}
+	snapshot.captureLocked(state)
+	b.mu.Unlock()
+
+	unbound, ok := target.(uploadBatchUnboundTarget)
+	if !ok {
+		return fmt.Errorf("%w: unbound context cannot join a shared data set", ErrInvalidArgument)
+	}
+	ref, err := snapshot.resolve(ctx, unbound)
+	if snapshot.ref == nil && errors.Is(err, ErrUninitialized) {
+		// Failed creates can retry with their original client ID without a reader.
+		return nil
+	}
+	if err != nil || ref == nil {
+		return err
+	}
+	err = checkUploadDataSet(ctx, target.dataSetReader(), ref.dataSetID)
+	if _, ended := errors.AsType[*DataSetPDPPaymentTerminatedError](err); ended {
+		return nil
+	}
+	return err
+}
+
 func (b *UploadBatcher) newTargetLocked(key string) (*uploadBatchNewTarget, error) {
 	if state := b.newTargets[key]; state != nil {
 		return state, nil
@@ -694,7 +730,7 @@ func (b *UploadBatcher) validateCandidate(target StorageContext, ref *DataSetRef
 		if clientDataSetID == nil {
 			return fmt.Errorf("%w: missing client data-set ID", ErrInvalidArgument)
 		}
-		metadata, metadataErr := dataSetMetadataEntries(target.DataSetMetadata(), target.CDNEnabled())
+		metadata, metadataErr := metadataEntries(target.DataSetMetadata(), maxDataSetMetadataKeys)
 		if metadataErr != nil {
 			return metadataErr
 		}
@@ -930,7 +966,6 @@ func (b *UploadBatcher) commitFlight(flight *uploadBatchFlight, pieces []PieceIn
 		provider:                  target.GetProviderInfo(),
 		signer:                    b.signer,
 		dataSetMetadata:           target.DataSetMetadata(),
-		withCDN:                   target.CDNEnabled(),
 		legacyPieceStorageIDLimit: target.legacyPieceStorageLimit(),
 	}, ref, pieces, clientDataSetID)
 	if err == nil {
@@ -1416,7 +1451,6 @@ func (b *UploadBatcher) authorizePull(ctx context.Context, target StorageContext
 		provider:                  target.GetProviderInfo(),
 		signer:                    b.signer,
 		dataSetMetadata:           target.DataSetMetadata(),
-		withCDN:                   target.CDNEnabled(),
 		legacyPieceStorageIDLimit: target.legacyPieceStorageLimit(),
 	}
 	if ref, ok := target.DataSetRef(); ok {
@@ -1430,22 +1464,30 @@ func (b *UploadBatcher) authorizePull(ctx context.Context, target StorageContext
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", op, err)
 	}
-	plan, err := b.resolveSharedDataSet(ctx, key, target.(uploadBatchUnboundTarget), false)
-	if err != nil {
-		return nil, nil, fmt.Errorf("%s: %w", op, err)
-	}
-	if plan.ref != nil {
+	for {
+		plan, err := b.resolveSharedDataSet(ctx, key, target.(uploadBatchUnboundTarget), false)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%s: %w", op, err)
+		}
+		if plan.ref == nil {
+			extraData, _, err := presignCommitAuthorization(ctx, op, auth, nil, pieces, &plan.clientDataSetID)
+			if err != nil {
+				return nil, nil, err
+			}
+			return target, extraData, nil
+		}
+		if err := checkUploadDataSet(ctx, plan.target.dataSetReader(), plan.ref.dataSetID); err != nil {
+			if b.forgetTerminatedSharedDataSet(plan.state, *plan.ref, err) {
+				continue
+			}
+			return nil, nil, fmt.Errorf("%s: %w", op, err)
+		}
 		extraData, _, err := presignCommitAuthorization(ctx, op, auth, plan.ref, pieces, nil)
 		if err != nil {
 			return nil, nil, err
 		}
 		return plan.target, extraData, nil
 	}
-	extraData, _, err := presignCommitAuthorization(ctx, op, auth, nil, pieces, &plan.clientDataSetID)
-	if err != nil {
-		return nil, nil, err
-	}
-	return target, extraData, nil
 }
 
 // Flush waits for uploads started before this call to reach the batcher,

@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+
 	"github.com/strahe/synapse-go/costs"
 	"github.com/strahe/synapse-go/internal/integrationtest"
 	"github.com/strahe/synapse-go/types"
@@ -64,7 +66,13 @@ func TestIntegration_Costs(t *testing.T) {
 		{
 			CurrentDataSetLeafCount:        big.NewInt(1 << 20),
 			CurrentLifecycleReserveBalance: new(big.Int).Set(priceList.Lockups.LifecycleReserveTarget),
+			PendingOneTimePayments:         new(big.Int),
 			PDPEndEpoch:                    &activeEndEpoch,
+			Pricing: &costs.DataSetPricing{
+				StorageTermsID: new(common.Hash),
+				PaymentRate:    big.NewInt(1_389_000_000_000),
+				LockupPeriod:   priceList.Lockups.DefaultLockupPeriod,
+			},
 		},
 	}
 	multi, err := c.CalculateMultiContextCosts(ctx, client.Address(), pieceSizes, refs, nil)

@@ -211,12 +211,16 @@ func TestCalculateMultiContextCosts_AggregatesReservePerContextAndAccountDebtOnc
 		{
 			CurrentDataSetLeafCount:        new(big.Int),
 			CurrentLifecycleReserveBalance: bi(19),
+			PendingOneTimePayments:         bi(0),
 			PDPEndEpoch:                    &endEpoch,
+			Pricing:                        railPricing(0, DefaultLockupPeriod),
 		},
 		{
 			CurrentDataSetLeafCount:        new(big.Int),
 			CurrentLifecycleReserveBalance: bi(20),
+			PendingOneTimePayments:         bi(0),
 			PDPEndEpoch:                    &endEpoch,
+			Pricing:                        railPricing(0, DefaultLockupPeriod),
 		},
 	}
 	zeroBuffer := int64(0)

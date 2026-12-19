@@ -10,6 +10,20 @@ import (
 	"github.com/strahe/synapse-go/warmstorage"
 )
 
+type defaultTermsReader struct{}
+
+func (defaultTermsReader) GetDataSet(_ context.Context, id types.BigInt) (*warmstorage.DataSetInfo, error) {
+	return &warmstorage.DataSetInfo{DataSetID: id, StorageTermsID: new(common.Hash)}, nil
+}
+
+func (defaultTermsReader) FindDataSetByClientDataSetID(context.Context, common.Address, types.BigInt) (*warmstorage.DataSetInfo, error) {
+	return nil, warmstorage.ErrNotFound
+}
+
+func (defaultTermsReader) FindAddedPiecesByNonce(context.Context, common.Address, types.BigInt, int) (*warmstorage.AddedPieces, error) {
+	return nil, warmstorage.ErrNotFound
+}
+
 type fakeFWSSDataSetReader struct {
 	calls              int
 	gotID              types.BigInt
@@ -70,6 +84,7 @@ func TestValidateUploadContextsWritable_DoesNotMutateImmutableTarget(t *testing.
 	reader := &fakeFWSSDataSetReader{
 		info: &warmstorage.DataSetInfo{
 			DataSetID:       dataSetID,
+			StorageTermsID:  new(common.Hash),
 			ProviderID:      testProvider().ID,
 			ClientDataSetID: clientDataSetID,
 		},
@@ -78,7 +93,7 @@ func TestValidateUploadContextsWritable_DoesNotMutateImmutableTarget(t *testing.
 		testProvider(),
 		&fakePDPProviderClient{},
 		mustTestSigner(t),
-		testDataSetRef(dataSetID, clientDataSetID),
+		testDataSetRef(dataSetID, clientDataSetID), WithFWSSDataSetReader(reader),
 	)
 	if err != nil {
 		t.Fatalf("NewDataSetContext: %v", err)

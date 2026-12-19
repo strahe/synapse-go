@@ -221,16 +221,13 @@
 // Every size must be between chain.MinUploadSize and chain.MaxUploadSize. The
 // same plan applies to each context; piece count is derived from the list.
 // Existing contexts, and [ContextCostRef] values that carry only a data set
-// ID, are priced from on-chain state and require
-// [Options.DataSetLeafCountReader] and [Options.FWSSDataSetReader]. The root
-// client assembles the leaf count reader when the resolved contract topology
-// includes PDPVerifier. Services without either reader return
-// [ErrUninitialized] instead of estimating existing usage as zero. New
-// targets, refs with explicit state, and precomputed costs do not need them.
-// Reader results must be non-nil and non-negative; zero means known empty.
-// Read errors retain their original cause and unavailable datasets retain
-// [ErrDataSetUnavailable]. Invalid successful reader results return ordinary
-// errors, rather than caller argument or unavailable-dataset errors.
+// ID, are priced using the data set, leaf count and payment rail at a
+// common block. The root client supplies [Options.PaymentToken] and
+// [Options.RecordKeeper]. It supplies [Options.DataSetCostReader] when the
+// resolved PDPVerifier address is nonzero. New targets, refs with explicit
+// state and precomputed costs do not require this reader.
+// Existing uploads require known default USDFC terms and a reader on the
+// target context. See [WithFWSSDataSetReader].
 //
 // UploadToContexts does not select replacements. The first context stores the
 // reader; later contexts pull from it, waiting while a provider's pull queue is

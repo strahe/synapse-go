@@ -179,6 +179,7 @@ func mustDataSetContext(t *testing.T, client pdpProviderClient, ref DataSetRef, 
 func mustWritableDataSetContext(t *testing.T, client pdpProviderClient, ref DataSetRef, opts ...ContextOption) *DataSetContext {
 	t.Helper()
 	base := []ContextOption{
+		WithFWSSDataSetReader(defaultTermsReader{}),
 		WithPayer(testPayer()),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
@@ -895,6 +896,55 @@ func TestDataSetContextUploadRejectsEndedExistingDataSetBeforeStore(t *testing.T
 	}
 }
 
+func mustProviderPullAuthorization(t *testing.T, pieceCID cid.Cid) []byte {
+	t.Helper()
+	provider := mustWritableProviderContext(t, &fakePDPProviderClient{})
+	extraData, err := provider.PresignForCommit(t.Context(), []PieceInput{{PieceCID: pieceCID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return extraData
+}
+
+func checkProviderPullAuthorization(t *testing.T, pieceCID cid.Cid, extraData []byte, withCDN bool, wantErr error) {
+	t.Helper()
+	original := bytes.Clone(extraData)
+	pull := func(_ context.Context, req pdp.PullRequest) (*pdp.PullResult, error) {
+		if wantErr != nil || !bytes.Equal(req.ExtraData, original) {
+			t.Fatal("unexpected pull authorization sent to provider")
+		}
+		req.ExtraData[0] ^= 1
+		return completePullResult(req), nil
+	}
+	client := &fakePDPProviderClient{pullPiecesFn: pull, waitForPullFn: pull}
+	provider, err := newProviderContext(testProvider(), client, nil, WithRecordKeeper(testRecordKeeper()), WithCDN(withCDN))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := PullRequest{
+		Pieces:    []cid.Cid{pieceCID},
+		ExtraData: extraData,
+		From: func(cid.Cid) string {
+			if wantErr != nil {
+				t.Fatal("resolved source before validating authorization")
+			}
+			return "https://source.example.com/piece"
+		},
+	}
+	for name, call := range map[string]func(context.Context, PullRequest) (*PullResult, error){
+		"SubmitPull": provider.SubmitPull,
+		"Pull":       provider.Pull,
+	} {
+		result, err := call(t.Context(), req)
+		if !errors.Is(err, wantErr) || (result == nil) != (wantErr != nil) {
+			t.Fatalf("%s result=%v error=%v want error=%v", name, result, err, wantErr)
+		}
+		if !bytes.Equal(extraData, original) {
+			t.Fatalf("%s modified caller authorization", name)
+		}
+	}
+}
+
 func TestContextPullRoutesByConcreteType(t *testing.T) {
 	info := mustPieceInfo(t)
 	dataSetID := types.NewBigInt(42)
@@ -908,13 +958,14 @@ func TestContextPullRoutesByConcreteType(t *testing.T) {
 	request := PullRequest{
 		Pieces:    []cid.Cid{info.CIDv2},
 		From:      func(cid.Cid) string { return "https://source.example.com/piece" },
-		ExtraData: []byte{0x01},
+		ExtraData: mustProviderPullAuthorization(t, info.CIDv2),
 	}
 	providerCtx := mustProviderContext(t, client, WithRecordKeeper(testRecordKeeper()))
 	if _, err := providerCtx.Pull(context.Background(), request); err != nil {
 		t.Fatalf("ProviderContext.Pull: %v", err)
 	}
 	dataSetCtx := mustDataSetContext(t, client, testDataSetRef(dataSetID, types.NewBigInt(7)), WithRecordKeeper(testRecordKeeper()))
+	request.ExtraData = []byte{0x01}
 	if _, err := dataSetCtx.Pull(context.Background(), request); err != nil {
 		t.Fatalf("DataSetContext.Pull: %v", err)
 	}
@@ -976,7 +1027,6 @@ func TestContextSubmitPullSendsOneRequest(t *testing.T) {
 	info := mustPieceInfo(t)
 	dataSetID := types.NewBigInt(42)
 	const sourceURL = "https://source.example.com/piece"
-	extraData := []byte{0x01, 0x02}
 	var requests []pdp.PullRequest
 	client := &fakePDPProviderClient{
 		pullPiecesFn: func(_ context.Context, req pdp.PullRequest) (*pdp.PullResult, error) {
@@ -992,10 +1042,11 @@ func TestContextSubmitPullSendsOneRequest(t *testing.T) {
 	tests := []struct {
 		name          string
 		submit        func(context.Context, PullRequest) (*PullResult, error)
+		extraData     []byte
 		wantDataSetID *types.BigInt
 	}{
-		{name: "ProviderContext", submit: providerCtx.SubmitPull},
-		{name: "DataSetContext", submit: dataSetCtx.SubmitPull, wantDataSetID: &dataSetID},
+		{name: "ProviderContext", submit: providerCtx.SubmitPull, extraData: mustProviderPullAuthorization(t, info.CIDv2)},
+		{name: "DataSetContext", submit: dataSetCtx.SubmitPull, extraData: []byte{0x01, 0x02}, wantDataSetID: &dataSetID},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1004,7 +1055,7 @@ func TestContextSubmitPullSendsOneRequest(t *testing.T) {
 			res, err := tt.submit(context.Background(), PullRequest{
 				Pieces:    []cid.Cid{info.CIDv2},
 				From:      func(cid.Cid) string { return sourceURL },
-				ExtraData: extraData,
+				ExtraData: tt.extraData,
 				OnProgress: func(pieceCID cid.Cid, status PullStatus) {
 					if !pieceCID.Equals(info.CIDv2) {
 						t.Errorf("progress pieceCID=%s, want %s", pieceCID, info.CIDv2)
@@ -1023,7 +1074,7 @@ func TestContextSubmitPullSendsOneRequest(t *testing.T) {
 				tt.wantDataSetID != nil && (req.DataSetID == nil || !req.DataSetID.Equal(*tt.wantDataSetID)) {
 				t.Fatalf("DataSetID=%v, want %v", req.DataSetID, tt.wantDataSetID)
 			}
-			if req.RecordKeeper != testRecordKeeper() || !bytes.Equal(req.ExtraData, extraData) ||
+			if req.RecordKeeper != testRecordKeeper() || !bytes.Equal(req.ExtraData, tt.extraData) ||
 				len(req.Pieces) != 1 || !req.Pieces[0].PieceCID.Equals(info.CIDv2) || req.Pieces[0].SourceURL != sourceURL {
 				t.Fatalf("request=%+v", req)
 			}
@@ -1686,7 +1737,7 @@ func TestContextPresignAndPullRejectInvalidInputs(t *testing.T) {
 	_, err = c.Pull(context.Background(), PullRequest{
 		Pieces:    []cid.Cid{info.CIDv2},
 		From:      func(cid.Cid) string { return "" },
-		ExtraData: []byte{0x01},
+		ExtraData: mustProviderPullAuthorization(t, info.CIDv2),
 	})
 	if !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "empty source URL") {
 		t.Fatalf("empty source URL error=%v", err)
@@ -1727,7 +1778,7 @@ func TestContextRejectsPieceCIDsOutsideUploadBounds(t *testing.T) {
 			_, err = c.Pull(context.Background(), PullRequest{
 				Pieces:    []cid.Cid{tt.pieceCID},
 				From:      func(cid.Cid) string { return "https://source.example.com/piece" },
-				ExtraData: []byte{0x01},
+				ExtraData: mustProviderPullAuthorization(t, info.CIDv2),
 			})
 			if !errors.Is(err, ErrInvalidArgument) {
 				t.Fatalf("Pull error=%v, want ErrInvalidArgument", err)
@@ -1795,5 +1846,40 @@ func TestContextErrorWrappingRetainsCause(t *testing.T) {
 	})
 	if !errors.Is(err, boom) {
 		t.Fatalf("Commit error=%v want wrapped cause", err)
+	}
+}
+
+func TestAppendRequiresKnownDefaultTerms(t *testing.T) {
+	ref := testDataSetRef(types.NewBigInt(10), types.NewBigInt(42))
+	pieces := []PieceInput{{PieceCID: mustPieceInfo(t).CIDv2}}
+	for _, tc := range []struct {
+		name   string
+		reader FWSSDataSetReader
+		want   error
+	}{
+		{"no reader", nil, ErrUninitialized},
+		{"unknown terms", &fakeFWSSDataSetReader{info: &warmstorage.DataSetInfo{DataSetID: ref.DataSetID()}}, ErrUnsupportedStorageTerms},
+		{"other terms", &fakeFWSSDataSetReader{info: &warmstorage.DataSetInfo{DataSetID: ref.DataSetID(), StorageTermsID: &common.Hash{1}}}, ErrUnsupportedStorageTerms},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := mustWritableDataSetContext(t, &fakePDPProviderClient{}, ref, WithFWSSDataSetReader(tc.reader))
+			signed, err := target.PresignForCommit(t.Context(), pieces)
+			if err != nil {
+				t.Fatalf("offline presign: %v", err)
+			}
+			if _, err := target.SubmitCommit(t.Context(), CommitRequest{Pieces: pieces, ExtraData: signed}); !errors.Is(err, tc.want) {
+				t.Fatalf("external commit error = %v, want %v", err, tc.want)
+			}
+			if _, err := target.Upload(t.Context(), strings.NewReader("payload"), nil); !errors.Is(err, tc.want) {
+				t.Fatalf("upload error = %v, want %v", err, tc.want)
+			}
+			for _, serviceReader := range []FWSSDataSetReader{nil, defaultTermsReader{}} {
+				svc := newTestService()
+				svc.dsReader = serviceReader
+				if _, err := svc.UploadToContexts(t.Context(), strings.NewReader("payload"), []StorageContext{target}, nil); !errors.Is(err, tc.want) {
+					t.Fatalf("service reader %T: upload error = %v, want %v", serviceReader, err, tc.want)
+				}
+			}
+		})
 	}
 }

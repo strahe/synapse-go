@@ -3,6 +3,7 @@ package storage_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
 	"slices"
 	"sync"
@@ -18,19 +19,31 @@ import (
 	"github.com/strahe/synapse-go/warmstorage"
 )
 
+func costPricing(rate int64) *costs.DataSetPricing {
+	return &costs.DataSetPricing{
+		StorageTermsID: new(common.Hash),
+		PaymentRate:    big.NewInt(rate),
+		LockupPeriod:   big.NewInt(costs.DefaultLockupPeriod),
+	}
+}
+
 func activeStorageCostRef(dataSetID types.BigInt, leaves *big.Int) storage.ContextCostRef {
 	return storage.ContextCostRef{
 		DataSetID:                      &dataSetID,
+		Pricing:                        costPricing(0),
 		CurrentDataSetLeafCount:        leaves,
 		CurrentLifecycleReserveBalance: big.NewInt(1_000_000),
+		PendingOneTimePayments:         new(big.Int),
 		PDPEndEpoch:                    new(types.Epoch),
 	}
 }
 
 func activeCostsRef(leaves *big.Int) costs.MultiContextRef {
 	return costs.MultiContextRef{
+		Pricing:                        costPricing(0),
 		CurrentDataSetLeafCount:        leaves,
 		CurrentLifecycleReserveBalance: big.NewInt(1_000_000),
+		PendingOneTimePayments:         new(big.Int),
 		PDPEndEpoch:                    new(types.Epoch),
 	}
 }
@@ -147,6 +160,7 @@ func TestServiceCalculateMultiContextCosts_IgnoresCurrentSizeForNewDataSets(t *t
 		[]uint64{chain.MaxUploadSize},
 		[]storage.ContextCostRef{{
 			CurrentDataSetLeafCount: big.NewInt(chain.TiB),
+			Pricing:                 &costs.DataSetPricing{StorageTermsID: &common.Hash{1}},
 		}},
 		storage.MultiCostOptions{},
 		common.Address{},
@@ -295,6 +309,19 @@ func (c *trackingCostCalculator) CalculateMultiContextCosts(
 	return &costs.MultiContextCosts{}, nil
 }
 
+func TestServiceCalculateMultiContextCosts_RejectsUnsupportedExplicitTerms(t *testing.T) {
+	calc := &trackingCostCalculator{}
+	svc := newDataSetCostService(t, common.HexToAddress("0x1001"), calc, nil)
+	for _, terms := range []*common.Hash{nil, {1}} {
+		ref := activeStorageCostRef(types.NewBigInt(7), new(big.Int))
+		ref.Pricing.StorageTermsID = terms
+		got, err := svc.CalculateMultiContextCosts(t.Context(), []uint64{128}, []storage.ContextCostRef{ref}, storage.MultiCostOptions{}, common.Address{})
+		if got != nil || calc.called || !errors.Is(err, storage.ErrUnsupportedStorageTerms) {
+			t.Fatalf("terms %v: costs=%v err=%v calculator called=%v", terms, got, err, calc.called)
+		}
+	}
+}
+
 func TestServiceCalculateMultiContextCosts_RejectsTerminatedDataSetBeforeCostCalculation(t *testing.T) {
 	calc := &trackingCostCalculator{}
 	payer := common.HexToAddress("0x1001")
@@ -346,36 +373,31 @@ func TestServiceCalculateMultiContextCosts_PricesDataSetByID(t *testing.T) {
 
 	payer := common.HexToAddress("0x1001")
 	dataSetID := types.NewBigInt(7)
-	state := &dataSetStateReader{
-		leaves: map[string]*big.Int{dataSetID.String(): big.NewInt(1 << 20)},
-		records: map[string]*warmstorage.DataSetInfo{dataSetID.String(): {
-			DataSetID:               dataSetID,
-			Payer:                   payer,
-			LifecycleReserveBalance: big.NewInt(15),
-			PendingOneTimePayments:  big.NewInt(4),
-		}},
-	}
-	svc, err := storage.New(storage.Options{
-		CostCalculator:         costSvc,
-		PayerAddress:           payer,
-		DataSetLeafCountReader: state,
-		FWSSDataSetReader:      state,
-	})
-	if err != nil {
-		t.Fatalf("storage.New: %v", err)
-	}
+	secondID := types.NewBigInt(9)
+	state := newDataSetStateReader(payer, 7, 9)
+	state.leaves["7"] = big.NewInt(1 << 20)
+	state.records["7"].LifecycleReserveBalance = big.NewInt(15)
+	state.records["7"].PendingOneTimePayments = big.NewInt(4)
+	state.rails["107"].PaymentRate = big.NewInt(30)
+	state.rails["109"].PaymentRate = big.NewInt(50)
+	state.rails["109"].LockupPeriod = big.NewInt(1000)
+	svc := newDataSetCostService(t, payer, costSvc, state)
 
 	sizes := []uint64{chain.MinUploadSize, 1 << 20}
 	explicit := storage.ContextCostRef{
 		DataSetID:                      &dataSetID,
+		Pricing:                        costPricing(30),
 		CurrentDataSetLeafCount:        big.NewInt(1 << 20),
 		CurrentLifecycleReserveBalance: big.NewInt(15),
 		PendingOneTimePayments:         big.NewInt(4),
 		PDPEndEpoch:                    new(types.Epoch),
 	}
 	other := activeStorageCostRef(types.NewBigInt(8), big.NewInt(5))
+	second := activeStorageCostRef(secondID, new(big.Int))
+	second.Pricing.PaymentRate = big.NewInt(50)
+	second.Pricing.LockupPeriod = big.NewInt(1000)
 	want, err := svc.CalculateMultiContextCosts(
-		context.Background(), sizes, []storage.ContextCostRef{explicit, other, {}}, storage.MultiCostOptions{}, common.Address{},
+		t.Context(), sizes, []storage.ContextCostRef{explicit, other, {}, second}, storage.MultiCostOptions{}, common.Address{},
 	)
 	if err != nil {
 		t.Fatalf("explicit state: %v", err)
@@ -384,7 +406,7 @@ func TestServiceCalculateMultiContextCosts_PricesDataSetByID(t *testing.T) {
 		t.Fatalf("explicit and new refs read data-set state: %v", reads)
 	}
 
-	refs := []storage.ContextCostRef{{DataSetID: &dataSetID}, other, {}}
+	refs := []storage.ContextCostRef{{DataSetID: &dataSetID}, other, {}, {DataSetID: &secondID}}
 	got, err := svc.CalculateMultiContextCosts(context.Background(), sizes, refs, storage.MultiCostOptions{}, common.Address{})
 	if err != nil {
 		t.Fatalf("by ID: %v", err)
@@ -395,11 +417,12 @@ func TestServiceCalculateMultiContextCosts_PricesDataSetByID(t *testing.T) {
 	if got.Lockup.ReserveReplenishment.Cmp(big.NewInt(wantRefill)) != 0 {
 		t.Fatalf("ReserveReplenishment=%s want %d from the data set's on-chain reserve state", got.Lockup.ReserveReplenishment, wantRefill)
 	}
-	if reads := state.reads(); !slices.Equal(reads, []string{"leaf count 7", "record 7"}) {
-		t.Fatalf("data-set reads=%v want one leaf count and one record read for data set 7", reads)
+	wantReads := []string{"block", "leaf count 7@123", "leaf count 9@123", "rail 107@123", "rail 109@123", "record 7@123", "record 9@123"}
+	if reads := state.reads(); !slices.Equal(reads, wantReads) {
+		t.Fatalf("data-set reads=%v want %v", reads, wantReads)
 	}
 	if refs[0].CurrentDataSetLeafCount != nil || refs[0].CurrentLifecycleReserveBalance != nil ||
-		refs[0].PendingOneTimePayments != nil || refs[0].PDPEndEpoch != nil {
+		refs[0].PendingOneTimePayments != nil || refs[0].PDPEndEpoch != nil || refs[0].Pricing != nil {
 		t.Fatalf("caller ref was modified: %+v", refs[0])
 	}
 }
@@ -408,12 +431,9 @@ func TestServiceCalculateMultiContextCosts_RejectsUnusableDataSetID(t *testing.T
 	payer := common.HexToAddress("0x1001")
 	dataSetID := types.NewBigInt(7)
 	stateWith := func(edit func(*warmstorage.DataSetInfo)) *dataSetStateReader {
-		record := &warmstorage.DataSetInfo{DataSetID: dataSetID, Payer: payer, LifecycleReserveBalance: new(big.Int)}
-		edit(record)
-		return &dataSetStateReader{
-			leaves:  map[string]*big.Int{dataSetID.String(): new(big.Int)},
-			records: map[string]*warmstorage.DataSetInfo{dataSetID.String(): record},
-		}
+		state := newDataSetStateReader(payer, 7)
+		edit(state.records["7"])
+		return state
 	}
 	const endEpoch = types.Epoch(1234)
 	for _, tc := range []struct {
@@ -425,7 +445,7 @@ func TestServiceCalculateMultiContextCosts_RejectsUnusableDataSetID(t *testing.T
 		wantEnded bool
 		wantReads bool
 	}{
-		{name: "zero ID", state: stateWith(func(*warmstorage.DataSetInfo) {}), wantErr: storage.ErrInvalidArgument},
+		{name: "zero ID", state: newDataSetStateReader(payer, 7), wantErr: storage.ErrInvalidArgument},
 		{name: "readers not configured", dataSetID: dataSetID, wantErr: storage.ErrUninitialized},
 		{name: "unknown data set", dataSetID: dataSetID, state: &dataSetStateReader{}, wantErr: storage.ErrDataSetUnavailable, wantReads: true},
 		{
@@ -442,18 +462,24 @@ func TestServiceCalculateMultiContextCosts_RejectsUnusableDataSetID(t *testing.T
 			wantErr:   storage.ErrInvalidArgument,
 			wantReads: true,
 		},
+		{
+			name:      "non-default terms",
+			dataSetID: dataSetID,
+			state:     stateWith(func(record *warmstorage.DataSetInfo) { record.StorageTermsID = &common.Hash{1} }),
+			wantErr:   storage.ErrUnsupportedStorageTerms,
+			wantReads: true,
+		},
+		{
+			name:      "unknown terms",
+			dataSetID: dataSetID,
+			state:     stateWith(func(record *warmstorage.DataSetInfo) { record.StorageTermsID = nil }),
+			wantErr:   storage.ErrUnsupportedStorageTerms,
+			wantReads: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calc := &trackingCostCalculator{}
-			opts := storage.Options{CostCalculator: calc, PayerAddress: payer}
-			if tc.state != nil {
-				opts.DataSetLeafCountReader = tc.state
-				opts.FWSSDataSetReader = tc.state
-			}
-			svc, err := storage.New(opts)
-			if err != nil {
-				t.Fatal(err)
-			}
+			svc := newDataSetCostService(t, payer, calc, tc.state)
 
 			got, err := svc.CalculateMultiContextCosts(
 				context.Background(), []uint64{chain.MinUploadSize}, []storage.ContextCostRef{{DataSetID: &tc.dataSetID}},
@@ -480,27 +506,14 @@ func TestServiceCalculateMultiContextCosts_RejectsUnusableDataSetID(t *testing.T
 func TestServiceCalculateMultiContextCosts_ChecksDataSetOwnerAgainstGivenPayer(t *testing.T) {
 	owner := common.HexToAddress("0x2002")
 	dataSetID := types.NewBigInt(7)
-	state := &dataSetStateReader{
-		leaves: map[string]*big.Int{dataSetID.String(): new(big.Int)},
-		records: map[string]*warmstorage.DataSetInfo{dataSetID.String(): {
-			DataSetID: dataSetID, Payer: owner, LifecycleReserveBalance: new(big.Int),
-		}},
-	}
+	state := newDataSetStateReader(owner, 7)
 	calc := &trackingCostCalculator{}
-	svc, err := storage.New(storage.Options{
-		CostCalculator:         calc,
-		PayerAddress:           common.HexToAddress("0x1001"),
-		DataSetLeafCountReader: state,
-		FWSSDataSetReader:      state,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	svc := newDataSetCostService(t, common.HexToAddress("0x1001"), calc, state)
 	// A new target comes first, so the by-ID ref is not at index 0.
 	refs := []storage.ContextCostRef{{}, {DataSetID: &dataSetID}}
 	sizes := []uint64{chain.MinUploadSize}
 
-	_, err = svc.CalculateMultiContextCosts(context.Background(), sizes, refs, storage.MultiCostOptions{}, owner)
+	_, err := svc.CalculateMultiContextCosts(context.Background(), sizes, refs, storage.MultiCostOptions{}, owner)
 	if err != nil || !calc.called {
 		t.Fatalf("owner as payer: error=%v calculator called=%v, want priced", err, calc.called)
 	}
@@ -511,19 +524,104 @@ func TestServiceCalculateMultiContextCosts_ChecksDataSetOwnerAgainstGivenPayer(t
 	}
 }
 
-// dataSetStateReader serves PDPVerifier leaf counts and FWSS records by data
-// set ID, reporting unknown IDs the way the root client's readers do.
+func TestServiceCalculateMultiContextCosts_RejectsInconsistentTarget(t *testing.T) {
+	payer := common.HexToAddress("0x1001")
+	id := types.NewBigInt(7)
+	for _, tc := range []struct {
+		name string
+		edit func(*warmstorage.DataSetInfo, *payments.RailView)
+	}{
+		{"wrong provider", func(d *warmstorage.DataSetInfo, _ *payments.RailView) { d.ProviderID = types.NewBigInt(8) }},
+		{"missing pending fees", func(d *warmstorage.DataSetInfo, _ *payments.RailView) { d.PendingOneTimePayments = nil }},
+		{"missing PDP rail", func(d *warmstorage.DataSetInfo, _ *payments.RailView) { d.PDPRailID = types.BigInt{} }},
+		{"wrong payer", func(_ *warmstorage.DataSetInfo, r *payments.RailView) { r.From = common.HexToAddress("0x2002") }},
+		{"wrong operator", func(_ *warmstorage.DataSetInfo, r *payments.RailView) { r.Operator = common.HexToAddress("0x2002") }},
+		{"wrong token", func(_ *warmstorage.DataSetInfo, r *payments.RailView) { r.Token = common.HexToAddress("0x2002") }},
+		{"terminated rail", func(_ *warmstorage.DataSetInfo, r *payments.RailView) { r.EndEpoch = big.NewInt(1) }},
+		{"missing end epoch", func(_ *warmstorage.DataSetInfo, r *payments.RailView) { r.EndEpoch = nil }},
+		{"missing payment rate", func(_ *warmstorage.DataSetInfo, r *payments.RailView) { r.PaymentRate = nil }},
+		{"negative payment rate", func(_ *warmstorage.DataSetInfo, r *payments.RailView) { r.PaymentRate = big.NewInt(-1) }},
+		{"missing period", func(_ *warmstorage.DataSetInfo, r *payments.RailView) { r.LockupPeriod = nil }},
+		{"negative period", func(_ *warmstorage.DataSetInfo, r *payments.RailView) { r.LockupPeriod = big.NewInt(-1) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := newDataSetStateReader(payer, 7)
+			tc.edit(state.records["7"], state.rails["107"])
+			calc := &trackingCostCalculator{}
+			svc := newDataSetCostService(t, payer, calc, state)
+			ref := storage.ContextCostRef{DataSetID: &id, Provider: storage.Provider{ID: types.NewBigInt(1)}}
+			got, err := svc.CalculateMultiContextCosts(t.Context(), []uint64{128}, []storage.ContextCostRef{ref}, storage.MultiCostOptions{}, payer)
+			if err == nil || got != nil || calc.called {
+				t.Fatalf("costs=%v err=%v calculator called=%v, want rejection before pricing", got, err, calc.called)
+			}
+		})
+	}
+}
+
+func newDataSetCostService(t *testing.T, payer common.Address, calc storage.MultiCostCalculator, state *dataSetStateReader) *storage.Service {
+	t.Helper()
+	svc, err := storage.New(storage.Options{
+		CostCalculator:    calc,
+		PayerAddress:      payer,
+		DataSetCostReader: state,
+		RecordKeeper:      chain.Calibration.Addresses().FWSS,
+		PaymentToken:      chain.Calibration.Addresses().USDFC,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return svc
+}
+
 type dataSetStateReader struct {
 	mu      sync.Mutex
 	leaves  map[string]*big.Int
 	records map[string]*warmstorage.DataSetInfo
+	rails   map[string]*payments.RailView
 	log     []string
 }
 
-func (r *dataSetStateReader) GetDataSetLeafCount(_ context.Context, id types.BigInt) (*big.Int, error) {
+func newDataSetStateReader(payer common.Address, ids ...uint64) *dataSetStateReader {
+	r := &dataSetStateReader{
+		leaves:  make(map[string]*big.Int),
+		records: make(map[string]*warmstorage.DataSetInfo),
+		rails:   make(map[string]*payments.RailView),
+	}
+	for i, n := range ids {
+		id, railID := types.NewBigInt(n), types.NewBigInt(n+100)
+		r.leaves[id.String()] = new(big.Int)
+		r.records[id.String()] = &warmstorage.DataSetInfo{
+			DataSetID:               id,
+			StorageTermsID:          new(common.Hash),
+			Payer:                   payer,
+			ProviderID:              types.NewBigInt(uint64(i + 1)),
+			PDPRailID:               railID,
+			LifecycleReserveBalance: big.NewInt(1_000_000),
+			PendingOneTimePayments:  new(big.Int),
+		}
+		r.rails[railID.String()] = &payments.RailView{
+			From:         payer,
+			Operator:     chain.Calibration.Addresses().FWSS,
+			Token:        chain.Calibration.Addresses().USDFC,
+			EndEpoch:     new(big.Int),
+			PaymentRate:  new(big.Int),
+			LockupPeriod: big.NewInt(costs.DefaultLockupPeriod),
+		}
+	}
+	return r
+}
+
+func (r *dataSetStateReader) BlockNumber(context.Context) (uint64, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.log = append(r.log, "leaf count "+id.String())
+	r.log = append(r.log, "block")
+	return 123, nil
+}
+
+func (r *dataSetStateReader) GetDataSetLeafCountAt(_ context.Context, id types.BigInt, block uint64) (*big.Int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.log = append(r.log, fmt.Sprintf("leaf count %s@%d", id, block))
 	leaves, ok := r.leaves[id.String()]
 	if !ok {
 		return nil, storage.ErrDataSetUnavailable
@@ -531,10 +629,10 @@ func (r *dataSetStateReader) GetDataSetLeafCount(_ context.Context, id types.Big
 	return leaves, nil
 }
 
-func (r *dataSetStateReader) GetDataSet(_ context.Context, id types.BigInt) (*warmstorage.DataSetInfo, error) {
+func (r *dataSetStateReader) GetDataSetAt(_ context.Context, id types.BigInt, block uint64) (*warmstorage.DataSetInfo, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.log = append(r.log, "record "+id.String())
+	r.log = append(r.log, fmt.Sprintf("record %s@%d", id, block))
 	record, ok := r.records[id.String()]
 	if !ok {
 		return nil, warmstorage.ErrNotFound
@@ -542,12 +640,15 @@ func (r *dataSetStateReader) GetDataSet(_ context.Context, id types.BigInt) (*wa
 	return record, nil
 }
 
-func (*dataSetStateReader) FindDataSetByClientDataSetID(context.Context, common.Address, types.BigInt) (*warmstorage.DataSetInfo, error) {
-	return nil, errors.New("unexpected FindDataSetByClientDataSetID call")
-}
-
-func (*dataSetStateReader) FindAddedPiecesByNonce(context.Context, common.Address, types.BigInt, int) (*warmstorage.AddedPieces, error) {
-	return nil, errors.New("unexpected FindAddedPiecesByNonce call")
+func (r *dataSetStateReader) GetRailAt(_ context.Context, id types.BigInt, block uint64) (*payments.RailView, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.log = append(r.log, fmt.Sprintf("rail %s@%d", id, block))
+	rail, ok := r.rails[id.String()]
+	if !ok {
+		return nil, fmt.Errorf("unexpected rail ID %s", id)
+	}
+	return rail, nil
 }
 
 // reads returns the reads served so far in a stable order.
@@ -582,4 +683,15 @@ func (r fixedPaymentsReader) AccountInfo(context.Context, common.Address, common
 
 func (r fixedPaymentsReader) ServiceApproval(context.Context, common.Address, common.Address, common.Address) (*payments.OperatorApproval, error) {
 	return r.approval, nil
+}
+
+func TestExplicitCostRequiresPendingFees(t *testing.T) {
+	calc := &trackingCostCalculator{}
+	svc := newDataSetCostService(t, common.HexToAddress("0x1001"), calc, nil)
+	ref := activeStorageCostRef(types.NewBigInt(7), new(big.Int))
+	ref.PendingOneTimePayments = nil
+	got, err := svc.CalculateMultiContextCosts(t.Context(), []uint64{128}, []storage.ContextCostRef{ref}, storage.MultiCostOptions{}, common.Address{})
+	if got != nil || calc.called || !errors.Is(err, storage.ErrInvalidArgument) {
+		t.Fatalf("costs=%v err=%v calculator called=%v, want rejection for missing pending fees", got, err, calc.called)
+	}
 }

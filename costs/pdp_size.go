@@ -71,24 +71,12 @@ func validatePieceSizes(pieceSizes []uint64) error {
 	return nil
 }
 
-func resolveCurrentLeafCount(isNew bool, leaves *big.Int) (*big.Int, error) {
-	if isNew {
-		return new(big.Int), nil
-	}
-	if leaves == nil {
-		return nil, fmt.Errorf("%w: CurrentDataSetLeafCount is required for an existing dataset", ErrInvalidArgument)
-	}
-	if leaves.Sign() < 0 {
-		return nil, fmt.Errorf("%w: CurrentDataSetLeafCount must be non-negative", ErrInvalidArgument)
-	}
-	return new(big.Int).Set(leaves), nil
-}
-
 type resolvedDataSetCostState struct {
 	leaves          *big.Int
 	reserveBalance  *big.Int
 	pendingPayments *big.Int
-	pdpEndEpoch     types.Epoch
+	paymentRate     *big.Int
+	lockupPeriod    *big.Int
 }
 
 func resolveDataSetCostState(
@@ -97,18 +85,20 @@ func resolveDataSetCostState(
 	reserveBalance *big.Int,
 	pendingPayments *big.Int,
 	pdpEndEpoch *types.Epoch,
+	pricing *DataSetPricing,
 ) (resolvedDataSetCostState, error) {
 	if isNew {
 		return resolvedDataSetCostState{
 			leaves:          new(big.Int),
 			reserveBalance:  new(big.Int),
 			pendingPayments: new(big.Int),
+			paymentRate:     new(big.Int),
+			lockupPeriod:    new(big.Int),
 		}, nil
 	}
 
-	resolvedLeaves, err := resolveCurrentLeafCount(false, leaves)
-	if err != nil {
-		return resolvedDataSetCostState{}, err
+	if leaves == nil || leaves.Sign() < 0 {
+		return resolvedDataSetCostState{}, fmt.Errorf("%w: CurrentDataSetLeafCount must be non-negative for an existing dataset", ErrInvalidArgument)
 	}
 	if reserveBalance == nil {
 		return resolvedDataSetCostState{}, fmt.Errorf("%w: CurrentLifecycleReserveBalance is required for an existing dataset", ErrInvalidArgument)
@@ -122,15 +112,19 @@ func resolveDataSetCostState(
 	if *pdpEndEpoch != 0 {
 		return resolvedDataSetCostState{}, &DataSetServiceTerminatedError{PDPEndEpoch: *pdpEndEpoch}
 	}
-	resolvedPending := copyBigOrDefault(pendingPayments, nil)
-	if resolvedPending.Sign() < 0 {
-		return resolvedDataSetCostState{}, fmt.Errorf("%w: PendingOneTimePayments must be non-negative", ErrInvalidArgument)
+	resolvedPending, err := resolvePendingPayments(false, pendingPayments)
+	if err != nil {
+		return resolvedDataSetCostState{}, err
 	}
 
+	if err := pricing.Validate(); err != nil {
+		return resolvedDataSetCostState{}, err
+	}
 	return resolvedDataSetCostState{
-		leaves:          resolvedLeaves,
+		leaves:          new(big.Int).Set(leaves),
 		reserveBalance:  new(big.Int).Set(reserveBalance),
 		pendingPayments: resolvedPending,
-		pdpEndEpoch:     *pdpEndEpoch,
+		paymentRate:     new(big.Int).Set(pricing.PaymentRate),
+		lockupPeriod:    new(big.Int).Set(pricing.LockupPeriod),
 	}, nil
 }

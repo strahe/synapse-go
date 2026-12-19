@@ -258,7 +258,7 @@ func (s *Service) GetPriceList(ctx context.Context) (*PriceList, error) {
 	}, nil
 }
 
-// DataSetInfo is the FWSS StateView record for one data set.
+// DataSetInfo is the FWSS record for one data set.
 type DataSetInfo struct {
 	DataSetID       types.BigInt
 	PDPRailID       types.BigInt // payment rail for PDP proofs
@@ -277,9 +277,16 @@ type DataSetInfo struct {
 	// LifecycleReserveBalance is the current fixed lockup balance available for
 	// lifecycle operation fees.
 	LifecycleReserveBalance *big.Int
+	// StorageTermsID is zero for the default USDFC terms and nil if unknown.
+	StorageTermsID *common.Hash
 }
 
-func toDataSetInfo(v fwssview.FilecoinWarmStorageServiceDataSetInfoView) (*DataSetInfo, error) {
+// HasDefaultStorageTerms reports whether the data set uses the default USDFC terms.
+func (d *DataSetInfo) HasDefaultStorageTerms() bool {
+	return d != nil && d.StorageTermsID != nil && *d.StorageTermsID == (common.Hash{})
+}
+
+func toDataSetInfo(v fwss.DataSetInfoViewV2) (*DataSetInfo, error) {
 	dsID, err := idconv.FromBig("DataSetID", v.DataSetId)
 	if err != nil {
 		return nil, err
@@ -322,6 +329,7 @@ func toDataSetInfo(v fwssview.FilecoinWarmStorageServiceDataSetInfoView) (*DataS
 		ProviderID:              provID,
 		PendingOneTimePayments:  copyBigInt(v.PendingOneTimePayments),
 		LifecycleReserveBalance: copyBigInt(v.LifecycleReserveBalance),
+		StorageTermsID:          new(common.Hash(v.StorageTermsId)),
 	}, nil
 }
 
@@ -350,22 +358,31 @@ func epochFromBig(name string, v *big.Int) (types.Epoch, error) {
 // is pdpRailId == 0 for "not found"). RPC or ABI errors are wrapped and
 // propagated as-is.
 func (s *Service) GetDataSet(ctx context.Context, dataSetID types.BigInt) (*DataSetInfo, error) {
+	return s.getDataSet(ctx, "warmstorage.GetDataSet", dataSetID, nil)
+}
+
+// GetDataSetAt is [Service.GetDataSet] at a specific block number, including block zero.
+func (s *Service) GetDataSetAt(ctx context.Context, dataSetID types.BigInt, block uint64) (*DataSetInfo, error) {
+	return s.getDataSet(ctx, "warmstorage.GetDataSetAt", dataSetID, new(big.Int).SetUint64(block))
+}
+
+func (s *Service) getDataSet(ctx context.Context, op string, dataSetID types.BigInt, block *big.Int) (*DataSetInfo, error) {
 	if err := s.checkInit(); err != nil {
 		return nil, err
 	}
 	if dataSetID.IsZero() {
-		return nil, fmt.Errorf("warmstorage.GetDataSet: %w: zero dataSetID", ErrInvalidArgument)
+		return nil, fmt.Errorf("%s: %w: zero dataSetID", op, ErrInvalidArgument)
 	}
-	v, err := s.viewBind.GetDataSet(&bind.CallOpts{Context: ctx}, dataSetID.Big())
+	v, err := s.fwssBind.GetDataSetV2(&bind.CallOpts{Context: ctx, BlockNumber: block}, dataSetID.Big())
 	if err != nil {
-		return nil, fmt.Errorf("warmstorage.GetDataSet: %w", err)
+		return nil, fmt.Errorf("%s: %w", op, err)
 	}
 	if v.PdpRailId == nil || v.PdpRailId.Sign() == 0 {
-		return nil, fmt.Errorf("warmstorage.GetDataSet: %w", ErrNotFound)
+		return nil, fmt.Errorf("%s: %w", op, ErrNotFound)
 	}
 	info, err := toDataSetInfo(v)
 	if err != nil {
-		return nil, fmt.Errorf("warmstorage.GetDataSet: %w", err)
+		return nil, fmt.Errorf("%s: %w", op, err)
 	}
 	return info, nil
 }
@@ -503,13 +520,17 @@ func (s *Service) confirmDataSetCorrelation(
 	if err != nil {
 		return nil, fmt.Errorf("%s: pack client nonce confirmation: %w", op, err)
 	}
-	dataSetCall, err := viewABI.Pack("getDataSet", dataSetID.Big())
+	fwssABI, err := fwss.FWSSMetaData.GetAbi()
+	if err != nil {
+		return nil, fmt.Errorf("%s: parse FWSS ABI: %w", op, err)
+	}
+	dataSetCall, err := fwssABI.Pack("getDataSetV2", dataSetID.Big())
 	if err != nil {
 		return nil, fmt.Errorf("%s: pack data set confirmation: %w", op, err)
 	}
 	results, err := iabi.BatchCall(ctx, s.caller, []iabi.Call3{
 		{Target: s.viewAddr, CallData: nonceCall},
-		{Target: s.viewAddr, CallData: dataSetCall},
+		{Target: s.fwssAddr, CallData: dataSetCall},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("%s: confirm correlation: %w", op, err)
@@ -538,9 +559,9 @@ func (s *Service) confirmDataSetCorrelation(
 		return nil, fmt.Errorf("%s: confirm data set %s: %w", op, dataSetID.String(), err)
 	}
 	var dataSetOutput struct {
-		Info fwssview.FilecoinWarmStorageServiceDataSetInfoView
+		Info fwss.DataSetInfoViewV2
 	}
-	if err := viewABI.UnpackIntoInterface(&dataSetOutput, "getDataSet", results[1].ReturnData); err != nil {
+	if err := fwssABI.UnpackIntoInterface(&dataSetOutput, "getDataSetV2", results[1].ReturnData); err != nil {
 		return nil, fmt.Errorf("%s: confirm data set %s: unpack: %w", op, dataSetID.String(), err)
 	}
 	view := dataSetOutput.Info
@@ -644,7 +665,7 @@ func (s *Service) GetClientDataSets(ctx context.Context, payer common.Address, o
 	}
 	offset := new(big.Int).SetUint64(opts.Offset)
 	limit := new(big.Int).SetUint64(opts.Limit)
-	raw, err := s.viewBind.GetClientDataSets(&bind.CallOpts{Context: ctx}, payer, offset, limit)
+	raw, err := s.fwssBind.GetClientDataSetsV2(&bind.CallOpts{Context: ctx}, payer, offset, limit)
 	if err != nil {
 		return nil, fmt.Errorf("warmstorage.GetClientDataSets: %w", err)
 	}

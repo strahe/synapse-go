@@ -47,27 +47,27 @@ func TestServiceResolverResolveUploadContexts_AutoSelectsApprovedProvidersAndReu
 			testPDPProvider(testID(3), "https://sp-3.example.com"),
 		},
 		clientDataSets: []*warmstorage.DataSetInfo{
-			{DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0},
-			{DataSetID: testID(12), ProviderID: testID(1), PDPEndEpoch: 0},
-			{DataSetID: testID(21), ProviderID: testID(2), PDPEndEpoch: 7},
+			{StorageTermsID: new(common.Hash), DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0},
+			{StorageTermsID: new(common.Hash), DataSetID: testID(12), ProviderID: testID(1), PDPEndEpoch: 0},
+			{StorageTermsID: new(common.Hash), DataSetID: testID(21), ProviderID: testID(2), PDPEndEpoch: 7},
 		},
 		detailedDataSets: []*warmstorage.EnhancedDataSetInfo{
 			{
-				DataSetInfo:     warmstorage.DataSetInfo{DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0},
+				DataSetInfo:     warmstorage.DataSetInfo{StorageTermsID: new(common.Hash), DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0},
 				IsLive:          true,
 				IsManaged:       true,
 				HasActivePieces: true,
 				Metadata:        map[string]string{"source": "app", "withCDN": ""},
 			},
 			{
-				DataSetInfo:     warmstorage.DataSetInfo{DataSetID: testID(12), ProviderID: testID(1), PDPEndEpoch: 0},
+				DataSetInfo:     warmstorage.DataSetInfo{StorageTermsID: new(common.Hash), DataSetID: testID(12), ProviderID: testID(1), PDPEndEpoch: 0},
 				IsLive:          true,
 				IsManaged:       true,
 				HasActivePieces: false,
 				Metadata:        map[string]string{"source": "other"},
 			},
 			{
-				DataSetInfo:     warmstorage.DataSetInfo{DataSetID: testID(21), ProviderID: testID(2), PDPEndEpoch: 7},
+				DataSetInfo:     warmstorage.DataSetInfo{StorageTermsID: new(common.Hash), DataSetID: testID(21), ProviderID: testID(2), PDPEndEpoch: 7},
 				IsLive:          true,
 				IsManaged:       true,
 				HasActivePieces: true,
@@ -287,8 +287,9 @@ func TestServiceResolverResolveUploadContexts_HealthChecksAutoSelectedProviders(
 			},
 			detailedDataSets: []*warmstorage.EnhancedDataSetInfo{{
 				DataSetInfo: warmstorage.DataSetInfo{
-					DataSetID:  testID(22),
-					ProviderID: testID(2),
+					StorageTermsID: new(common.Hash),
+					DataSetID:      testID(22),
+					ProviderID:     testID(2),
 				},
 				IsLive:    true,
 				IsManaged: true,
@@ -851,6 +852,45 @@ func TestServiceResolverResolveDataSetContextAllowsEndedRail(t *testing.T) {
 	}
 }
 
+func TestServiceResolverOnlyReusesDefaultStorageTerms(t *testing.T) {
+	for _, catalog := range []string{"basic", "detailed"} {
+		t.Run(catalog, func(t *testing.T) {
+			fixture := activitySelectionFixture(testID(1), []types.BigInt{testID(11), testID(12), testID(13)})
+			fixture.validatorEnabled = true
+			fixture.clientDataSets[0].StorageTermsID = nil
+			custom := fixture.clientDataSets[1]
+			custom.StorageTermsID = &common.Hash{1}
+			fixture.dataSetsByID = map[string]*warmstorage.DataSetInfo{testIDKey(12): custom}
+			for _, info := range fixture.clientDataSets {
+				info.Payer = testPayer()
+				info.ClientDataSetID = info.DataSetID
+				if catalog == "detailed" {
+					fixture.detailedDataSets = append(fixture.detailedDataSets, &warmstorage.EnhancedDataSetInfo{
+						DataSetInfo: *info,
+						IsLive:      true,
+						IsManaged:   true,
+						Metadata:    fixture.dataSetMetadata[idconv.Key(info.DataSetID)],
+					})
+				}
+			}
+			resolver := newTestServiceResolver(t, fixture)
+			selection, err := resolver.SelectUploadContexts(t.Context(), SelectUploadContextsOptions{
+				Copies:          1,
+				DataSetMetadata: map[string]string{"source": "app"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ref, ok := selection.Contexts[0].DataSetRef(); !ok || !ref.DataSetID().Equal(testID(13)) {
+				t.Fatalf("selected %v, want data set 13", ref)
+			}
+			if _, err := resolver.ResolveDataSetContext(t.Context(), custom.DataSetID, NewDataSetContextOptions{}); err != nil {
+				t.Fatalf("opening data set with custom terms for reads: %v", err)
+			}
+		})
+	}
+}
+
 func TestServiceResolverResolveUploadContexts_AutoSelectSkipsUnusableDetailedDataSets(t *testing.T) {
 	resolver := newTestServiceResolver(t, serviceResolverFixture{
 		approvedProviderIDs: []types.BigInt{testID(1)},
@@ -858,11 +898,11 @@ func TestServiceResolverResolveUploadContexts_AutoSelectSkipsUnusableDetailedDat
 			testPDPProvider(testID(1), "https://sp-1.example.com"),
 		},
 		clientDataSets: []*warmstorage.DataSetInfo{
-			{DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0},
+			{StorageTermsID: new(common.Hash), DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0},
 		},
 		detailedDataSets: []*warmstorage.EnhancedDataSetInfo{
 			{
-				DataSetInfo:     warmstorage.DataSetInfo{DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0},
+				DataSetInfo:     warmstorage.DataSetInfo{StorageTermsID: new(common.Hash), DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0},
 				IsLive:          false,
 				IsManaged:       true,
 				HasActivePieces: true,
@@ -895,14 +935,14 @@ func TestServiceResolverResolveUploadContexts_AutoSelectTrustsDetailedSnapshot(t
 		},
 		detailedDataSets: []*warmstorage.EnhancedDataSetInfo{
 			{
-				DataSetInfo:     warmstorage.DataSetInfo{DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0},
+				DataSetInfo:     warmstorage.DataSetInfo{StorageTermsID: new(common.Hash), DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0},
 				IsLive:          true,
 				IsManaged:       true,
 				HasActivePieces: true,
 				Metadata:        map[string]string{"source": "app"},
 			},
 			{
-				DataSetInfo:     warmstorage.DataSetInfo{DataSetID: testID(12), ProviderID: testID(1), PDPEndEpoch: 0},
+				DataSetInfo:     warmstorage.DataSetInfo{StorageTermsID: new(common.Hash), DataSetID: testID(12), ProviderID: testID(1), PDPEndEpoch: 0},
 				IsLive:          true,
 				IsManaged:       true,
 				HasActivePieces: true,
@@ -932,27 +972,27 @@ func TestSelectMatchingDetailedDataSet_PrefersActiveThenLowestID(t *testing.T) {
 		nil,
 		{},
 		{
-			DataSetInfo: warmstorage.DataSetInfo{ProviderID: providerID},
+			DataSetInfo: warmstorage.DataSetInfo{StorageTermsID: new(common.Hash), ProviderID: providerID},
 			IsLive:      true,
 			IsManaged:   true,
 			Metadata:    map[string]string{"source": "app"},
 		},
 		{
-			DataSetInfo:     warmstorage.DataSetInfo{DataSetID: testID(1), ProviderID: providerID, ClientDataSetID: testID(101)},
+			DataSetInfo:     warmstorage.DataSetInfo{StorageTermsID: new(common.Hash), DataSetID: testID(1), ProviderID: providerID, ClientDataSetID: testID(101)},
 			IsLive:          true,
 			IsManaged:       true,
 			HasActivePieces: false,
 			Metadata:        map[string]string{"source": "app"},
 		},
 		{
-			DataSetInfo:     warmstorage.DataSetInfo{DataSetID: testID(3), ProviderID: providerID, ClientDataSetID: testID(103)},
+			DataSetInfo:     warmstorage.DataSetInfo{StorageTermsID: new(common.Hash), DataSetID: testID(3), ProviderID: providerID, ClientDataSetID: testID(103)},
 			IsLive:          true,
 			IsManaged:       true,
 			HasActivePieces: true,
 			Metadata:        map[string]string{"source": "app"},
 		},
 		{
-			DataSetInfo:     warmstorage.DataSetInfo{DataSetID: testID(2), ProviderID: providerID, ClientDataSetID: testID(102)},
+			DataSetInfo:     warmstorage.DataSetInfo{StorageTermsID: new(common.Hash), DataSetID: testID(2), ProviderID: providerID, ClientDataSetID: testID(102)},
 			IsLive:          true,
 			IsManaged:       true,
 			HasActivePieces: true,
@@ -979,7 +1019,7 @@ func TestServiceResolverResolveUploadContexts_AutoSelectRetriesRetryableDetailEn
 		},
 		detailedDataSets: []*warmstorage.EnhancedDataSetInfo{
 			{
-				DataSetInfo:     warmstorage.DataSetInfo{DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0},
+				DataSetInfo:     warmstorage.DataSetInfo{StorageTermsID: new(common.Hash), DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0},
 				IsLive:          true,
 				IsManaged:       true,
 				HasActivePieces: true,
@@ -1062,7 +1102,7 @@ func TestServiceResolverResolveUploadContexts_FallsBackAfterUnavailableDetails(t
 			testPDPProvider(testID(1), "https://sp-1.example.com"),
 		},
 		clientDataSets: []*warmstorage.DataSetInfo{
-			{DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0},
+			{StorageTermsID: new(common.Hash), DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0},
 		},
 		dataSetDetailsErr: warmstorage.ErrDataSetUnavailable,
 		dataSetMetadata: map[string]map[string]string{
@@ -1092,7 +1132,7 @@ func TestServiceResolverResolveUploadContexts_AutoSelectWithoutDetailsDoesNotReu
 			testPDPProvider(testID(1), "https://sp-1.example.com"),
 		},
 		clientDataSets: []*warmstorage.DataSetInfo{
-			{DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0},
+			{StorageTermsID: new(common.Hash), DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0},
 		},
 		dataSetMetadata: map[string]map[string]string{
 			testIDKey(11): {"source": "app"},
@@ -1119,7 +1159,7 @@ func TestServiceResolverResolveUploadContexts_AutoSelectTreatsUnconfiguredPDPVer
 			testPDPProvider(testID(1), "https://sp-1.example.com"),
 		},
 		clientDataSets: []*warmstorage.DataSetInfo{
-			{DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0},
+			{StorageTermsID: new(common.Hash), DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0},
 		},
 		dataSetDetailsErr: fmt.Errorf("details unavailable: %w", warmstorage.ErrPDPVerifierNotConfigured),
 		dataSetMetadata: map[string]map[string]string{
@@ -1151,7 +1191,7 @@ func TestServiceResolverResolveUploadContexts_AutoSelectRequestsOnlyManagedDetai
 		},
 		detailedDataSets: []*warmstorage.EnhancedDataSetInfo{
 			{
-				DataSetInfo:     warmstorage.DataSetInfo{DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0},
+				DataSetInfo:     warmstorage.DataSetInfo{StorageTermsID: new(common.Hash), DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0},
 				IsLive:          true,
 				IsManaged:       true,
 				HasActivePieces: true,
@@ -1581,11 +1621,11 @@ func TestServiceResolverResolveUploadContexts_CarriesClientDataSetID(t *testing.
 			testPDPProvider(testID(1), "https://sp-1.example.com"),
 		},
 		clientDataSets: []*warmstorage.DataSetInfo{
-			{DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0, ClientDataSetID: clientDataSetID},
+			{StorageTermsID: new(common.Hash), DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0, ClientDataSetID: clientDataSetID},
 		},
 		detailedDataSets: []*warmstorage.EnhancedDataSetInfo{
 			{
-				DataSetInfo:     warmstorage.DataSetInfo{DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0, ClientDataSetID: clientDataSetID},
+				DataSetInfo:     warmstorage.DataSetInfo{StorageTermsID: new(common.Hash), DataSetID: testID(11), ProviderID: testID(1), PDPEndEpoch: 0, ClientDataSetID: clientDataSetID},
 				IsLive:          true,
 				IsManaged:       true,
 				HasActivePieces: true,
@@ -1693,7 +1733,7 @@ func TestServiceResolverSelectReplacement_TrustsDetailedSnapshot(t *testing.T) {
 		},
 		detailedDataSets: []*warmstorage.EnhancedDataSetInfo{
 			{
-				DataSetInfo:     warmstorage.DataSetInfo{DataSetID: testID(21), ProviderID: testID(2), PDPEndEpoch: 0},
+				DataSetInfo:     warmstorage.DataSetInfo{StorageTermsID: new(common.Hash), DataSetID: testID(21), ProviderID: testID(2), PDPEndEpoch: 0},
 				IsLive:          true,
 				IsManaged:       true,
 				HasActivePieces: true,
@@ -1856,7 +1896,7 @@ func TestServiceResolverReturnsConcreteContextKinds(t *testing.T) {
 			approvedProviderIDs: []types.BigInt{testID(1)},
 			activeProviders:     []spregistry.PDPProvider{testPDPProvider(testID(1), "https://sp-1.example.com")},
 			detailedDataSets: []*warmstorage.EnhancedDataSetInfo{{
-				DataSetInfo:     warmstorage.DataSetInfo{DataSetID: testID(11), ProviderID: testID(1), ClientDataSetID: testID(101)},
+				DataSetInfo:     warmstorage.DataSetInfo{StorageTermsID: new(common.Hash), DataSetID: testID(11), ProviderID: testID(1), ClientDataSetID: testID(101)},
 				IsLive:          true,
 				IsManaged:       true,
 				HasActivePieces: true,

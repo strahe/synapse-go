@@ -79,22 +79,30 @@ func CalculateUploadFees(priceList *warmstorage.PriceList, isNewDataSet bool, pi
 	}, nil
 }
 
+func resolvePendingPayments(isNew bool, pending *big.Int) (*big.Int, error) {
+	if !isNew && pending == nil {
+		return nil, fmt.Errorf("%w: PendingOneTimePayments is required for an existing data set", ErrInvalidArgument)
+	}
+	if pending != nil && pending.Sign() < 0 {
+		return nil, fmt.Errorf("%w: PendingOneTimePayments must be non-negative", ErrInvalidArgument)
+	}
+	return copyBigOrDefault(pending, nil), nil
+}
+
 // CalculateLifecycleReserveFunding computes the maximum lifecycle reserve lockup
 // across all ways to batch the planned pieces. For a new data set, the current
-// reserve is ignored and the reserve starts at the configured target. Pending payments
-// default to zero and, when supplied, are included for either data-set mode.
+// reserve is ignored and the reserve starts at the configured target.
+// Pending payments are required for an existing data set and default to zero
+// for a new one.
 // The calculation does not modify its inputs.
 func CalculateLifecycleReserveFunding(calc LifecycleReserveCalculation) (LifecycleReserveFunding, error) {
 	if err := validatePieceSizes(calc.PieceSizes); err != nil {
 		return LifecycleReserveFunding{}, fmt.Errorf("costs.CalculateLifecycleReserveFunding: %w", err)
 	}
 
-	pending := copyBigOrDefault(calc.PendingOneTimePayments, nil)
-	if pending.Sign() < 0 {
-		return LifecycleReserveFunding{}, fmt.Errorf(
-			"costs.CalculateLifecycleReserveFunding: %w: PendingOneTimePayments must be non-negative",
-			ErrInvalidArgument,
-		)
+	pending, err := resolvePendingPayments(calc.IsNewDataSet, calc.PendingOneTimePayments)
+	if err != nil {
+		return LifecycleReserveFunding{}, fmt.Errorf("costs.CalculateLifecycleReserveFunding: %w", err)
 	}
 	priceList := calc.PriceList
 	if priceList == nil {
@@ -156,123 +164,108 @@ func CalculateLifecycleReserveFunding(calc LifecycleReserveCalculation) (Lifecyc
 	}, nil
 }
 
-// CalculateAdditionalLockupRequired returns the incremental lockup for pieces
-// with the supplied raw payload sizes. pieceSizes must be non-empty and every
-// size must be between chain.MinUploadSize and chain.MaxUploadSize. A provided
-// CurrentDataSetLeafCount is ignored for a new dataset; an existing dataset
-// requires a non-negative leaf count. Invalid inputs return ErrInvalidArgument.
-// A nil price list uses zero-value prices.
-func CalculateAdditionalLockupRequired(
-	pieceSizes []uint64,
-	currentDataSetLeafCount *big.Int,
-	priceList *warmstorage.PriceList,
-	lockupPeriod *big.Int,
-	isNewDataSet bool,
-	enableCDN bool,
-) (AdditionalLockup, error) {
+// CalculateAdditionalLockupRequired bounds the additional lockup across all
+// batch groupings, including lifecycle reserve replenishment. A nil price
+// list uses zero prices. It does not modify its inputs.
+func CalculateAdditionalLockupRequired(calc AdditionalLockupCalculation) (AdditionalLockup, error) {
 	const op = "costs.CalculateAdditionalLockupRequired"
-	if err := validatePieceSizes(pieceSizes); err != nil {
+	if err := validatePieceSizes(calc.PieceSizes); err != nil {
 		return AdditionalLockup{}, fmt.Errorf("%s: %w", op, err)
 	}
-	currentLeaves, err := resolveCurrentLeafCount(isNewDataSet, currentDataSetLeafCount)
+	state, err := resolveDataSetCostState(
+		calc.IsNewDataSet,
+		calc.CurrentDataSetLeafCount,
+		calc.CurrentLifecycleReserveBalance,
+		calc.PendingOneTimePayments,
+		calc.PDPEndEpoch,
+		calc.Pricing,
+	)
 	if err != nil {
 		return AdditionalLockup{}, fmt.Errorf("%s: %w", op, err)
 	}
-	return calculateAdditionalLockupRequired(
-		pieceSizesToLeafCount(pieceSizes),
-		currentLeaves,
-		priceList,
-		lockupPeriod,
-		isNewDataSet,
-		enableCDN,
-	), nil
+	period := calc.LockupPeriod
+	if period == nil || period.Sign() <= 0 {
+		period = requiredLockupPeriod(calc.PriceList)
+	}
+	target := uploadCostTarget{isNewDataSet: calc.IsNewDataSet, withCDN: calc.EnableCDN, state: state}
+	lockup, _, err := calculateAdditionalLockupRequired(
+		calc.PieceSizes, pieceSizesToLeafCount(calc.PieceSizes), calc.PriceList, period, target,
+	)
+	if err != nil {
+		return AdditionalLockup{}, fmt.Errorf("%s: %w", op, err)
+	}
+	return lockup, nil
 }
 
 func calculateAdditionalLockupRequired(
+	pieceSizes []uint64,
 	addedLeaves *big.Int,
-	currentDataSetLeafCount *big.Int,
 	priceList *warmstorage.PriceList,
-	lockupPeriod *big.Int,
-	isNewDataSet bool,
-	enableCDN bool,
-) AdditionalLockup {
-	currentLeaves := new(big.Int)
-	if !isNewDataSet && currentDataSetLeafCount != nil {
-		currentLeaves.Set(currentDataSetLeafCount)
-	}
-	finalLeaves := new(big.Int).Add(currentLeaves, addedLeaves)
-	finalSize := leafCountToBillableBytes(finalLeaves)
+	defaultPeriod *big.Int,
+	target uploadCostTarget,
+) (AdditionalLockup, EffectiveRate, error) {
 	if priceList == nil {
 		priceList = &warmstorage.PriceList{}
 	}
-
-	var rateDelta *big.Int
-	if currentLeaves.Sign() > 0 {
-		newRate := CalculateEffectiveRate(
-			finalSize,
-			priceList.Rates.StoragePerTiBPerMonth,
-			priceList.Rates.DatasetFeePerMonth,
-			chain.EpochsPerMonth,
-		)
-		currentRate := CalculateEffectiveRate(
-			leafCountToBillableBytes(currentLeaves),
-			priceList.Rates.StoragePerTiBPerMonth,
-			priceList.Rates.DatasetFeePerMonth,
-			chain.EpochsPerMonth,
-		)
-		rateDelta = new(big.Int).Sub(newRate.RatePerEpoch, currentRate.RatePerEpoch)
-		if rateDelta.Sign() < 0 {
-			rateDelta.SetInt64(0)
-		}
-	} else {
-		newRate := CalculateEffectiveRate(
-			finalSize,
-			priceList.Rates.StoragePerTiBPerMonth,
-			priceList.Rates.DatasetFeePerMonth,
-			chain.EpochsPerMonth,
-		)
-		rateDelta = new(big.Int).Set(newRate.RatePerEpoch)
+	state := target.state
+	reserve, err := CalculateLifecycleReserveFunding(LifecycleReserveCalculation{
+		PriceList:                      priceList,
+		PieceSizes:                     pieceSizes,
+		IsNewDataSet:                   target.isNewDataSet,
+		CurrentLifecycleReserveBalance: state.reserveBalance,
+		PendingOneTimePayments:         state.pendingPayments,
+	})
+	if err != nil {
+		return AdditionalLockup{}, EffectiveRate{}, err
 	}
+	rate := CalculateEffectiveRate(
+		leafCountToBillableBytes(new(big.Int).Add(state.leaves, addedLeaves)),
+		priceList.Rates.StoragePerTiBPerMonth,
+		priceList.Rates.DatasetFeePerMonth,
+		chain.EpochsPerMonth,
+	)
 
-	effectiveLockupPeriod := copyBigOrDefault(lockupPeriod, priceList.Lockups.DefaultLockupPeriod)
-	if effectiveLockupPeriod.Sign() <= 0 {
-		effectiveLockupPeriod.SetInt64(DefaultLockupPeriod)
+	peakRate := rate.RatePerEpoch
+	if state.paymentRate.Cmp(peakRate) > 0 {
+		peakRate = state.paymentRate
 	}
-	streamingLockup := new(big.Int).Mul(rateDelta, effectiveLockupPeriod)
-
-	lifecycleLockup := new(big.Int)
-	if isNewDataSet {
-		lifecycleLockup.Set(zeroBig(priceList.Lockups.LifecycleReserveTarget))
+	// Replenishment resets the period before the payment rate changes.
+	peakPeriod := state.lockupPeriod
+	if target.isNewDataSet || (reserve.ReserveReplenishment.Sign() > 0 && defaultPeriod.Cmp(peakPeriod) > 0) {
+		peakPeriod = defaultPeriod
 	}
+	rateDelta := new(big.Int).Sub(peakRate, state.paymentRate)
+	streamingLockup := new(big.Int).Mul(peakRate, peakPeriod)
+	streamingLockup.Sub(streamingLockup, new(big.Int).Mul(state.paymentRate, state.lockupPeriod))
 
 	cdnLockup := new(big.Int)
 	cacheMissLockup := new(big.Int)
-	if isNewDataSet && enableCDN {
+	if target.isNewDataSet && target.withCDN {
 		cdnLockup.Set(zeroBig(priceList.Lockups.CDNLockupAmount))
 		cacheMissLockup.Set(zeroBig(priceList.Lockups.CacheMissLockupAmount))
 	}
 
-	totalLockup := new(big.Int).Add(streamingLockup, lifecycleLockup)
+	totalLockup := new(big.Int).Add(streamingLockup, reserve.Total)
 	totalLockup.Add(totalLockup, cdnLockup)
 	totalLockup.Add(totalLockup, cacheMissLockup)
 
 	return AdditionalLockup{
 		RateDeltaPerEpoch:    rateDelta,
 		StreamingLockup:      streamingLockup,
-		LifecycleLockup:      lifecycleLockup,
-		ReserveReplenishment: new(big.Int),
+		LifecycleLockup:      reserve.InitialLockup,
+		ReserveReplenishment: reserve.ReserveReplenishment,
 		CDNLockup:            cdnLockup,
 		CacheMissLockup:      cacheMissLockup,
 		Total:                totalLockup,
-	}
+	}, rate, nil
 }
 
 // CalculateDepositNeeded computes the USDFC deposit required to cover lockup,
 // runway, and buffer.
 //
-// Extra runway and buffer use the post-upload account rate. The buffer is
-// skipped only for a single new data set committed in one operation on an
-// account with zero current lockup rate.
+// Extra runway and buffer cover the current rate plus all increases.
+// The buffer is skipped only for a single new data set committed in one
+// operation on an account with zero current lockup rate.
 //
 // Nil *big.Int fields are treated as zero. Negative epoch counts are clamped
 // to zero. The calculation does not modify its inputs.

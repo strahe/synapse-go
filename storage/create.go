@@ -59,10 +59,6 @@ type UploadContextSelection struct {
 func (s *Service) NewProviderContext(ctx context.Context, providerID types.BigInt, opts NewProviderContextOptions) (*ProviderContext, error) {
 	const op = "storage.Service.NewProviderContext"
 	providerID = copyBigInt(providerID)
-	opts = NewProviderContextOptions{
-		DataSetMetadata: cloneStringMap(opts.DataSetMetadata),
-		WithCDN:         copyBoolPtr(opts.WithCDN),
-	}
 	if err := s.checkInit(); err != nil {
 		return nil, err
 	}
@@ -72,7 +68,10 @@ func (s *Service) NewProviderContext(ctx context.Context, providerID types.BigIn
 	if s.contextResolver == nil {
 		return nil, fmt.Errorf("%s: %w: context resolver not configured", op, ErrUninitialized)
 	}
-	resolved := s.resolveNewProviderContextOptions(opts)
+	resolved, err := s.resolveNewProviderContextOptions(opts)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
 	storageCtx, err := s.contextResolver.ResolveProviderContext(ctx, copyBigInt(providerID), resolved)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
@@ -170,8 +169,12 @@ func (s *Service) SelectUploadContexts(ctx context.Context, opts SelectUploadCon
 	return selection, nil
 }
 
-func (s *Service) resolveNewProviderContextOptions(opts NewProviderContextOptions) NewProviderContextOptions {
-	metadata := cloneStringMap(opts.DataSetMetadata)
+func (s *Service) resolveNewProviderContextOptions(opts NewProviderContextOptions) (NewProviderContextOptions, error) {
+	withCDN := resolveBoolDefault(opts.WithCDN, s.defaultWithCDN)
+	metadata, err := normalizedDataSetMetadata(opts.DataSetMetadata, withCDN)
+	if err != nil {
+		return NewProviderContextOptions{}, err
+	}
 	if s.source != "" {
 		if metadata == nil {
 			metadata = make(map[string]string, 1)
@@ -182,18 +185,21 @@ func (s *Service) resolveNewProviderContextOptions(opts NewProviderContextOption
 	}
 	return NewProviderContextOptions{
 		DataSetMetadata: metadata,
-		WithCDN:         boolPtr(resolveBoolDefault(opts.WithCDN, s.defaultWithCDN)),
-	}
+		WithCDN:         &withCDN,
+	}, nil
 }
 
 func (s *Service) resolveSelectProviderContextOptions(opts SelectProviderContextOptions) (SelectProviderContextOptions, error) {
 	if err := validateNonZeroIDs("ExcludeProviderID", opts.ExcludeProviderIDs...); err != nil {
 		return SelectProviderContextOptions{}, err
 	}
-	providerOpts := s.resolveNewProviderContextOptions(NewProviderContextOptions{
+	providerOpts, err := s.resolveNewProviderContextOptions(NewProviderContextOptions{
 		DataSetMetadata: opts.DataSetMetadata,
 		WithCDN:         opts.WithCDN,
 	})
+	if err != nil {
+		return SelectProviderContextOptions{}, err
+	}
 	return SelectProviderContextOptions{
 		ExcludeProviderIDs: cloneBigIntSlice(opts.ExcludeProviderIDs),
 		DataSetMetadata:    providerOpts.DataSetMetadata,

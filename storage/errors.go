@@ -49,6 +49,13 @@ var ErrEndorsementsNotConfigured = spregistry.ErrEndorsementsNotConfigured
 // active, and healthy for the requested automatic upload selection.
 var ErrNoEndorsedProvider = errors.New("storage: no eligible endorsed provider")
 
+// ErrUploadTargetPending indicates a shared target is being created, is
+// not yet visible or changed during pricing. Retry [Service.Prepare].
+var ErrUploadTargetPending = errors.New("storage: shared upload target is pending")
+
+// ErrUnsupportedStorageTerms matches data sets with unknown or non-default storage terms.
+var ErrUnsupportedStorageTerms = warmstorage.ErrUnsupportedStorageTerms
+
 // ErrDataSetUnavailable is returned when a data set does not exist or is no
 // longer live. It aliases the canonical warmstorage sentinel.
 var ErrDataSetUnavailable = warmstorage.ErrDataSetUnavailable

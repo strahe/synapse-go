@@ -425,7 +425,9 @@ func TestGetUploadCosts_DepositExcludesFeesButIncludesReserveReplenishment(t *te
 	existingDataSet, err := svc.GetUploadCosts(context.Background(), common.Address{}, []uint64{1024}, &UploadCostOptions{
 		CurrentDataSetLeafCount:        new(big.Int),
 		CurrentLifecycleReserveBalance: bi(19),
+		PendingOneTimePayments:         bi(0),
 		PDPEndEpoch:                    &endEpoch,
+		Pricing:                        railPricing(0, DefaultLockupPeriod),
 		BufferEpochs:                   &zeroBuffer,
 	})
 	if err != nil {
@@ -442,7 +444,9 @@ func TestCostServices_ReturnAccountUsedForDeposit(t *testing.T) {
 	existing := MultiContextRef{
 		CurrentDataSetLeafCount:        bi(1 << 20),
 		CurrentLifecycleReserveBalance: usdfcFrac(4),
+		PendingOneTimePayments:         bi(0),
 		PDPEndEpoch:                    &endEpoch,
+		Pricing:                        railPricing(0, DefaultLockupPeriod),
 	}
 	for _, tc := range []struct {
 		name          string
@@ -689,6 +693,7 @@ func TestUploadCostOptions_OnlyExposeCurrentFields(t *testing.T) {
 		"CurrentLifecycleReserveBalance",
 		"PendingOneTimePayments",
 		"PDPEndEpoch",
+		"Pricing",
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("UploadCostOptions fields=%v want %v", got, want)

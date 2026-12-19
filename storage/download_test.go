@@ -1338,7 +1338,7 @@ func TestContextPullRejectsInvalidHTTPResponseBeforeProgress(t *testing.T) {
 	res, err := storageCtx.Pull(callCtx, PullRequest{
 		Pieces:     []cid.Cid{info.CIDv2},
 		From:       func(cid.Cid) string { return "https://source.example/piece" },
-		ExtraData:  []byte{0x01},
+		ExtraData:  mustProviderPullAuthorization(t, info.CIDv2),
 		OnProgress: func(cid.Cid, PullStatus) { progress++ },
 	})
 	if !errors.Is(err, pdp.ErrInvalidStatus) || res != nil || requests.Load() != 1 || progress != 0 {

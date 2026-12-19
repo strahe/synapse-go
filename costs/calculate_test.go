@@ -6,6 +6,8 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
+
 	"github.com/strahe/synapse-go/chain"
 	"github.com/strahe/synapse-go/types"
 	"github.com/strahe/synapse-go/warmstorage"
@@ -44,10 +46,16 @@ func defaultPriceList() *warmstorage.PriceList {
 	}
 }
 
+func railPricing(rate, period int64) *DataSetPricing {
+	return &DataSetPricing{StorageTermsID: new(common.Hash), PaymentRate: bi(rate), LockupPeriod: bi(period)}
+}
+
 func existingUploadCostOptions(leaves *big.Int) *UploadCostOptions {
 	return &UploadCostOptions{
 		CurrentDataSetLeafCount:        leaves,
+		Pricing:                        railPricing(0, DefaultLockupPeriod),
 		CurrentLifecycleReserveBalance: usdfc(1_000_000),
+		PendingOneTimePayments:         bi(0),
 		PDPEndEpoch:                    new(types.Epoch),
 	}
 }
@@ -55,7 +63,9 @@ func existingUploadCostOptions(leaves *big.Int) *UploadCostOptions {
 func existingMultiContextRef(leaves *big.Int) MultiContextRef {
 	return MultiContextRef{
 		CurrentDataSetLeafCount:        leaves,
+		Pricing:                        railPricing(0, DefaultLockupPeriod),
 		CurrentLifecycleReserveBalance: usdfc(1_000_000),
+		PendingOneTimePayments:         bi(0),
 		PDPEndEpoch:                    new(types.Epoch),
 	}
 }
@@ -157,6 +167,7 @@ func TestCalculateLifecycleReserveFunding(t *testing.T) {
 			name: "existing reserve remains sufficient",
 			calc: LifecycleReserveCalculation{
 				PriceList: priceList, PieceSizes: []uint64{chain.MinUploadSize}, CurrentLifecycleReserveBalance: bi(50),
+				PendingOneTimePayments: bi(0),
 			},
 			wantFinal: 40,
 		},
@@ -164,6 +175,7 @@ func TestCalculateLifecycleReserveFunding(t *testing.T) {
 			name: "threshold equality does not replenish",
 			calc: LifecycleReserveCalculation{
 				PriceList: priceList, PieceSizes: []uint64{chain.MinUploadSize}, CurrentLifecycleReserveBalance: bi(20),
+				PendingOneTimePayments: bi(0),
 			},
 			wantFinal: 10,
 		},
@@ -171,6 +183,7 @@ func TestCalculateLifecycleReserveFunding(t *testing.T) {
 			name: "below threshold replenishes",
 			calc: LifecycleReserveCalculation{
 				PriceList: priceList, PieceSizes: []uint64{chain.MinUploadSize}, CurrentLifecycleReserveBalance: bi(19),
+				PendingOneTimePayments: bi(0),
 			},
 			wantRefill: 91, wantTotal: 91, wantFinal: 100,
 		},
@@ -185,6 +198,7 @@ func TestCalculateLifecycleReserveFunding(t *testing.T) {
 			name: "multiple pieces can trigger multiple replenishments",
 			calc: LifecycleReserveCalculation{
 				PriceList: priceList, PieceSizes: slices.Repeat([]uint64{chain.MinUploadSize}, 12), CurrentLifecycleReserveBalance: bi(20),
+				PendingOneTimePayments: bi(0),
 			},
 			wantRefill: 200, wantTotal: 200, wantFinal: 100,
 		},
@@ -194,6 +208,7 @@ func TestCalculateLifecycleReserveFunding(t *testing.T) {
 				PriceList:                      fwssPriceList(),
 				PieceSizes:                     slices.Repeat([]uint64{1 << 20}, 43),
 				CurrentLifecycleReserveBalance: bi(35e15),
+				PendingOneTimePayments:         bi(0),
 			},
 			wantRefill: 602e15, wantTotal: 602e15, wantFinal: 500e15,
 		},
@@ -215,10 +230,11 @@ func TestCalculateLifecycleReserveFunding(t *testing.T) {
 
 func TestCalculateLifecycleReserveFunding_RejectsInvalidState(t *testing.T) {
 	tests := []LifecycleReserveCalculation{
-		{PieceSizes: []uint64{chain.MinUploadSize}},
-		{PieceSizes: []uint64{chain.MinUploadSize}, CurrentLifecycleReserveBalance: bi(-1)},
+		{PieceSizes: []uint64{chain.MinUploadSize}, PendingOneTimePayments: bi(0)},
+		{PieceSizes: []uint64{chain.MinUploadSize}, CurrentLifecycleReserveBalance: bi(0)},
+		{PieceSizes: []uint64{chain.MinUploadSize}, CurrentLifecycleReserveBalance: bi(-1), PendingOneTimePayments: bi(0)},
 		{PieceSizes: []uint64{chain.MinUploadSize}, CurrentLifecycleReserveBalance: new(big.Int), PendingOneTimePayments: bi(-1)},
-		{PieceSizes: []uint64{chain.MinUploadSize - 1}, CurrentLifecycleReserveBalance: new(big.Int)},
+		{PieceSizes: []uint64{chain.MinUploadSize - 1}, CurrentLifecycleReserveBalance: new(big.Int), PendingOneTimePayments: bi(0)},
 	}
 	for _, calc := range tests {
 		got, err := CalculateLifecycleReserveFunding(calc)
@@ -254,7 +270,7 @@ func TestCalculateLifecycleReserveFunding_DoesNotModifyInputs(t *testing.T) {
 }
 
 func TestCalculateAdditionalLockupRequired_NilPriceListUsesZeroValues(t *testing.T) {
-	lockup, err := CalculateAdditionalLockupRequired([]uint64{chain.MinUploadSize}, nil, nil, nil, true, true)
+	lockup, err := CalculateAdditionalLockupRequired(AdditionalLockupCalculation{PieceSizes: []uint64{chain.MinUploadSize}, IsNewDataSet: true, EnableCDN: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,14 +287,13 @@ func TestCalculateAdditionalLockupRequired_NilPriceListUsesZeroValues(t *testing
 
 func TestCalculateAdditionalLockupRequired_NewCDNDataSetBreakdown(t *testing.T) {
 	priceList := defaultPriceList()
-	lockup, err := CalculateAdditionalLockupRequired(
-		[]uint64{chain.MaxUploadSize},
-		nil,
-		priceList,
-		priceList.Lockups.DefaultLockupPeriod,
-		true,
-		true,
-	)
+	lockup, err := CalculateAdditionalLockupRequired(AdditionalLockupCalculation{
+		PieceSizes:   []uint64{chain.MaxUploadSize},
+		PriceList:    priceList,
+		LockupPeriod: priceList.Lockups.DefaultLockupPeriod,
+		IsNewDataSet: true,
+		EnableCDN:    true,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,7 +311,9 @@ func TestCalculateAdditionalLockupRequired_NewCDNDataSetBreakdown(t *testing.T) 
 	if lockup.CacheMissLockup.Cmp(priceList.Lockups.CacheMissLockupAmount) != 0 {
 		t.Fatalf("CacheMissLockup=%s want %s", lockup.CacheMissLockup, priceList.Lockups.CacheMissLockupAmount)
 	}
+	assertBigIntEquals(t, "ReserveReplenishment", lockup.ReserveReplenishment, usdfcFrac(6))
 	wantTotal := new(big.Int).Add(lockup.StreamingLockup, lockup.LifecycleLockup)
+	wantTotal.Add(wantTotal, lockup.ReserveReplenishment)
 	wantTotal.Add(wantTotal, lockup.CDNLockup)
 	wantTotal.Add(wantTotal, lockup.CacheMissLockup)
 	if lockup.Total.Cmp(wantTotal) != 0 {
@@ -306,14 +323,16 @@ func TestCalculateAdditionalLockupRequired_NewCDNDataSetBreakdown(t *testing.T) 
 
 func TestCalculateAdditionalLockupRequired_ExistingDataSetUsesRateDeltaOnly(t *testing.T) {
 	priceList := defaultPriceList()
-	lockup, err := CalculateAdditionalLockupRequired(
-		[]uint64{chain.MaxUploadSize},
-		bi(chain.TiB),
-		priceList,
-		priceList.Lockups.DefaultLockupPeriod,
-		false,
-		true,
-	)
+	lockup, err := CalculateAdditionalLockupRequired(AdditionalLockupCalculation{
+		PieceSizes:                     []uint64{chain.MaxUploadSize},
+		PriceList:                      priceList,
+		CurrentDataSetLeafCount:        bi(chain.TiB),
+		CurrentLifecycleReserveBalance: usdfc(1),
+		PendingOneTimePayments:         bi(0),
+		PDPEndEpoch:                    new(types.Epoch),
+		Pricing:                        railPricing(100, DefaultLockupPeriod),
+		EnableCDN:                      true,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,15 +344,17 @@ func TestCalculateAdditionalLockupRequired_ExistingDataSetUsesRateDeltaOnly(t *t
 	}
 }
 
-func TestCalculateAdditionalLockupRequired_RejectsNegativeExistingLeafCount(t *testing.T) {
-	lockup, err := CalculateAdditionalLockupRequired(
-		[]uint64{128},
-		bi(-1),
-		defaultPriceList(),
-		nil,
-		false,
-		false,
-	)
+func TestCalculateAdditionalLockupRequired_RequiresExistingState(t *testing.T) {
+	calc := AdditionalLockupCalculation{
+		PieceSizes:                     []uint64{128},
+		PriceList:                      defaultPriceList(),
+		CurrentDataSetLeafCount:        bi(-1),
+		CurrentLifecycleReserveBalance: usdfc(1),
+		PendingOneTimePayments:         bi(0),
+		PDPEndEpoch:                    new(types.Epoch),
+		Pricing:                        railPricing(0, DefaultLockupPeriod),
+	}
+	lockup, err := CalculateAdditionalLockupRequired(calc)
 	if !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("error=%v want ErrInvalidArgument", err)
 	}
@@ -341,14 +362,16 @@ func TestCalculateAdditionalLockupRequired_RejectsNegativeExistingLeafCount(t *t
 		t.Fatalf("lockup=%+v want zero value", lockup)
 	}
 
-	if _, err := CalculateAdditionalLockupRequired(
-		[]uint64{128},
-		bi(-1),
-		defaultPriceList(),
-		nil,
-		true,
-		false,
-	); err != nil {
+	calc.CurrentDataSetLeafCount = bi(0)
+	calc.PendingOneTimePayments = nil
+	if _, err := CalculateAdditionalLockupRequired(calc); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("missing pending payments: %v, want ErrInvalidArgument", err)
+	}
+
+	calc.IsNewDataSet = true
+	calc.CurrentDataSetLeafCount = bi(-1)
+	calc.Pricing = &DataSetPricing{}
+	if _, err := CalculateAdditionalLockupRequired(calc); err != nil {
 		t.Fatalf("new dataset should ignore current leaf count: %v", err)
 	}
 }

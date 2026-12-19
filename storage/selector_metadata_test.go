@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+
 	"github.com/strahe/synapse-go/internal/idconv"
 	"github.com/strahe/synapse-go/spregistry"
 	"github.com/strahe/synapse-go/types"
@@ -78,6 +80,7 @@ func TestServiceResolverSelectUploadContexts_ExactMetadata(t *testing.T) {
 			providerID := testID(1)
 			dataSets := []*warmstorage.EnhancedDataSetInfo{{
 				DataSetInfo: warmstorage.DataSetInfo{
+					StorageTermsID:  new(common.Hash),
 					DataSetID:       testID(11),
 					ClientDataSetID: testID(101),
 					ProviderID:      providerID,
@@ -91,6 +94,7 @@ func TestServiceResolverSelectUploadContexts_ExactMetadata(t *testing.T) {
 			if tt.includeMatchingSet {
 				dataSets = append(dataSets, &warmstorage.EnhancedDataSetInfo{
 					DataSetInfo: warmstorage.DataSetInfo{
+						StorageTermsID:  new(common.Hash),
 						DataSetID:       testID(12),
 						ClientDataSetID: testID(102),
 						ProviderID:      providerID,
@@ -151,8 +155,8 @@ func TestServiceResolver_MetadataFetchStopsAtFirstWritableMatch(t *testing.T) {
 		approvedProviderIDs: []types.BigInt{providerID},
 		activeProviders:     []spregistry.PDPProvider{testPDPProvider(providerID, "https://sp1.example.com")},
 		clientDataSets: []*warmstorage.DataSetInfo{
-			{DataSetID: testID(1), ProviderID: providerID, ClientDataSetID: testID(1)},
-			{DataSetID: testID(2), ProviderID: providerID, ClientDataSetID: testID(2)},
+			{StorageTermsID: new(common.Hash), DataSetID: testID(1), ProviderID: providerID, ClientDataSetID: testID(1)},
+			{StorageTermsID: new(common.Hash), DataSetID: testID(2), ProviderID: providerID, ClientDataSetID: testID(2)},
 		},
 		dataSetMetadata: map[string]map[string]string{
 			testIDKey(1): {"source": "app"},
@@ -193,7 +197,7 @@ func TestServiceResolver_MetadataFetchUsesCallerContextBudget(t *testing.T) {
 		approvedProviderIDs: []types.BigInt{providerID},
 		activeProviders:     []spregistry.PDPProvider{testPDPProvider(providerID, "https://sp1.example.com")},
 		clientDataSets: []*warmstorage.DataSetInfo{
-			{DataSetID: testID(1), ProviderID: providerID, ClientDataSetID: testID(1)},
+			{StorageTermsID: new(common.Hash), DataSetID: testID(1), ProviderID: providerID, ClientDataSetID: testID(1)},
 		},
 		dataSetMetadata: map[string]map[string]string{
 			testIDKey(1): {"source": "app"},
@@ -238,8 +242,8 @@ func TestServiceResolver_MetadataFetchErrorRejectsReuse(t *testing.T) {
 		approvedProviderIDs: []types.BigInt{providerID},
 		activeProviders:     []spregistry.PDPProvider{testPDPProvider(providerID, "https://sp1.example.com")},
 		clientDataSets: []*warmstorage.DataSetInfo{
-			{DataSetID: testID(1), ProviderID: providerID, ClientDataSetID: testID(1)},
-			{DataSetID: testID(2), ProviderID: providerID, ClientDataSetID: testID(2)},
+			{StorageTermsID: new(common.Hash), DataSetID: testID(1), ProviderID: providerID, ClientDataSetID: testID(1)},
+			{StorageTermsID: new(common.Hash), DataSetID: testID(2), ProviderID: providerID, ClientDataSetID: testID(2)},
 		},
 		dataSetMetadata: map[string]map[string]string{
 			testIDKey(2): {"source": "app", "env": "prod"},

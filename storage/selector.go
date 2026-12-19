@@ -284,17 +284,18 @@ func (r *ServiceResolver) ResolveProvider(ctx context.Context, providerID types.
 func (r *ServiceResolver) ResolveProviderContext(ctx context.Context, providerID types.BigInt, opts NewProviderContextOptions) (*ProviderContext, error) {
 	const op = "storage.ServiceResolver.ResolveProviderContext"
 	providerID = copyBigInt(providerID)
-	opts = NewProviderContextOptions{
-		DataSetMetadata: cloneStringMap(opts.DataSetMetadata),
-		WithCDN:         copyBoolPtr(opts.WithCDN),
+	withCDN := resolveBoolDefault(opts.WithCDN, false)
+	metadata, err := normalizedDataSetMetadata(opts.DataSetMetadata, withCDN)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
 	}
 	provider, err := r.ResolveProvider(ctx, providerID)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
 	return r.buildProviderContext(op, provider, ContextFactoryOptions{
-		DataSetMetadata: cloneStringMap(opts.DataSetMetadata),
-		WithCDN:         resolveBoolDefault(opts.WithCDN, false),
+		DataSetMetadata: metadata,
+		WithCDN:         withCDN,
 	})
 }
 
@@ -367,6 +368,7 @@ func (r *ServiceResolver) SelectProviderContext(ctx context.Context, opts Select
 }
 
 // SelectUploadContexts selects writable targets in stable provider order.
+// Only data sets with known default storage terms can be reused.
 func (r *ServiceResolver) SelectUploadContexts(ctx context.Context, opts SelectUploadContextsOptions) (*UploadContextSelection, error) {
 	const op = "storage.ServiceResolver.SelectUploadContexts"
 	opts = SelectUploadContextsOptions{
@@ -496,6 +498,10 @@ func (r *ServiceResolver) autoSelect(ctx context.Context, opts SelectUploadConte
 	if count <= 0 {
 		return nil, fmt.Errorf("storage.ServiceResolver.SelectUploadContexts: %w: Copies must be greater than zero", ErrInvalidArgument)
 	}
+	requestedMetadata, err := normalizedDataSetMetadata(opts.DataSetMetadata, resolveBoolDefault(opts.WithCDN, false))
+	if err != nil {
+		return nil, err
+	}
 	requireEndorsedPrimary := !opts.AllowUnendorsedPrimary
 	var endorsedSet map[string]struct{}
 	if requireEndorsedPrimary {
@@ -560,7 +566,6 @@ func (r *ServiceResolver) autoSelect(ctx context.Context, opts SelectUploadConte
 		selectableProviders := selectableProviderSet(providers, approvedSet)
 		providersWithDetails = detailedCandidateProviders(detailedDataSets, selectableProviders)
 	}
-	requestedMetadata := dataSetMetadataFromOptions(opts)
 	withDataSet := make([]autoSelectCandidate, 0, min(count, len(providers)))
 	withLegacyDataSet := make([]autoSelectCandidate, 0, min(count, len(providers)))
 	withoutDataSet := make([]autoSelectCandidate, 0, min(count, len(providers)))
@@ -854,7 +859,7 @@ func (r *ServiceResolver) getAllApprovedProviderIDs(ctx context.Context) ([]type
 func (r *ServiceResolver) selectMatchingDataSetWithWritable(ctx context.Context, providerID types.BigInt, dataSets []*warmstorage.DataSetInfo, requestedMetadata map[string]string, requireWritable bool) (*types.BigInt, *types.BigInt, map[string]string, error) {
 	matching := make([]*warmstorage.DataSetInfo, 0, len(dataSets))
 	for _, dataSet := range dataSets {
-		if dataSet == nil {
+		if dataSet == nil || !dataSet.HasDefaultStorageTerms() {
 			continue
 		}
 		if dataSet.DataSetID.IsZero() || !dataSet.ProviderID.Equal(providerID) || dataSet.PDPEndEpoch != 0 {
@@ -1115,7 +1120,7 @@ func selectMatchingDetailedDataSet(providerID types.BigInt, dataSets []*warmstor
 	var best *warmstorage.EnhancedDataSetInfo
 	var bestHasPieces bool
 	for _, dataSet := range dataSets {
-		if dataSet == nil {
+		if dataSet == nil || !dataSet.HasDefaultStorageTerms() {
 			continue
 		}
 		if dataSet.DataSetID.IsZero() || !dataSet.ProviderID.Equal(providerID) {
@@ -1213,17 +1218,6 @@ func buildProvider(provider spregistry.PDPProvider) Provider {
 
 func metadataMatches(dataSetMetadata, requestedMetadata map[string]string) bool {
 	return maps.Equal(dataSetMetadata, requestedMetadata)
-}
-
-func dataSetMetadataFromOptions(opts SelectUploadContextsOptions) map[string]string {
-	metadata := cloneStringMap(opts.DataSetMetadata)
-	if opts.WithCDN != nil && *opts.WithCDN {
-		if metadata == nil {
-			metadata = make(map[string]string, 1)
-		}
-		metadata["withCDN"] = ""
-	}
-	return metadata
 }
 
 func dedupeIDs(values []types.BigInt) []types.BigInt {
