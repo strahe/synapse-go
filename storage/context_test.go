@@ -1127,33 +1127,37 @@ func TestContextPullLimitBeforeResolvingSources(t *testing.T) {
 func TestContextPullRejectsUnrelatedOrMissingPiecesBeforeProgress(t *testing.T) {
 	info := mustPieceInfo(t)
 	other := testutil.PieceCIDv2WithRawSize(t, info.CIDv1, chain.MinUploadSize)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = fmt.Fprintf(w, `{"status":"complete","pieces":[{"pieceCid":%q,"status":"complete"}]}`, info.CIDv2.String())
-	}))
-	defer server.Close()
-	client, err := pdp.New(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := mustDataSetContext(t, client, testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)), WithRecordKeeper(testRecordKeeper()))
-	for name, pull := range map[string]func(context.Context, PullRequest) (*PullResult, error){"pull": c.Pull, "submit": c.SubmitPull} {
-		t.Run(name, func(t *testing.T) {
-			req := PullRequest{
-				Pieces:     []cid.Cid{other},
-				ExtraData:  []byte{1},
-				From:       func(cid.Cid) string { return "https://source.example.com/piece" },
-				OnProgress: func(cid.Cid, PullStatus) { t.Error("reported invalid progress") },
-			}
-			got, err := pull(t.Context(), req)
-			if got != nil || !errors.Is(err, pdp.ErrInvalidStatus) {
-				t.Fatalf("unrelated piece: result=%+v err=%v", got, err)
-			}
-			req.Pieces = append(req.Pieces, info.CIDv2)
-			got, err = pull(t.Context(), req)
-			if !errors.Is(err, pdp.ErrPullFailed) || got == nil || len(got.Pieces) != 1 || got.Pieces[0].PieceCID != info.CIDv2 {
-				t.Fatalf("missing piece: result=%+v err=%v", got, err)
-			}
-		})
+	for _, status := range []PullStatus{PullStatusComplete, PullStatusFailed} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprintf(w, `{"status":%q,"pieces":[{"pieceCid":%q,"status":%q}]}`, status, info.CIDv2.String(), status)
+		}))
+		t.Cleanup(server.Close)
+		client, err := pdp.New(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := mustDataSetContext(t, client, testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)), WithRecordKeeper(testRecordKeeper()))
+		for name, pull := range map[string]func(context.Context, PullRequest) (*PullResult, error){"pull": c.Pull, "submit": c.SubmitPull} {
+			t.Run(name+"/"+string(status), func(t *testing.T) {
+				req := PullRequest{
+					Pieces:     []cid.Cid{other},
+					ExtraData:  []byte{1},
+					From:       func(cid.Cid) string { return "https://source.example.com/piece" },
+					OnProgress: func(cid.Cid, PullStatus) { t.Error("reported invalid progress") },
+				}
+				got, err := pull(t.Context(), req)
+				if got != nil || !errors.Is(err, pdp.ErrInvalidStatus) {
+					t.Fatalf("unrelated piece: result=%+v err=%v", got, err)
+				}
+				req.Pieces = append(req.Pieces, info.CIDv2)
+				got, err = pull(t.Context(), req)
+				want := []PullPieceResult{{PieceCID: info.CIDv2, Status: status}}
+				if !errors.Is(err, pdp.ErrInvalidStatus) || !errors.Is(err, pdp.ErrPullFailed) ||
+					got == nil || got.Status != status || !slices.Equal(got.Pieces, want) {
+					t.Fatalf("missing piece: result=%+v err=%v", got, err)
+				}
+			})
+		}
 	}
 }
 

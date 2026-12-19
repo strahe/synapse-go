@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -214,6 +215,39 @@ func classifyAddPiecesStatus(op string, status *AddPiecesStatus) (transactionSta
 	default:
 		return transactionPending, invalidStatusf(op, `unknown txStatus "%s"`, providerErrorText(status.TxStatus))
 	}
+}
+
+func (c *Client) postCommit(ctx context.Context, endpoint string, payload any) (common.Hash, string, error) {
+	req, err := c.newPostJSONRequest(ctx, endpoint, payload)
+	if err != nil {
+		return common.Hash{}, "", err
+	}
+	client := *c.httpClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, _, err := c.doWithClient(&client, req, http.StatusCreated, http.StatusOK, http.StatusAccepted)
+	if err != nil {
+		return common.Hash{}, "", err
+	}
+
+	ref, err := url.Parse(resp.Header.Get("Location"))
+	if err != nil {
+		return common.Hash{}, "", fmt.Errorf("%w: %w", ErrLocationHeader, ErrInvalidStatusURL)
+	}
+	// A relative Location must supply its own hash, even if the base path ends in one.
+	switch path.Base(ref.Path) {
+	case ".", "..", "/":
+		return common.Hash{}, "", fmt.Errorf("%w: %w: missing transaction hash", ErrLocationHeader, ErrInvalidStatusURL)
+	}
+	u := req.URL.ResolveReference(ref)
+	if err := c.validateStatusURL(&url.URL{Scheme: u.Scheme, Host: u.Host}); err != nil {
+		return common.Hash{}, "", fmt.Errorf("%w: %w", ErrLocationHeader, err)
+	}
+	statusURL := u.String()
+	tx, err := StatusURLTransactionHash(statusURL)
+	if err != nil {
+		return common.Hash{}, "", fmt.Errorf("%w: %w", ErrLocationHeader, err)
+	}
+	return tx, statusURL, nil
 }
 
 func (c *Client) resolveStatusURL(ref string) (string, error) {

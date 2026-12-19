@@ -1817,15 +1817,16 @@ func TestCommitNonceOptionRejectsInvalidInputBeforeRequest(t *testing.T) {
 
 func TestGetCommitStatusReturnsPendingWithoutChainRead(t *testing.T) {
 	t.Parallel()
-	reader := &fakeFWSSDataSetReader{addedFn: recordedPieces(42, 8)}
 	client := &fakePDPProviderClient{getAddedFn: func(context.Context, string) (*pdp.AddPiecesStatus, error) {
 		return pendingAddStatus(), nil
 	}}
-	target := chainCheckDataSetContext(t, client, reader)
-
-	status, err := target.GetCommitStatus(context.Background(), chainCheckStatusURL(), WithCommitNonce(types.NewBigInt(99), 1))
-	if err != nil || status.State != CommitStatePending || reader.addedCalls != 0 {
-		t.Fatalf("status=%+v error=%v record reads=%d, want the pending status without a chain read", status, err, reader.addedCalls)
+	for _, ids := range [][]uint64{{8}, {8, 9}} {
+		reader := &fakeFWSSDataSetReader{addedFn: recordedPieces(42, ids...)}
+		target := chainCheckDataSetContext(t, client, reader)
+		status, err := target.GetCommitStatus(t.Context(), chainCheckStatusURL(), WithCommitNonce(types.NewBigInt(99), len(ids)))
+		if err != nil || status == nil || status.State != CommitStatePending || len(status.PieceIDs) != 0 || reader.addedCalls != 0 {
+			t.Fatalf("count=%d status=%+v error=%v record reads=%d, want pending without a chain read", len(ids), status, err, reader.addedCalls)
+		}
 	}
 }
 

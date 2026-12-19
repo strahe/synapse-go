@@ -150,7 +150,7 @@ func TestUploadBatchTimeoutIsolatesWaitersAndFlush(t *testing.T) {
 		}
 		target.waitCommitFn = func(ctx context.Context, _ CommitSubmission) (*CommitResult, error) {
 			<-ctx.Done()
-			return nil, ctx.Err()
+			return nil, &commitWaitStoppedError{ctxErr: ctx.Err(), lastStatus: pdp.ErrInvalidStatus}
 		}
 		first := batchTestPiece(t, "first")
 		a := enqueueBatchTestPiece(t, batcher, target, first)
@@ -158,7 +158,8 @@ func TestUploadBatchTimeoutIsolatesWaitersAndFlush(t *testing.T) {
 		check := func(err error) {
 			t.Helper()
 			timeout, ok := errors.AsType[*UploadCommitTimeoutError](err)
-			if !ok || len(timeout.Submission.PieceCIDs) != 2 || !timeout.Submission.PieceCIDs[0].Equals(first.PieceCID) {
+			if !ok || !errors.Is(timeout.LastStatusError, pdp.ErrInvalidStatus) ||
+				len(timeout.Submission.PieceCIDs) != 2 || !timeout.Submission.PieceCIDs[0].Equals(first.PieceCID) {
 				t.Fatalf("timeout=%v, want the original batch", err)
 			}
 			timeout.Submission.PieceCIDs[0] = cid.Undef

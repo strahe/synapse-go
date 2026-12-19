@@ -87,29 +87,9 @@ func (c *Client) AddPieces(ctx context.Context, dataSetID types.BigInt, pieces [
 		})
 	}
 	urlPath := path.Join("pdp/data-sets", dataSetID.String(), "pieces")
-	resp, _, err := c.postJSON(ctx, urlPath, wire,
-		http.StatusCreated, http.StatusOK, http.StatusAccepted)
+	tx, statusURL, err := c.postCommit(ctx, urlPath, wire)
 	if err != nil {
 		return nil, err
-	}
-	loc := resp.Header.Get("Location")
-	hashHex := lastPathSegment(loc)
-	if loc == "" || hashHex == "" {
-		return nil, fmt.Errorf("%w: missing transaction status location", ErrLocationHeader)
-	}
-	if !strings.HasPrefix(hashHex, "0x") {
-		hashHex = "0x" + hashHex
-	}
-	if !common.IsHexHash(hashHex) {
-		return nil, fmt.Errorf("%w: invalid transaction hash in Location", ErrLocationHeader)
-	}
-	tx := common.HexToHash(hashHex)
-	if tx == (common.Hash{}) {
-		return nil, fmt.Errorf("%w: zero transaction hash in Location", ErrLocationHeader)
-	}
-	statusURL, err := c.resolveStatusURL(loc)
-	if err != nil {
-		return nil, fmt.Errorf("pdp.AddPieces: resolve status URL: %w", err)
 	}
 	return &AddPiecesResult{TxHash: tx, StatusURL: statusURL}, nil
 }

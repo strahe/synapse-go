@@ -145,7 +145,7 @@ type PullRequest struct {
 	// usually from PresignForCommit. Oversized payloads are rejected before
 	// submission.
 	ExtraData []byte
-	// OnProgress is invoked for each piece status in every provider response.
+	// OnProgress runs for each piece status in a valid provider response.
 	// It may be nil. Direct Pull and SubmitPull calls do not recover callback
 	// panics.
 	OnProgress func(pieceCID cid.Cid, status PullStatus)

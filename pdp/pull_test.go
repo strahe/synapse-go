@@ -227,23 +227,67 @@ func TestPullPiecesMatchRequestedPieces(t *testing.T) {
 		ExtraData:    []byte{1},
 		Pieces:       []PullPieceInput{first, second},
 	}
-	a := PullPieceStatus{PieceCID: first.PieceCID.String(), Status: PullStatusComplete}
-	b := PullPieceStatus{PieceCID: second.PieceCID.String(), Status: PullStatusFailed}
+	complete := PullPieceStatus{PieceCID: first.PieceCID.String(), Status: PullStatusComplete}
+	failed := PullPieceStatus{PieceCID: second.PieceCID.String(), Status: PullStatusFailed}
 	pending := PullPieceStatus{PieceCID: first.PieceCID.String(), Status: PullStatusPending}
+	inProgress := PullPieceStatus{PieceCID: first.PieceCID.String(), Status: PullStatusInProgress}
+	retrying := PullPieceStatus{PieceCID: second.PieceCID.String(), Status: PullStatusRetrying}
+	newClient := func(t *testing.T, response PullResult) *Client {
+		t.Helper()
+		client, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(response)
+		}))
+		return client
+	}
 	for _, tc := range []struct {
-		name string
-		want PullResult
+		name    string
+		overall PullStatus
+		pieces  []PullPieceStatus
+		invalid bool
 	}{
-		{"partial progress", PullResult{Status: PullStatusPending, Pieces: []PullPieceStatus{pending}}},
-		{"reordered mixed result", PullResult{Status: PullStatusComplete, Pieces: []PullPieceStatus{b, a}}},
+		{"partial progress", PullStatusPending, []PullPieceStatus{pending}, false},
+		{"missing piece pending", PullStatusPending, []PullPieceStatus{complete}, false},
+		{"duplicate leaves one missing", PullStatusInProgress, []PullPieceStatus{complete, complete}, false},
+		{"missing piece retrying", PullStatusRetrying, []PullPieceStatus{inProgress}, false},
+		{"pending despite progress", PullStatusPending, []PullPieceStatus{inProgress}, true},
+		{"in progress despite retry", PullStatusInProgress, []PullPieceStatus{retrying}, true},
+		{"all pieces terminal", PullStatusInProgress, []PullPieceStatus{complete, failed}, true},
+		{"reordered mixed result", PullStatusComplete, []PullPieceStatus{failed, complete}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			client, _ := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				_ = json.NewEncoder(w).Encode(tc.want)
-			}))
+			response := PullResult{Status: tc.overall, Pieces: tc.pieces}
+			client := newClient(t, response)
 			got, err := client.PullPieces(t.Context(), req)
-			if err != nil || got.Status != tc.want.Status || !slices.Equal(got.Pieces, tc.want.Pieces) {
-				t.Fatalf("result=%+v err=%v, want %+v", got, err, tc.want)
+			if tc.invalid {
+				if got != nil || !errors.Is(err, ErrInvalidStatus) {
+					t.Fatalf("result=%+v err=%v, want nil and ErrInvalidStatus", got, err)
+				}
+				return
+			}
+			if err != nil || got.Status != tc.overall || !slices.Equal(got.Pieces, tc.pieces) {
+				t.Fatalf("result=%+v err=%v, want %+v", got, err, response)
+			}
+		})
+	}
+
+	for _, want := range []PullResult{
+		{Status: PullStatusComplete, Pieces: []PullPieceStatus{failed}},
+		{Status: PullStatusFailed, Pieces: []PullPieceStatus{complete}},
+	} {
+		t.Run(string(want.Status)+" missing piece", func(t *testing.T) {
+			client := newClient(t, want)
+			check := func(got *PullResult, err error) {
+				t.Helper()
+				if !errors.Is(err, ErrInvalidStatus) || !errors.Is(err, ErrPullFailed) ||
+					got == nil || got.Status != want.Status || !slices.Equal(got.Pieces, want.Pieces) {
+					t.Errorf("result=%+v err=%v, want %+v with ErrInvalidStatus and ErrPullFailed", got, err, want)
+				}
+			}
+			check(client.PullPieces(t.Context(), req))
+			var progress int
+			check(client.WaitForPullComplete(t.Context(), req, time.Millisecond, func(*PullResult) { progress++ }))
+			if progress != 0 {
+				t.Fatalf("callbacks=%d, want 0", progress)
 			}
 		})
 	}
@@ -590,37 +634,39 @@ func TestWaitForPullComplete_CompletesImmediately(t *testing.T) {
 }
 
 func TestWaitForPullComplete_EventuallyComplete(t *testing.T) {
-	pc := testPieceInfoV2(t).CIDv2
-	sourceURL := fmt.Sprintf("https://sp.example.com/piece/%s", pc.String())
-
-	// First two calls return pending; third returns complete.
+	info := testPieceInfoV2(t)
+	second := testutil.PieceCIDv2WithRawSize(t, info.CIDv1, info.RawSize+1)
+	firstDone := pullPieceRespItem{PieceCid: info.CIDv2.String(), Status: "complete"}
 	c, _ := pullTestServer(t, func(_ pullPiecesBody, callCount int) (int, pullResponse) {
-		if callCount < 3 {
-			return http.StatusOK, pullResponse{
-				Status: "pending",
-				Pieces: []pullPieceRespItem{{PieceCid: pc.String(), Status: "pending"}},
-			}
+		switch callCount {
+		case 1:
+			return http.StatusOK, pullResponse{Status: "pending"}
+		case 2:
+			return http.StatusOK, pullResponse{Status: "inProgress", Pieces: []pullPieceRespItem{firstDone}}
 		}
 		return http.StatusOK, pullResponse{
 			Status: "complete",
-			Pieces: []pullPieceRespItem{{PieceCid: pc.String(), Status: "complete"}},
+			Pieces: []pullPieceRespItem{firstDone, {PieceCid: second.String(), Status: "complete"}},
 		}
 	})
 
-	statusCount := 0
-	res, err := c.WaitForPullComplete(context.Background(), PullRequest{
+	var progress []PullStatus
+	res, err := c.WaitForPullComplete(t.Context(), PullRequest{
 		RecordKeeper: common.HexToAddress("0xabc"),
 		ExtraData:    []byte{0x01},
-		Pieces:       []PullPieceInput{{PieceCID: pc, SourceURL: sourceURL}},
-	}, 5*time.Millisecond, func(r *PullResult) { statusCount++ })
+		Pieces: []PullPieceInput{
+			{PieceCID: info.CIDv2, SourceURL: "https://sp.example.com/piece/" + info.CIDv2.String()},
+			{PieceCID: second, SourceURL: "https://sp.example.com/piece/" + second.String()},
+		},
+	}, time.Millisecond, func(r *PullResult) { progress = append(progress, r.Status) })
 	if err != nil {
 		t.Fatalf("WaitForPullComplete: %v", err)
 	}
 	if res.Status != PullStatusComplete {
 		t.Errorf("status=%q want complete", res.Status)
 	}
-	if statusCount < 2 {
-		t.Errorf("onStatus called %d times, want >= 2", statusCount)
+	if want := []PullStatus{PullStatusPending, PullStatusInProgress, PullStatusComplete}; !slices.Equal(progress, want) {
+		t.Errorf("progress=%v, want %v", progress, want)
 	}
 }
 

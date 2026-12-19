@@ -3,7 +3,9 @@ package storage
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
@@ -20,54 +22,95 @@ import (
 
 func TestSubmitLostResponseKeepsSignedBatch(t *testing.T) {
 	for _, kind := range []CommitKind{CommitKindAddPieces, CommitKindCreateAndAdd} {
-		t.Run(string(kind), func(t *testing.T) {
-			pieces := compactTestPieces(t, 2)
-			want := pieceCIDs(pieces)
-			ref := testDataSetRef(types.NewBigInt(42), types.NewBigInt(7))
-			var signed []byte
-			var posts int
-			client := &fakePDPProviderClient{
-				addPiecesFn: func(_ context.Context, _ types.BigInt, _ []pdp.AddPieceInput, data []byte) (*pdp.AddPiecesResult, error) {
-					posts++
-					signed = bytes.Clone(data)
-					return nil, io.ErrUnexpectedEOF
-				},
-				createAndAddFn: func(_ context.Context, _ common.Address, _ []pdp.AddPieceInput, data []byte) (*pdp.CreateDataSetResult, error) {
-					posts++
-					signed = bytes.Clone(data)
-					return nil, io.ErrUnexpectedEOF
-				},
+		for _, code := range []int{0, 201, 301, 302, 303, 307, 308, 400, 408, 503} {
+			t.Run(fmt.Sprintf("%s/%d", kind, code), func(t *testing.T) {
+				checkSubmitFailure(t, kind, code)
+			})
+		}
+	}
+}
+
+func checkSubmitFailure(t *testing.T, kind CommitKind, code int) {
+	t.Helper()
+	pieces := compactTestPieces(t, 2)
+	want := pieceCIDs(pieces)
+	ref := testDataSetRef(types.NewBigInt(42), types.NewBigInt(7))
+	var payload struct{ ExtraData string }
+	requests := 0
+	client, err := pdp.New(testProvider().ServiceURL, pdp.WithHTTPClient(&http.Client{
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Body != nil {
+				defer func() { _ = r.Body.Close() }()
 			}
-			onSubmitted := func(CommitSubmission) { t.Error("reported a submission without a handle") }
-			var sub *CommitSubmission
-			var err error
-			if kind == CommitKindCreateAndAdd {
-				sub, err = mustWritableProviderContext(t, client).SubmitCreateAndAdd(t.Context(), CreateAndAddRequest{
-					Pieces: pieces, ClientDataSetID: new(ref.ClientDataSetID()), OnSubmitted: onSubmitted,
-				})
-			} else {
-				sub, err = mustWritableDataSetContext(t, client, ref).SubmitCommit(t.Context(), CommitRequest{Pieces: pieces, OnSubmitted: onSubmitted})
+			requests++
+			if requests > 1 {
+				return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
 			}
-			recovery, ok := errors.AsType[*CommitRecoveryError](err)
-			if !ok || !errors.Is(err, io.ErrUnexpectedEOF) || posts != 1 || sub != nil || recovery.Submission() != nil {
-				t.Fatalf("submission=%+v posts=%d error=%v, want one uncertain submission", sub, posts, err)
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				return nil, err
 			}
-			if recovery.Kind() != kind || recovery.Identity() != serviceTestIdentity() || !recovery.ProviderID().Equal(ref.ProviderID()) {
-				t.Fatalf("unexpected target: %+v", recovery)
+			if code == 0 {
+				return nil, io.ErrUnexpectedEOF
 			}
-			if kind == CommitKindCreateAndAdd {
-				if recovery.DataSet() != nil || recovery.ClientDataSetID() == nil || !recovery.ClientDataSetID().Equal(ref.ClientDataSetID()) {
-					t.Fatalf("unexpected create target: %+v", recovery)
-				}
-			} else if recovery.ClientDataSetID() != nil || recovery.DataSet() == nil || !recovery.DataSet().Equal(ref) {
-				t.Fatalf("unexpected append target: %+v", recovery)
-			}
-			nonce := signedAddPiecesNonce(t, kind == CommitKindCreateAndAdd, signed)
-			pieces[0].PieceCID = cid.Undef
-			if recovery.Nonce() == nil || recovery.Nonce().Big().Cmp(nonce) != 0 || !slices.Equal(recovery.PieceCIDs(), want) {
-				t.Fatalf("nonce=%v pieces=%v, want %v %v", recovery.Nonce(), recovery.PieceCIDs(), nonce, want)
-			}
+			return &http.Response{
+				StatusCode: code, Body: http.NoBody,
+				Header: http.Header{"Location": {"?next=/" + chainCheckTx}},
+			}, nil
+		}),
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	onSubmitted := func(CommitSubmission) { t.Error("reported a submission without a handle") }
+	var sub *CommitSubmission
+	if kind == CommitKindCreateAndAdd {
+		sub, err = mustWritableProviderContext(t, client).SubmitCreateAndAdd(t.Context(), CreateAndAddRequest{
+			Pieces: pieces, ClientDataSetID: new(ref.ClientDataSetID()), OnSubmitted: onSubmitted,
 		})
+	} else {
+		sub, err = mustWritableDataSetContext(t, client, ref).SubmitCommit(t.Context(), CommitRequest{Pieces: pieces, OnSubmitted: onSubmitted})
+	}
+	if requests != 1 || sub != nil {
+		t.Fatalf("submission=%+v requests=%d error=%v, want one request and no handle", sub, requests, err)
+	}
+	switch code {
+	case 0:
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("error=%v, want unexpected EOF", err)
+		}
+	case http.StatusCreated:
+		if !errors.Is(err, pdp.ErrLocationHeader) {
+			t.Fatalf("error=%v, want invalid Location", err)
+		}
+	default:
+		if resp, ok := errors.AsType[*pdp.HTTPError](err); !ok || resp.StatusCode != code {
+			t.Fatalf("error=%v, want HTTP %d", err, code)
+		}
+	}
+	recovery, ok := errors.AsType[*CommitRecoveryError](err)
+	if code == http.StatusBadRequest {
+		if ok {
+			t.Fatalf("unexpected recovery snapshot after rejection: %v", err)
+		}
+		return
+	}
+	if !ok || recovery.Submission() != nil {
+		t.Fatalf("error=%v, want a recovery snapshot without a handle", err)
+	}
+	if recovery.Kind() != kind || recovery.Identity() != serviceTestIdentity() || !recovery.ProviderID().Equal(ref.ProviderID()) {
+		t.Fatalf("unexpected target: %+v", recovery)
+	}
+	if kind == CommitKindCreateAndAdd {
+		if recovery.DataSet() != nil || recovery.ClientDataSetID() == nil || !recovery.ClientDataSetID().Equal(ref.ClientDataSetID()) {
+			t.Fatalf("unexpected create target: %+v", recovery)
+		}
+	} else if recovery.ClientDataSetID() != nil || recovery.DataSet() == nil || !recovery.DataSet().Equal(ref) {
+		t.Fatalf("unexpected append target: %+v", recovery)
+	}
+	nonce := signedAddPiecesNonce(t, kind == CommitKindCreateAndAdd, common.FromHex(payload.ExtraData))
+	pieces[0].PieceCID = cid.Undef
+	if recovery.Nonce() == nil || recovery.Nonce().Big().Cmp(nonce) != 0 || !slices.Equal(recovery.PieceCIDs(), want) {
+		t.Fatalf("nonce=%v pieces=%v, want %v %v", recovery.Nonce(), recovery.PieceCIDs(), nonce, want)
 	}
 }
 

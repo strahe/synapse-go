@@ -608,9 +608,8 @@ func presignCommitAuthorization(
 // request until the pull ends, so it also resumes a pull started by
 // [ProviderContext.SubmitPull]. While the provider's pull queue is full, it
 // waits for the provider's Retry-After and tries again. It succeeds only when
-// every requested piece completes. Otherwise the error matches
-// [pdp.ErrPullFailed] and the result carries each piece status the provider
-// reported.
+// every requested piece completes. On [pdp.ErrPullFailed], check for a
+// non-nil result before inspecting the reported piece statuses.
 func (c *ProviderContext) Pull(ctx context.Context, req PullRequest) (*PullResult, error) {
 	return c.pull(ctx, req, false)
 }
@@ -625,9 +624,9 @@ func (c *ProviderContext) pull(ctx context.Context, req PullRequest, failWhenQue
 // without retrying; read the delay with errors.AsType[*pdp.HTTPError] and
 // resend the same request after RetryAfter. Other transient provider errors
 // are retried. Resending the original request reports the existing pull's
-// progress, because providers identify a pull by its ExtraData. The result
-// lists every piece status the provider reports, and a failed pull is returned
-// as a status rather than an error.
+// progress, because providers identify a pull by its ExtraData. A valid
+// failed status is returned without an error. See [pdp.Client.PullPieces]
+// for terminal responses missing requested pieces.
 // ExtraData is required and must be a create-and-add authorization, such as
 // one from [ProviderContext.PresignForCommit]. The pull does not create the
 // data set; after every piece completes, pass the same ExtraData to
@@ -643,9 +642,8 @@ func (c *ProviderContext) SubmitPull(ctx context.Context, req PullRequest) (*Pul
 // the request until the pull ends, so it also resumes a pull started by
 // [DataSetContext.SubmitPull]. While the provider's pull queue is full, it
 // waits for the provider's Retry-After and tries again. It succeeds only when
-// every requested piece completes. Otherwise the error matches
-// [pdp.ErrPullFailed] and the result carries each piece status the provider
-// reported.
+// every requested piece completes. On [pdp.ErrPullFailed], check for a
+// non-nil result before inspecting the reported piece statuses.
 func (c *DataSetContext) Pull(ctx context.Context, req PullRequest) (*PullResult, error) {
 	return c.pull(ctx, req, false)
 }
@@ -660,9 +658,9 @@ func (c *DataSetContext) pull(ctx context.Context, req PullRequest, failWhenQueu
 // without retrying; read the delay with errors.AsType[*pdp.HTTPError] and
 // resend the same request after RetryAfter. Other transient provider errors
 // are retried. Resending the original request reports the existing pull's
-// progress, because providers identify a pull by its ExtraData. The result
-// lists every piece status the provider reports, and a failed pull is returned
-// as a status rather than an error.
+// progress, because providers identify a pull by its ExtraData. A valid
+// failed status is returned without an error. See [pdp.Client.PullPieces]
+// for terminal responses missing requested pieces.
 // ExtraData is required; after every piece completes, the same ExtraData can
 // authorize [DataSetContext.SubmitCommit].
 func (c *DataSetContext) SubmitPull(ctx context.Context, req PullRequest) (*PullResult, error) {
@@ -1058,8 +1056,12 @@ func isLegacyDataSet(id types.BigInt, limit uint64) bool {
 	return limit != 0 && id.Cmp(types.NewBigInt(limit)) < 0
 }
 
+func exceedsLegacyBatchLimit(ref *DataSetRef, limit uint64, count int) bool {
+	return count > pdp.MaxLegacyAddPiecesBatchSize && ref != nil && isLegacyDataSet(ref.dataSetID, limit)
+}
+
 func validateLegacyAddPiecesBatch(op string, ref *DataSetRef, limit uint64, count int) error {
-	if ref != nil && isLegacyDataSet(ref.dataSetID, limit) && count > pdp.MaxLegacyAddPiecesBatchSize {
+	if exceedsLegacyBatchLimit(ref, limit, count) {
 		return fmt.Errorf("%s: %w: %w: got %d, max %d", op, ErrInvalidArgument, pdp.ErrTooManyPieces, count, pdp.MaxLegacyAddPiecesBatchSize)
 	}
 	return nil

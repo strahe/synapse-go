@@ -35,10 +35,9 @@
 // and returns the existing pull status for repeated calls. A full provider
 // pull queue (HTTP 429) is not retried: PullPieces returns an error matching
 // ErrPullQueueFull, and WaitForPullComplete waits for the provider's
-// Retry-After before sending the request again. Other
-// state-changing POST/DELETE endpoints are not retried: a client-side
-// retry after a server-side partial success can cause duplicate work or
-// inconsistent state.
+// Retry-After before sending the request again. [Client.AddPieces] and
+// [Client.CreateDataSetAndAddPieces] never follow redirects, even when the
+// HTTP client supplied through [WithHTTPClient] allows them.
 //
 // # Add-pieces limits
 //

@@ -553,6 +553,122 @@ func TestGetStatusPreservesCustomRedirectPolicy(t *testing.T) {
 	}
 }
 
+func TestCommitRedirectPolicyIsLocal(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/moved" {
+			w.Header().Set("Location", "/status/"+testOriginalTx)
+			w.WriteHeader(http.StatusCreated)
+			return
+		}
+		http.Redirect(w, r, "/moved", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(server.Close)
+	shared := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return nil }}
+	client, err := New(server.URL, WithHTTPClient(shared))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pieces := []AddPieceInput{{PieceCID: testPieceInfoV2(t).CIDv2}}
+	rk := common.HexToAddress("0x1")
+	t.Run("commit", func(t *testing.T) {
+		t.Parallel()
+		_, err := client.CreateDataSetAndAddPieces(t.Context(), rk, pieces, []byte{1})
+		if resp, ok := errors.AsType[*HTTPError](err); !ok || resp.StatusCode != http.StatusTemporaryRedirect {
+			t.Fatalf("commit error=%v, want original redirect", err)
+		}
+	})
+	t.Run("standalone create", func(t *testing.T) {
+		t.Parallel()
+		if _, err := client.CreateDataSet(t.Context(), rk, []byte{1}); err != nil {
+			t.Fatalf("standalone create: %v", err)
+		}
+	})
+}
+
+func TestCommitLocationRequiresOwnTransactionHash(t *testing.T) {
+	pieces := []AddPieceInput{{PieceCID: testPieceInfoV2(t).CIDv2}}
+	for _, tc := range []struct {
+		name, location string
+		valid          bool
+	}{
+		{"empty", "", false},
+		{"query only", "?token=secret&next=/" + testOriginalTx, false},
+		{"fragment only", "#secret/" + testOriginalTx, false},
+		{"current directory", "./", false},
+		{"parent directory", "status/..", false},
+		{"malformed", "broken%?token=secret", false},
+		{"zero", "/status/0x" + strings.Repeat("0", 64), false},
+		{"relative", "status/" + testOriginalTx + "/?token=secret", true},
+		{"unprefixed", strings.TrimPrefix(testOriginalTx, "0x"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Location", tc.location)
+				w.WriteHeader(http.StatusCreated)
+			}))
+			t.Cleanup(server.Close)
+			base := server.URL + "/" + testConfirmedTx + "/"
+			client, err := New(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res, err := client.AddPieces(t.Context(), types.NewBigInt(5), pieces, []byte{1})
+			if !tc.valid {
+				if res != nil || !errors.Is(err, ErrLocationHeader) || !errors.Is(err, ErrInvalidStatusURL) || strings.Contains(err.Error(), "secret") {
+					t.Fatalf("result=%+v error=%v, want invalid Location without query or fragment", res, err)
+				}
+				return
+			}
+			if err != nil || res.StatusURL != base+"pdp/data-sets/5/"+tc.location || res.TxHash != common.HexToHash(testOriginalTx) {
+				t.Fatalf("result=%+v error=%v", res, err)
+			}
+		})
+	}
+}
+
+func TestCommitLocationResolvesAgainstSubmission(t *testing.T) {
+	pieces := []AddPieceInput{{PieceCID: testPieceInfoV2(t).CIDv2}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Query().Get("key") != "value" {
+			t.Error("missing status query parameter")
+		}
+		switch r.URL.Path {
+		case "/prefix/pdp/data-sets/5/pieces", "/prefix/pdp/data-sets/create-and-add":
+			w.Header().Set("Location", "status/"+testOriginalTx+"?key=value")
+			w.WriteHeader(http.StatusCreated)
+		case "/prefix/pdp/data-sets/5/status/" + testOriginalTx:
+			_, _ = fmt.Fprintf(w, `{"txHash":%q,"txStatus":"pending","dataSetId":5}`, testOriginalTx)
+		case "/prefix/pdp/data-sets/status/" + testOriginalTx:
+			_, _ = fmt.Fprintf(w, `{"createMessageHash":%q,"txStatus":"pending"}`, testOriginalTx)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client, err := New(server.URL + "/prefix")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("append", func(t *testing.T) {
+		res, err := client.AddPieces(t.Context(), types.NewBigInt(5), pieces, []byte{1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.GetAddPiecesStatus(t.Context(), res.StatusURL); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("create and add", func(t *testing.T) {
+		res, err := client.CreateDataSetAndAddPieces(t.Context(), common.HexToAddress("0x1"), pieces, []byte{1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.GetCreateDataSetAndAddPiecesStatus(t.Context(), res.StatusURL); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestSubmissionsRejectCrossOriginStatusLocations(t *testing.T) {
 	info, err := piece.CalculateFromBytes(make([]byte, 256))
 	if err != nil {

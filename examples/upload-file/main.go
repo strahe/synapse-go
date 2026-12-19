@@ -185,19 +185,7 @@ func (w storageWorkflow) UploadToContexts(ctx context.Context, r io.Reader, cont
 }
 
 func printUpload(stdout io.Writer, result *storage.UploadResult, requestedCopies int) error {
-	if result == nil {
-		return errors.New("upload returned nil result")
-	}
-	if err := exampleutil.WriteKV(stdout, "pieceCID", result.PieceCID); err != nil {
-		return err
-	}
-	if err := exampleutil.WriteKV(stdout, "size", result.Size); err != nil {
-		return err
-	}
-	if err := exampleutil.WriteKV(stdout, "requestedCopies", requestedCopies); err != nil {
-		return err
-	}
-	if err := exampleutil.WriteKV(stdout, "complete", result.SuccessCount() >= requestedCopies); err != nil {
+	if err := exampleutil.PrintUploadSummary(stdout, result, requestedCopies); err != nil {
 		return err
 	}
 	for i, copy := range result.Copies {

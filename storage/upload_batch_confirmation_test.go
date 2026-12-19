@@ -23,6 +23,129 @@ import (
 	"github.com/strahe/synapse-go/warmstorage"
 )
 
+func streamBatchTestPiece(_ context.Context, r io.Reader, _ pdp.UploadPieceStreamingOptions) (*pdp.UploadStreamingResult, error) {
+	info, err := piece.Calculate(r)
+	if err != nil {
+		return nil, err
+	}
+	return &pdp.UploadStreamingResult{PieceCID: info.CIDv2, Size: int64(info.RawSize)}, nil
+}
+
+func TestUploadBatcherSeparatesCommitChecksOnSharedDataSet(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		order [3]int
+	}{
+		{"provider first", [3]int{0, 1, 2}},
+		{"reader first", [3]int{1, 0, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				checkSharedDataSetConfirmation(t, tc.order)
+			})
+		})
+	}
+}
+
+func checkSharedDataSetConfirmation(t *testing.T, order [3]int) {
+	t.Helper()
+	batcher := chainCheckUploadBatcher(t)
+	id := types.NewBigInt(42)
+	reader := &fakeFWSSDataSetReader{
+		info: activePrepareDataSetInfo(id),
+		findFn: func(_ context.Context, _ common.Address, clientID types.BigInt) (*warmstorage.DataSetInfo, error) {
+			return matchingRecoveryDataSetInfo(testProvider(), id, clientID), nil
+		},
+		addedFn: recordedPieces(42, 8, 9),
+	}
+	var creates, adds int
+	provider := &fakePDPProviderClient{
+		uploadStreamingFn: streamBatchTestPiece,
+		waitForPieceFn:    func(context.Context, cid.Cid, time.Duration) error { return nil },
+		createAndAddFn: func(_ context.Context, _ common.Address, pieces []pdp.AddPieceInput, _ []byte) (*pdp.CreateDataSetResult, error) {
+			creates++
+			if len(pieces) != 1 {
+				t.Errorf("create-and-add pieces=%d, want 1", len(pieces))
+			}
+			return &pdp.CreateDataSetResult{TxHash: common.HexToHash("0xab"), StatusURL: "https://sp.example.com/create"}, nil
+		},
+		waitForCreateAndAddFn: func(context.Context, string, time.Duration) (*pdp.AddPiecesStatus, error) {
+			return &pdp.AddPiecesStatus{
+				TxHash:            common.HexToHash("0xab"),
+				DataSetID:         id,
+				PiecesAdded:       true,
+				ConfirmedPieceIDs: []types.BigInt{types.NewBigInt(7)},
+			}, nil
+		},
+		addPiecesFn: func(_ context.Context, dataSetID types.BigInt, pieces []pdp.AddPieceInput, _ []byte) (*pdp.AddPiecesResult, error) {
+			adds++
+			if !dataSetID.Equal(id) || len(pieces) != 2 {
+				t.Errorf("add-pieces data set=%s, pieces=%d, want 42 and 2", dataSetID, len(pieces))
+			}
+			return &pdp.AddPiecesResult{TxHash: common.HexToHash(chainCheckTx), StatusURL: chainCheckStatusURL()}, nil
+		},
+		getAddedFn: func(context.Context, string) (*pdp.AddPiecesStatus, error) {
+			return confirmedAddStatus(common.HexToHash(chainCheckTx), 18, 19), nil
+		},
+	}
+	var uploads [3]struct {
+		release chan struct{}
+		result  *UploadResult
+		err     error
+	}
+	var wg sync.WaitGroup
+	for i, r := range []FWSSDataSetReader{nil, reader, reader} {
+		u := &uploads[i]
+		u.release = make(chan struct{})
+		target := mustWritableProviderContext(t, provider, WithUploadBatcher(batcher), WithFWSSDataSetReader(r))
+		wg.Go(func() {
+			data := bytes.NewReader(bytes.Repeat([]byte{byte(i)}, 256))
+			u.result, u.err = target.Upload(t.Context(), data, &ContextUploadOptions{
+				OnStored: func(types.BigInt, cid.Cid) { <-u.release },
+			})
+		})
+	}
+	// Keep the reader window open until the provider-only upload has created the data set.
+	synctest.Wait()
+	for _, i := range order {
+		close(uploads[i].release)
+		synctest.Wait()
+	}
+	wg.Wait()
+	if creates != 1 || adds != 1 || reader.addedCalls != 1 {
+		t.Fatalf("creates=%d, adds=%d, nonce lookups=%d, want one each", creates, adds, reader.addedCalls)
+	}
+	if u := uploads[0]; u.err != nil || u.result == nil || len(u.result.Copies) != 1 || !u.result.Copies[0].PieceID.Equal(types.NewBigInt(7)) {
+		t.Fatalf("provider-only upload result=%+v, err=%v, want piece 7", u.result, u.err)
+	}
+	for _, u := range uploads[1:] {
+		if u.result != nil || !errors.Is(u.err, ErrDataSetCorrelationConflict) {
+			t.Errorf("reader upload result=%+v, err=%v, want correlation conflict", u.result, u.err)
+		}
+	}
+}
+
+func TestUploadBatcherSeparatesCommitChecksOnBoundDataSet(t *testing.T) {
+	batcher := chainCheckUploadBatcher(t, WithoutUploadIdleWait())
+	ref := testDataSetRef(types.NewBigInt(42), types.NewBigInt(7))
+	provider := &fakePDPProviderClient{}
+	for i, reader := range []FWSSDataSetReader{&fakeFWSSDataSetReader{}, &fakeFWSSDataSetReader{}, nil} {
+		target := mustWritableDataSetContext(t, provider, ref, WithFWSSDataSetReader(reader))
+		enqueueBatchTestPiece(t, batcher, target, batchTestPiece(t, fmt.Sprint(i)))
+	}
+	var checked, unchecked int
+	for _, window := range batcher.windows {
+		if window.target.canCheckCommitRecord() {
+			checked = len(window.slots)
+		} else {
+			unchecked = len(window.slots)
+		}
+	}
+	if checked != 2 || unchecked != 1 {
+		t.Fatalf("window sizes with and without a reader=%d and %d, want 2 and 1", checked, unchecked)
+	}
+}
+
 func TestConcurrentUploadsConfirmBatchInSubmissionOrder(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -58,11 +181,8 @@ func checkBatchConfirmation(t *testing.T, ids string, want error) {
 	var posts, reads int
 	var signedNonce *types.BigInt
 	provider := &fakePDPProviderClient{
-		uploadStreamingFn: func(_ context.Context, r io.Reader, _ pdp.UploadPieceStreamingOptions) (*pdp.UploadStreamingResult, error) {
-			info, err := piece.Calculate(r)
-			return &pdp.UploadStreamingResult{PieceCID: info.CIDv2, Size: int64(info.RawSize)}, err
-		},
-		waitForPieceFn: func(context.Context, cid.Cid, time.Duration) error { return nil },
+		uploadStreamingFn: streamBatchTestPiece,
+		waitForPieceFn:    func(context.Context, cid.Cid, time.Duration) error { return nil },
 		addPiecesFn: func(_ context.Context, _ types.BigInt, pieces []pdp.AddPieceInput, extraData []byte) (*pdp.AddPiecesResult, error) {
 			posts++
 			signedNonce = decodeAddPiecesNonce(false, extraData)
