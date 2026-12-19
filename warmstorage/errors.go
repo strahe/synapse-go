@@ -15,6 +15,10 @@ import (
 // results.
 var ErrNotFound = errors.New("warmstorage: not found")
 
+// ErrUnsupportedStorageTerms indicates that an upload or cost estimate
+// requires a data set with known default storage terms.
+var ErrUnsupportedStorageTerms = errors.New("warmstorage: unsupported storage terms")
+
 // ErrDataSetCorrelationConflict is returned when a client data-set ID or an
 // add-pieces nonce has been consumed on-chain but does not resolve to a
 // matching record. The value must not be reused.

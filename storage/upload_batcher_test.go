@@ -1953,7 +1953,7 @@ func chainCheckUploadTarget(t *testing.T, data []byte, reader *fakeFWSSDataSetRe
 		},
 	}
 	ref := testDataSetRef(types.NewBigInt(42), types.NewBigInt(7))
-	reader.info = &warmstorage.DataSetInfo{DataSetID: ref.DataSetID()}
+	reader.info = &warmstorage.DataSetInfo{DataSetID: ref.DataSetID(), StorageTermsID: new(common.Hash)}
 	opts := []ContextOption{WithFWSSDataSetReader(reader)}
 	if batcher != nil {
 		opts = append(opts, WithUploadBatcher(batcher))
@@ -2866,7 +2866,7 @@ func TestServiceUploadToContextsSharesUnboundSecondaryCreate(t *testing.T) {
 	primary, secondary := sharedServiceTestTargets(t, identity, uploads)
 	pullIDs := make(chan types.BigInt, uploads)
 	secondary.pullFn = func(_ context.Context, req PullRequest) (*PullResult, error) {
-		clientDataSetID, err := decodeCreateAndAddIdentity("test", req.ExtraData, identity.Payer)
+		clientDataSetID, err := decodeCreateAndAddIdentity("test", req.ExtraData, identity.Payer, secondary.CDNEnabled())
 		if err != nil {
 			t.Errorf("pull extraData is not create-and-add: %v", err)
 			return nil, err
@@ -2907,7 +2907,7 @@ func TestServiceUploadToContextsPullWaitsForSubmittedSecondaryCreate(t *testing.
 	primary, secondary := sharedServiceTestTargets(t, identity, 2)
 	pullCreates := make(chan bool, 2)
 	secondary.pullFn = func(_ context.Context, req PullRequest) (*PullResult, error) {
-		_, err := decodeCreateAndAddIdentity("test", req.ExtraData, identity.Payer)
+		_, err := decodeCreateAndAddIdentity("test", req.ExtraData, identity.Payer, secondary.CDNEnabled())
 		pullCreates <- err == nil
 		return &PullResult{Status: PullStatusComplete}, nil
 	}
@@ -3000,7 +3000,16 @@ func TestProviderContextUploadReusesBatcherDataSet(t *testing.T) {
 			}, nil
 		},
 	}
-	target := mustWritableProviderContext(t, client, WithUploadBatcher(batcher))
+	reader := &fakeFWSSDataSetReader{
+		info: &warmstorage.DataSetInfo{DataSetID: types.NewBigInt(55), StorageTermsID: new(common.Hash)},
+		findFn: func(_ context.Context, payer common.Address, clientID types.BigInt) (*warmstorage.DataSetInfo, error) {
+			return &warmstorage.DataSetInfo{
+				DataSetID: types.NewBigInt(55), ProviderID: testProvider().ID, Payer: payer,
+				ClientDataSetID: clientID, StorageTermsID: new(common.Hash),
+			}, nil
+		},
+	}
+	target := mustWritableProviderContext(t, client, WithUploadBatcher(batcher), WithFWSSDataSetReader(reader))
 	var results []*UploadResult
 	for _, payload := range payloads {
 		result, err := target.Upload(context.Background(), bytes.NewReader(payload), nil)
@@ -3553,4 +3562,97 @@ func pieceCIDs(pieces []PieceInput) []cid.Cid {
 		out[i] = pieces[i].PieceCID
 	}
 	return out
+}
+
+func TestSharedUploadChecksResolvedTarget(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failedCreate=%t", failed), func(t *testing.T) {
+			identity := serviceTestIdentity()
+			b := mustUploadBatcher(t, identity, mustTestSigner(t))
+			ref := testCommitDataSetRef(1, 55)
+			resolved := activePrepareDataSetInfo(types.NewBigInt(56))
+			resolved.ClientDataSetID = ref.ClientDataSetID()
+			reader := &fakeFWSSDataSetReader{findInfo: resolved, infoFn: func(_ context.Context, id types.BigInt) (*warmstorage.DataSetInfo, error) {
+				if !id.Equal(resolved.DataSetID) {
+					t.Fatalf("checked unconfirmed data set %s instead of %s", id, resolved.DataSetID)
+				}
+				return resolved, nil
+			}}
+			target := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(reader))
+			key, _, err := uploadBatchTargetKey(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := &uploadBatchNewTarget{clientDataSetID: ref.ClientDataSetID(), needsLookup: failed, changed: make(chan struct{})}
+			if !failed {
+				state.ref = &ref
+			}
+			b.newTargets[key] = state
+			if err := b.checkSharedUpload(t.Context(), target); err != nil {
+				t.Fatalf("resolved default target: %v", err)
+			}
+			resolved.StorageTermsID = nil
+			if err := b.checkSharedUpload(t.Context(), target); !errors.Is(err, ErrUnsupportedStorageTerms) {
+				t.Fatalf("unknown terms: %v", err)
+			}
+			reader.findErr = warmstorage.ErrNotFound
+			if err := b.checkSharedUpload(t.Context(), target); err != nil {
+				t.Fatalf("no visible target: %v", err)
+			}
+			if state.refVisible || state.needsLookup != failed || (!failed && !state.ref.Equal(ref)) || (failed && state.ref != nil) {
+				t.Fatal("pre-transfer checks modified the batcher's recovery state")
+			}
+		})
+	}
+}
+
+func TestBatchPullValidatesRecoveredTargetBeforeSigning(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		terms   *common.Hash
+		ended   bool
+		wantErr error
+	}{
+		{"unknown", nil, false, ErrUnsupportedStorageTerms},
+		{"non-default", &common.Hash{1}, false, ErrUnsupportedStorageTerms},
+		{"default", new(common.Hash), false, nil},
+		{"terminated", new(common.Hash), true, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			signer := &atomicStorageSigner{StorageSigner: mustTestSigner(t)}
+			b := mustUploadBatcher(t, serviceTestIdentity(), signer)
+			info := activePrepareDataSetInfo(types.NewBigInt(99))
+			info.ClientDataSetID = types.NewBigInt(77)
+			info.StorageTermsID = tc.terms
+			if tc.ended {
+				info.PDPEndEpoch = 10
+			}
+			reader := &fakeFWSSDataSetReader{findInfo: info, info: info}
+			target := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(reader))
+			key, _, err := uploadBatchTargetKey(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b.newTargets[key] = &uploadBatchNewTarget{clientDataSetID: info.ClientDataSetID, needsLookup: true, changed: make(chan struct{})}
+			pull, auth, err := b.authorizePull(t.Context(), target, []PieceInput{batchTestPiece(t, "recover")})
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("authorizePull error=%v want %v", err, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				if pull != nil || auth != nil || signer.calls.Load() != 0 {
+					t.Fatal("signed an unsupported append")
+				}
+				return
+			}
+			ref, bound := pull.DataSetRef()
+			if tc.ended {
+				id, err := decodeCreateAndAddIdentity("test", auth, testPayer(), false)
+				if err != nil || bound || id.Equal(info.ClientDataSetID) {
+					t.Fatalf("expected replacement authorization: id=%v bound=%t err=%v", id, bound, err)
+				}
+			} else if !bound || !ref.DataSetID().Equal(info.DataSetID) || len(auth) == 0 {
+				t.Fatal("did not authorize the recovered data set")
+			}
+		})
+	}
 }

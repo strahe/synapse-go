@@ -4,6 +4,8 @@ import (
 	"context"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
+
 	"github.com/strahe/synapse-go/internal/idconv"
 	"github.com/strahe/synapse-go/spregistry"
 	"github.com/strahe/synapse-go/types"
@@ -79,9 +81,9 @@ func TestCompactProviderPriorityPreservesQualification(t *testing.T) {
 			testPDPProvider(testID(3), "https://sp-3.example.com"), testPDPProvider(testID(4), "https://sp-4.example.com"),
 		},
 		detailedDataSets: []*warmstorage.EnhancedDataSetInfo{
-			{DataSetInfo: warmstorage.DataSetInfo{DataSetID: testID(99), ProviderID: testID(2)}, IsLive: true, IsManaged: true, HasActivePieces: true},
-			{DataSetInfo: warmstorage.DataSetInfo{DataSetID: testID(100), ProviderID: testID(3)}, IsLive: true, IsManaged: true},
-			{DataSetInfo: warmstorage.DataSetInfo{DataSetID: testID(101), ProviderID: testID(4)}, IsLive: true, IsManaged: true},
+			{DataSetInfo: warmstorage.DataSetInfo{StorageTermsID: new(common.Hash), DataSetID: testID(99), ProviderID: testID(2)}, IsLive: true, IsManaged: true, HasActivePieces: true},
+			{DataSetInfo: warmstorage.DataSetInfo{StorageTermsID: new(common.Hash), DataSetID: testID(100), ProviderID: testID(3)}, IsLive: true, IsManaged: true},
+			{DataSetInfo: warmstorage.DataSetInfo{StorageTermsID: new(common.Hash), DataSetID: testID(101), ProviderID: testID(4)}, IsLive: true, IsManaged: true},
 		},
 	}
 	for _, test := range []struct {

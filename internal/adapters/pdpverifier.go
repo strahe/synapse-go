@@ -19,13 +19,10 @@ import (
 	sdktypes "github.com/strahe/synapse-go/types"
 )
 
-// PDPReader is the union of [storage.PDPVerifierReader] and
-// [storage.DataSetLeafCountReader] satisfied by a single adapter around the
-// abigen PDPVerifierCaller plus an RPC backend. Root synapse holds a
-// single field of this type and fans it out to both storage options.
+// PDPReader supplies piece lifecycle queries and block-specific cost inputs.
 type PDPReader interface {
 	storage.PDPVerifierReader
-	storage.DataSetLeafCountReader
+	GetDataSetLeafCountAt(ctx context.Context, dataSetID sdktypes.BigInt, block uint64) (*big.Int, error)
 }
 
 // pdpVerifierReader adapts the abigen PDPVerifierCaller plus an RPC
@@ -190,21 +187,20 @@ func (a *pdpVerifierReader) BlockNumber(ctx context.Context) (uint64, error) {
 	return a.backend.BlockNumber(ctx)
 }
 
-// GetDataSetLeafCount returns the raw on-chain leaf count, before conversion
-// to billable bytes. Satisfies storage.DataSetLeafCountReader.
-func (a *pdpVerifierReader) GetDataSetLeafCount(ctx context.Context, dataSetID sdktypes.BigInt) (*big.Int, error) {
-	leafCount, err := a.caller.GetDataSetLeafCount(&bind.CallOpts{Context: ctx}, dataSetID.Big())
+func (a *pdpVerifierReader) GetDataSetLeafCountAt(ctx context.Context, dataSetID sdktypes.BigInt, block uint64) (*big.Int, error) {
+	opts := &bind.CallOpts{Context: ctx, BlockNumber: new(big.Int).SetUint64(block)}
+	leafCount, err := a.caller.GetDataSetLeafCount(opts, dataSetID.Big())
 	if err != nil {
 		if pdpverifier.IsDataSetUnavailable(err) {
-			return nil, fmt.Errorf("adapters.pdpVerifierReader.GetDataSetLeafCount: %w", errors.Join(storage.ErrDataSetUnavailable, err))
+			return nil, fmt.Errorf("adapters.pdpVerifierReader.GetDataSetLeafCountAt: %w", errors.Join(storage.ErrDataSetUnavailable, err))
 		}
-		return nil, fmt.Errorf("adapters.pdpVerifierReader.GetDataSetLeafCount: %w", err)
+		return nil, fmt.Errorf("adapters.pdpVerifierReader.GetDataSetLeafCountAt: %w", err)
 	}
 	if leafCount == nil {
-		return nil, fmt.Errorf("adapters.pdpVerifierReader.GetDataSetLeafCount: backend returned nil leaf count for data set %s", dataSetID)
+		return nil, fmt.Errorf("adapters.pdpVerifierReader.GetDataSetLeafCountAt: backend returned nil leaf count for data set %s", dataSetID)
 	}
 	if leafCount.Sign() < 0 {
-		return nil, fmt.Errorf("adapters.pdpVerifierReader.GetDataSetLeafCount: backend returned negative leaf count for data set %s", dataSetID)
+		return nil, fmt.Errorf("adapters.pdpVerifierReader.GetDataSetLeafCountAt: backend returned negative leaf count for data set %s", dataSetID)
 	}
 	return new(big.Int).Set(leafCount), nil
 }

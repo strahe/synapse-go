@@ -150,8 +150,8 @@ func (s *Service) readPriceList(ctx context.Context) (*warmstorage.PriceList, er
 // payer is the client address. pieceSizes contains each piece's raw payload
 // size and must be non-empty; every size must be between chain.MinUploadSize
 // and chain.MaxUploadSize. New datasets require opts.IsNewDataSet=true;
-// existing datasets require a non-negative leaf count and complete lifecycle
-// reserve state. Nil or empty opts therefore returns ErrInvalidArgument.
+// existing datasets require a leaf count, lifecycle reserve state, PDP end
+// epoch and [DataSetPricing]. Nil or empty opts returns ErrInvalidArgument.
 // To price an existing data set without supplying that state, use
 // [github.com/strahe/synapse-go/storage.Service.CalculateMultiContextCosts].
 func (s *Service) GetUploadCosts(
@@ -182,6 +182,7 @@ func (s *Service) GetUploadCosts(
 		opts.CurrentLifecycleReserveBalance,
 		opts.PendingOneTimePayments,
 		opts.PDPEndEpoch,
+		opts.Pricing,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("costs.GetUploadCosts: %w", err)
@@ -263,43 +264,22 @@ func (s *Service) calculateUploadCosts(
 	addedLeaves := pieceSizesToLeafCount(pieceSizes)
 
 	for i, target := range targets {
-		lockup := calculateAdditionalLockupRequired(
-			addedLeaves,
-			target.state.leaves,
-			priceList,
-			requiredLockupPeriod,
-			target.isNewDataSet,
-			target.withCDN,
-		)
+		lockup, rate, err := calculateAdditionalLockupRequired(pieceSizes, addedLeaves, priceList, requiredLockupPeriod, target)
+		if err != nil {
+			return uploadCostTotals{}, fmt.Errorf("refs[%d]: %w", i, err)
+		}
 		fees, err := CalculateUploadFees(priceList, target.isNewDataSet, pieceSizes)
 		if err != nil {
 			return uploadCostTotals{}, fmt.Errorf("refs[%d]: %w", i, err)
 		}
-		reserveFunding, err := CalculateLifecycleReserveFunding(LifecycleReserveCalculation{
-			PriceList:                      priceList,
-			PieceSizes:                     pieceSizes,
-			IsNewDataSet:                   target.isNewDataSet,
-			CurrentLifecycleReserveBalance: target.state.reserveBalance,
-			PendingOneTimePayments:         target.state.pendingPayments,
-		})
-		if err != nil {
-			return uploadCostTotals{}, fmt.Errorf("refs[%d]: %w", i, err)
-		}
-		rate := CalculateEffectiveRate(
-			leafCountToBillableBytes(new(big.Int).Add(target.state.leaves, addedLeaves)),
-			priceList.Rates.StoragePerTiBPerMonth,
-			priceList.Rates.DatasetFeePerMonth,
-			chain.EpochsPerMonth,
-		)
 
 		rateDelta.Add(rateDelta, lockup.RateDeltaPerEpoch)
 		streamingLockup.Add(streamingLockup, lockup.StreamingLockup)
 		lifecycleLockup.Add(lifecycleLockup, lockup.LifecycleLockup)
-		reserveReplenishment.Add(reserveReplenishment, reserveFunding.ReserveReplenishment)
+		reserveReplenishment.Add(reserveReplenishment, lockup.ReserveReplenishment)
 		cdnLockup.Add(cdnLockup, lockup.CDNLockup)
 		cacheMissLockup.Add(cacheMissLockup, lockup.CacheMissLockup)
 		totalLockup.Add(totalLockup, lockup.Total)
-		totalLockup.Add(totalLockup, reserveFunding.ReserveReplenishment)
 		ratePerEpoch.Add(ratePerEpoch, rate.RatePerEpoch)
 		ratePerMonth.Add(ratePerMonth, rate.RatePerMonth)
 		createDataSetFee.Add(createDataSetFee, fees.CreateDataSetFee)

@@ -16,7 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 
 	iabi "github.com/strahe/synapse-go/internal/abi"
-	fwssviewbind "github.com/strahe/synapse-go/internal/contracts/fwssview"
+	fwssbind "github.com/strahe/synapse-go/internal/contracts/fwss"
 	"github.com/strahe/synapse-go/signer"
 	"github.com/strahe/synapse-go/types"
 )
@@ -25,7 +25,7 @@ func TestGetClientDataSetsWithDetails_PropagatesEnrichmentFailure(t *testing.T) 
 	s, mc := newTestServiceWithPDP(t)
 	payer := common.HexToAddress("0x4444444444444444444444444444444444444444")
 
-	mc.setViewReply(t, "getClientDataSets", []fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView{
+	mc.setFWSSReply(t, "getClientDataSetsV2", []fwssbind.DataSetInfoViewV2{
 		{
 			PdpRailId:               big.NewInt(11),
 			CacheMissRailId:         big.NewInt(0),
@@ -106,14 +106,16 @@ func TestTopUpCDNPaymentRails_RejectsDoubleZeroTopUp(t *testing.T) {
 }
 
 func TestGetClientDataSetsWithDetails_IncludesParityMetadata(t *testing.T) {
+	terms := common.Hash{0x42}
 	s, mc := newTestServiceWithPDP(t)
 	payer := common.HexToAddress("0x4444444444444444444444444444444444444444")
 
-	mc.setViewReply(t, "getClientDataSets", []fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView{
+	mc.setFWSSReply(t, "getClientDataSetsV2", []fwssbind.DataSetInfoViewV2{
 		{
 			PdpRailId:               big.NewInt(11),
 			CacheMissRailId:         big.NewInt(0),
 			CdnRailId:               big.NewInt(99),
+			StorageTermsId:          terms,
 			Payer:                   payer,
 			Payee:                   common.HexToAddress("0x5555555555555555555555555555555555555555"),
 			ServiceProvider:         common.HexToAddress("0x6666666666666666666666666666666666666666"),
@@ -137,6 +139,10 @@ func TestGetClientDataSetsWithDetails_IncludesParityMetadata(t *testing.T) {
 	}
 	if len(got) != 1 {
 		t.Fatalf("result len = %d, want 1", len(got))
+	}
+
+	if got[0].StorageTermsID == nil || *got[0].StorageTermsID != terms {
+		t.Fatalf("StorageTermsID = %v, want %v", got[0].StorageTermsID, terms)
 	}
 
 	val := reflect.ValueOf(*got[0])
@@ -172,7 +178,7 @@ func TestGetClientDataSetsWithDetails_ReportsMetadataMappingError(t *testing.T) 
 	s, mc := newTestServiceWithPDP(t)
 	payer := common.HexToAddress("0x4444444444444444444444444444444444444444")
 
-	mc.setViewReply(t, "getClientDataSets", []fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView{
+	mc.setFWSSReply(t, "getClientDataSetsV2", []fwssbind.DataSetInfoViewV2{
 		dataSetInfoView(1),
 	})
 	mc.setPDPReply(t, "getDataSetListener", s.fwssAddr)
@@ -191,21 +197,21 @@ func TestGetClientDataSetsWithDetails_ReportsMetadataMappingError(t *testing.T) 
 func TestGetClientDataSetsWithDetails_DefaultBatchLimit(t *testing.T) {
 	s, mc := newTestServiceWithPDP(t)
 	payer := common.HexToAddress("0x1000000000000000000000000000000000000001")
-	infos := make([]fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView, 100)
+	infos := make([]fwssbind.DataSetInfoViewV2, 100)
 	for i := range infos {
 		infos[i] = dataSetInfoView(int64(i + 1))
 	}
 	listCalls := 0
-	mc.handlers["getClientDataSets"] = func(data []byte) ([]byte, error) {
+	mc.handlers["getClientDataSetsV2"] = func(data []byte) ([]byte, error) {
 		listCalls++
-		args, err := mc.viewABI.Methods["getClientDataSets"].Inputs.Unpack(data[4:])
+		args, err := mc.fwssABI.Methods["getClientDataSetsV2"].Inputs.Unpack(data[4:])
 		if err != nil {
 			return nil, err
 		}
 		if args[1].(*big.Int).Sign() == 0 {
-			return mc.viewABI.Methods["getClientDataSets"].Outputs.Pack(infos)
+			return mc.fwssABI.Methods["getClientDataSetsV2"].Outputs.Pack(infos)
 		}
-		return mc.viewABI.Methods["getClientDataSets"].Outputs.Pack([]fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView{})
+		return mc.fwssABI.Methods["getClientDataSetsV2"].Outputs.Pack([]fwssbind.DataSetInfoViewV2{})
 	}
 	mc.setPDPReply(t, "getDataSetListener", s.fwssAddr)
 	mc.setPDPReply(t, "dataSetLive", true)
@@ -229,14 +235,14 @@ func TestGetClientDataSetsWithDetails_DefaultBatchLimit(t *testing.T) {
 		t.Fatalf("multicall sizes = %v, want %v", mc.multicallSizes, wantSizes)
 	}
 	if listCalls != 2 {
-		t.Fatalf("getClientDataSets calls = %d, want 2", listCalls)
+		t.Fatalf("getClientDataSetsV2 calls = %d, want 2", listCalls)
 	}
 }
 
 func TestGetClientDataSetsWithDetails_FiltersBeforeDependentCalls(t *testing.T) {
 	s, mc := newTestServiceWithPDP(t)
 	payer := common.HexToAddress("0x1000000000000000000000000000000000000001")
-	mc.setViewReply(t, "getClientDataSets", []fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView{
+	mc.setFWSSReply(t, "getClientDataSetsV2", []fwssbind.DataSetInfoViewV2{
 		dataSetInfoView(1),
 		dataSetInfoView(2),
 		dataSetInfoView(3),
@@ -290,7 +296,7 @@ func TestGetClientDataSetsWithDetails_FiltersBeforeDependentCalls(t *testing.T) 
 func TestGetClientDataSetsWithDetails_UsesDataSetErrorOrder(t *testing.T) {
 	s, mc := newTestServiceWithPDP(t)
 	payer := common.HexToAddress("0x1000000000000000000000000000000000000001")
-	mc.setViewReply(t, "getClientDataSets", []fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView{
+	mc.setFWSSReply(t, "getClientDataSetsV2", []fwssbind.DataSetInfoViewV2{
 		dataSetInfoView(1),
 		dataSetInfoView(2),
 	})
@@ -329,7 +335,7 @@ func TestGetClientDataSetsWithDetails_StopsAtResolvedErrorFrontier(t *testing.T)
 		t.Fatal(err)
 	}
 	payer := common.HexToAddress("0x1000000000000000000000000000000000000001")
-	mc.setViewReply(t, "getClientDataSets", []fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView{
+	mc.setFWSSReply(t, "getClientDataSetsV2", []fwssbind.DataSetInfoViewV2{
 		dataSetInfoView(1),
 		dataSetInfoView(2),
 	})
@@ -375,7 +381,7 @@ func TestGetClientDataSetsWithDetails_StopsAfterTopLevelBatchFailure(t *testing.
 		t.Fatal(err)
 	}
 	payer := common.HexToAddress("0x1000000000000000000000000000000000000001")
-	mc.setViewReply(t, "getClientDataSets", []fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView{
+	mc.setFWSSReply(t, "getClientDataSetsV2", []fwssbind.DataSetInfoViewV2{
 		dataSetInfoView(1),
 		dataSetInfoView(2),
 		dataSetInfoView(3),

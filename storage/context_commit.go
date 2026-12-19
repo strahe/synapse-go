@@ -288,7 +288,7 @@ func (c *contextCore) submitCommit(
 		if !identityComplete(c.identity()) {
 			return nil, fmt.Errorf("%s: %w: create-and-add requires a complete context identity", op, ErrInvalidArgument)
 		}
-		clientDataSetID, err = decodeCreateAndAddIdentity(op, extraData, c.payer)
+		clientDataSetID, err = decodeCreateAndAddIdentity(op, extraData, c.payer, c.withCDN)
 		if err != nil {
 			return nil, err
 		}
@@ -419,22 +419,60 @@ func validateCommitPieceCIDs(op string, pieceCIDs []cid.Cid) error {
 	return nil
 }
 
-func decodeCreateAndAddIdentity(op string, extraData []byte, payer common.Address) (*types.BigInt, error) {
+func decodeCreateAndAddAuthorization(op string, extraData []byte, withCDN bool) ([]any, error) {
 	outer, err := createAndAddArgs.Unpack(extraData)
 	if err != nil || len(outer) != 2 {
 		return nil, fmt.Errorf("%s: %w: invalid create-and-add extraData", op, ErrInvalidArgument)
 	}
 	createPayload, createOK := outer[0].([]byte)
 	addPayload, addOK := outer[1].([]byte)
-	if !createOK || !addOK {
+	if !createOK || !addOK || len(createPayload) < 160 {
 		return nil, fmt.Errorf("%s: %w: invalid create-and-add extraData", op, ErrInvalidArgument)
 	}
-	createValues, err := createDataSetArgs.Unpack(createPayload)
-	if err != nil || len(createValues) != 5 {
+	// FWSS uses the metadata keys offset to distinguish the two ABI heads.
+	args := createDataSetArgs
+	switch [32]byte(createPayload[64:96]) {
+	case [32]byte{31: 160}:
+	case [32]byte{31: 192}:
+		args = createDataSetWithTermsArgs
+	default:
+		return nil, fmt.Errorf("%s: %w: unsupported create-dataset extraData format", op, ErrInvalidArgument)
+	}
+	createValues, err := args.Unpack(createPayload)
+	if err != nil || len(createValues) != len(args) {
 		return nil, fmt.Errorf("%s: %w: invalid create-dataset extraData", op, ErrInvalidArgument)
+	}
+	if len(createValues) == 6 && createValues[5] != ([32]byte{}) {
+		return nil, fmt.Errorf("%s: %w", op, ErrUnsupportedStorageTerms)
+	}
+	keys, keysOK := createValues[2].([]string)
+	values, valuesOK := createValues[3].([]string)
+	if !keysOK || !valuesOK || len(keys) != len(values) {
+		return nil, fmt.Errorf("%s: %w: invalid create-dataset metadata", op, ErrInvalidArgument)
+	}
+	hasCDN := false
+	for i, key := range keys {
+		if key != cdnMetadataKey {
+			continue
+		}
+		if hasCDN || values[i] != "" {
+			return nil, fmt.Errorf("%s: %w: invalid withCDN marker in extraData", op, ErrInvalidArgument)
+		}
+		hasCDN = true
+	}
+	if hasCDN != withCDN {
+		return nil, fmt.Errorf("%s: %w: create-and-add CDN setting does not match context", op, ErrInvalidArgument)
 	}
 	if _, err := addPiecesArgs.Unpack(addPayload); err != nil {
 		return nil, fmt.Errorf("%s: %w: invalid add-pieces extraData", op, ErrInvalidArgument)
+	}
+	return createValues, nil
+}
+
+func decodeCreateAndAddIdentity(op string, extraData []byte, payer common.Address, withCDN bool) (*types.BigInt, error) {
+	createValues, err := decodeCreateAndAddAuthorization(op, extraData, withCDN)
+	if err != nil {
+		return nil, err
 	}
 	signedPayer, ok := createValues[0].(common.Address)
 	if !ok || signedPayer != payer {

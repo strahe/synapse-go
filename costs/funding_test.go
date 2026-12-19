@@ -65,6 +65,7 @@ func TestGetUploadCosts_BatchedAppend(t *testing.T) {
 		account: &payments.AccountState{LockupRate: bi(1_389_992_711_502)}, approval: maxApproval(),
 	})
 	opts := existingUploadCostOptions(bi(40 * 33_027))
+	opts.Pricing = railPricing(1_389_992_711_502, 86_400)
 	opts.CurrentLifecycleReserveBalance = bi(35e15)
 	opts.BufferEpochs = new(int64(0))
 	got, err := svc.GetUploadCosts(t.Context(), common.Address{}, []uint64{1 << 20, 1 << 20}, opts)
@@ -96,4 +97,74 @@ func TestGetUploadCosts_ReadyAfterBuffer(t *testing.T) {
 			t.Errorf("surplus %d: deposit=%s ready=%t, want %d and %t", surplus, got.DepositNeeded, got.Ready, want, want == 0)
 		}
 	}
+}
+
+func TestAppendRailFunding(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		leaves, reserve, pending       int64
+		currentRate, period, finalRate int64
+		streaming, replenishment       int64
+	}{
+		{
+			"mainnet 1405", 15, 72_600_000_000_000_000, 0,
+			277_777_790_303, 86_400, 1_388_916_496_974,
+			96_002_384_256_374_400, 0,
+		},
+		{
+			"mainnet 2015", 0, 132e15, 35e15,
+			1_388_889_008_365, 86_400, 1_388_916_484_447,
+			2_373_933_484_800, 0,
+		},
+		{
+			"period reset before rate decrease", 0, 30e15, 0,
+			2e12, 43_200, 1_388_916_484_447,
+			86_400_000_000_000_000, 481e15,
+		},
+		{
+			"no reset without replenishment", 0, 36e15, 0,
+			1_388_916_484_447, 43_200, 1_388_916_484_447,
+			0, 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := existingUploadCostOptions(bi(tc.leaves))
+			opts.Pricing = railPricing(tc.currentRate, tc.period)
+			opts.CurrentLifecycleReserveBalance = bi(tc.reserve)
+			opts.PendingOneTimePayments = bi(tc.pending)
+			opts.BufferEpochs = new(int64)
+			svc := buildSvc(t, &mockWS{priceList: fwssPriceList()}, &mockPay{
+				account: &payments.AccountState{LockupRate: bi(tc.currentRate)}, approval: maxApproval(),
+			})
+			got, err := svc.GetUploadCosts(t.Context(), common.Address{}, []uint64{1 << 20}, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertBigIntEquals(t, "post-upload rate", got.Rate.RatePerEpoch, bi(tc.finalRate))
+			assertBigIntEquals(t, "rate increase", got.Lockup.RateDeltaPerEpoch, bi(max(0, tc.finalRate-tc.currentRate)))
+			assertBigIntEquals(t, "streaming lockup", got.Lockup.StreamingLockup, bi(tc.streaming))
+			assertBigIntEquals(t, "replenishment", got.Lockup.ReserveReplenishment, bi(tc.replenishment))
+			assertBigIntEquals(t, "deposit", got.DepositNeeded, bi(tc.streaming+tc.replenishment))
+			assertBigIntEquals(t, "original rate", opts.Pricing.PaymentRate, bi(tc.currentRate))
+			assertBigIntEquals(t, "original period", opts.Pricing.LockupPeriod, bi(tc.period))
+		})
+	}
+}
+
+func TestMultiContextFundingDoesNotOffsetRateDecreases(t *testing.T) {
+	svc := buildSvc(t, &mockWS{priceList: leafAccountingPriceList()}, &mockPay{
+		account: &payments.AccountState{LockupRate: bi(400)}, approval: maxApproval(),
+	})
+	first, second := existingMultiContextRef(bi(0)), existingMultiContextRef(bi(0))
+	first.Pricing = railPricing(300, 10)
+	second.Pricing = railPricing(100, 15)
+	got, err := svc.CalculateMultiContextCosts(t.Context(), common.Address{}, []uint64{127}, []MultiContextRef{first, second}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Both target rates are 130. The second rail can increase first.
+	assertBigIntEquals(t, "post-upload rate", got.RatePerEpoch, bi(260))
+	assertBigIntEquals(t, "increase", got.Lockup.RateDeltaPerEpoch, bi(30))
+	assertBigIntEquals(t, "streaming lockup", got.Lockup.StreamingLockup, bi(30*15))
+	assertBigIntEquals(t, "deposit", got.DepositNeeded, bi(30*15+DefaultBufferEpochs*430))
 }

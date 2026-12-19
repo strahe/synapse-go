@@ -5,6 +5,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/strahe/synapse-go/costs"
 	"github.com/strahe/synapse-go/spregistry"
 	"github.com/strahe/synapse-go/types"
 	"github.com/strahe/synapse-go/warmstorage"
@@ -69,12 +70,15 @@ type StorageInfo struct {
 // will be created on this provider". An existing data set is described either
 // by its DataSetID alone, which [Service.CalculateMultiContextCosts] prices
 // from on-chain state, or by the state fields below: once any of them is set,
-// the leaf count, lifecycle reserve balance, and PDP end epoch are all
+// pricing, leaf count, reserve balance, pending fees and PDP end epoch are all
 // required. WithCDN determines whether the CDN-fixed lockup is included for
 // this ref.
 type ContextCostRef struct {
 	DataSetID *types.BigInt
 	Provider  Provider
+	// Pricing supplies the current payment rail and storage terms for an
+	// explicit existing target. It is ignored for a new data set.
+	Pricing *costs.DataSetPricing
 	// CurrentDataSetLeafCount is the non-negative leaf count of an existing
 	// data set. Zero means known empty. It is ignored for a new data set.
 	CurrentDataSetLeafCount *big.Int
@@ -82,8 +86,8 @@ type ContextCostRef struct {
 	// balance of an existing data set. It is ignored for a new data set.
 	CurrentLifecycleReserveBalance *big.Int
 	// PendingOneTimePayments is the non-negative operation-fee total already
-	// waiting to be paid from an existing data set's reserve. Nil defaults to
-	// zero. It is ignored for a new data set.
+	// waiting to be paid from an existing data set's reserve. Supply an
+	// explicit zero when no fees are due. Ignored for a new data set.
 	PendingOneTimePayments *big.Int
 	// PDPEndEpoch is the PDP end epoch of an existing data set and must point
 	// to zero. It is ignored for a new data set.

@@ -45,6 +45,7 @@ type mockCaller struct {
 	replies               map[string][]byte
 	errs                  map[string]error
 	lastIn                map[string][]byte
+	fwssTargets           map[string]common.Address
 	handlers              map[string]func([]byte) ([]byte, error)
 	rejectNonZeroCallFrom bool
 	multicallFn           func([]byte) ([]byte, error)
@@ -83,6 +84,7 @@ func newMockCaller(t *testing.T) *mockCaller {
 		replies:      map[string][]byte{},
 		errs:         map[string]error{},
 		lastIn:       map[string][]byte{},
+		fwssTargets:  map[string]common.Address{},
 		handlers:     map[string]func([]byte) ([]byte, error){},
 	}
 }
@@ -109,15 +111,16 @@ func (m *mockCaller) CallContract(ctx context.Context, call ethereum.CallMsg, _ 
 		}
 		return m.handleMulticall(data)
 	}
-	return m.handleContractCall(data)
+	return m.handleContractCall(*call.To, data)
 }
 
-func (m *mockCaller) handleContractCall(data []byte) ([]byte, error) {
+func (m *mockCaller) handleContractCall(target common.Address, data []byte) ([]byte, error) {
 	selector := [4]byte{data[0], data[1], data[2], data[3]}
 	// The FWSS ABI also contains the StateView read methods under the same
 	// names, so a reply registered for a view method can match here.
 	for name, method := range m.fwssABI.Methods {
 		if [4]byte(method.ID) == selector {
+			m.fwssTargets[name] = target
 			m.lastIn[name] = data
 			if handler, ok := m.handlers[name]; ok {
 				return handler(data)
@@ -175,7 +178,7 @@ func (m *mockCaller) handleMulticall(data []byte) ([]byte, error) {
 	}
 	results := make([]result3, len(calls))
 	for i, call := range calls {
-		reply, err := m.handleContractCall(call.CallData)
+		reply, err := m.handleContractCall(call.Target, call.CallData)
 		if err != nil {
 			if call.AllowFailure {
 				revertData, packErr := packMockRevert(err.Error())
@@ -208,7 +211,7 @@ func TestToDataSetInfo_ClientDataSetIDAllowsUint256(t *testing.T) {
 	large := new(big.Int).Lsh(big.NewInt(1), 200)
 	pending := big.NewInt(17)
 	reserve := big.NewInt(29)
-	got, err := toDataSetInfo(fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView{
+	got, err := toDataSetInfo(fwssbind.DataSetInfoViewV2{
 		DataSetId:               big.NewInt(1),
 		PdpRailId:               big.NewInt(2),
 		CacheMissRailId:         big.NewInt(3),
@@ -244,7 +247,7 @@ func TestToDataSetInfo_ClientDataSetIDAllowsUint256(t *testing.T) {
 }
 
 func TestToDataSetInfo_LifecycleStatePreservesNilValues(t *testing.T) {
-	got, err := toDataSetInfo(fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView{
+	got, err := toDataSetInfo(fwssbind.DataSetInfoViewV2{
 		DataSetId:       big.NewInt(1),
 		PdpRailId:       big.NewInt(2),
 		CacheMissRailId: big.NewInt(3),
@@ -334,8 +337,8 @@ func newTestServiceWithPDP(t *testing.T) (*Service, *mockCaller) {
 	return s, mc
 }
 
-func dataSetInfoView(id int64) fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView {
-	return fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView{
+func dataSetInfoView(id int64) fwssbind.DataSetInfoViewV2 {
+	return fwssbind.DataSetInfoViewV2{
 		PdpRailId:               big.NewInt(id),
 		CacheMissRailId:         big.NewInt(0),
 		CdnRailId:               big.NewInt(0),
@@ -487,9 +490,16 @@ func TestGetPriceList_RPCError(t *testing.T) {
 	}
 }
 
+func TestUnknownStorageTermsAreNotDefault(t *testing.T) {
+	var missing *DataSetInfo
+	if missing.HasDefaultStorageTerms() || (&DataSetInfo{}).HasDefaultStorageTerms() {
+		t.Fatal("missing terms treated as default")
+	}
+}
+
 func TestGetDataSet_FoundAndMissing(t *testing.T) {
 	s, mc := newTestService(t)
-	mc.setViewReply(t, "getDataSet", fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView{
+	mc.setFWSSReply(t, "getDataSetV2", fwssbind.DataSetInfoViewV2{
 		PdpRailId:               big.NewInt(7),
 		CacheMissRailId:         big.NewInt(0),
 		CdnRailId:               big.NewInt(0),
@@ -508,13 +518,16 @@ func TestGetDataSet_FoundAndMissing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got == nil || !got.DataSetID.Equal(types.NewBigInt(42)) || !got.ProviderID.Equal(types.NewBigInt(9)) ||
+	if !got.HasDefaultStorageTerms() || !got.DataSetID.Equal(types.NewBigInt(42)) || !got.ProviderID.Equal(types.NewBigInt(9)) ||
 		got.PendingOneTimePayments.Cmp(big.NewInt(17)) != 0 || got.LifecycleReserveBalance.Cmp(big.NewInt(29)) != 0 {
 		t.Fatalf("got=%+v", got)
 	}
+	if target := mc.fwssTargets["getDataSetV2"]; target != s.fwssAddr {
+		t.Fatalf("getDataSetV2 target=%s want %s", target, s.fwssAddr)
+	}
 
 	// not found: pdpRailId=0 → ErrNotFound
-	mc.setViewReply(t, "getDataSet", fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView{
+	mc.setFWSSReply(t, "getDataSetV2", fwssbind.DataSetInfoViewV2{
 		PdpRailId:               big.NewInt(0),
 		CacheMissRailId:         big.NewInt(0),
 		CdnRailId:               big.NewInt(0),
@@ -537,7 +550,7 @@ func TestGetDataSet_FoundAndMissing(t *testing.T) {
 
 func TestGetDataSet_ZeroDataSetID(t *testing.T) {
 	s, mc := newTestService(t)
-	mc.setViewReply(t, "getDataSet", fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView{
+	mc.setFWSSReply(t, "getDataSetV2", fwssbind.DataSetInfoViewV2{
 		PdpRailId:               big.NewInt(0),
 		CacheMissRailId:         big.NewInt(0),
 		CdnRailId:               big.NewInt(0),
@@ -563,10 +576,11 @@ func TestFindDataSetByClientDataSetIDReturnsMatchingRecord(t *testing.T) {
 	view := dataSetInfoView(42)
 	view.Payer = payer
 	view.ServiceProvider = common.HexToAddress("0x55")
+	view.StorageTermsId = common.Hash{0x71}
 	view.ClientDataSetId = clientDataSetID.Big()
 	view.ProviderId = big.NewInt(9)
 	mc.setViewReply(t, "clientNonces", dataSetID.Big())
-	mc.setViewReply(t, "getDataSet", view)
+	mc.setFWSSReply(t, "getDataSetV2", view)
 
 	got, err := s.FindDataSetByClientDataSetID(context.Background(), payer, clientDataSetID)
 	if err != nil {
@@ -577,8 +591,12 @@ func TestFindDataSetByClientDataSetIDReturnsMatchingRecord(t *testing.T) {
 		got.Payer != payer ||
 		!got.ClientDataSetID.Equal(clientDataSetID) ||
 		!got.ProviderID.Equal(types.NewBigInt(9)) ||
-		got.ServiceProvider != view.ServiceProvider {
+		got.ServiceProvider != view.ServiceProvider ||
+		got.StorageTermsID == nil || *got.StorageTermsID != view.StorageTermsId {
 		t.Fatalf("record=%+v", got)
+	}
+	if target := mc.fwssTargets["getDataSetV2"]; target != s.fwssAddr {
+		t.Fatalf("getDataSetV2 confirmation target=%s want %s", target, s.fwssAddr)
 	}
 	callData := mc.lastIn["clientNonces"]
 	inputs, err := mc.viewABI.Methods["clientNonces"].Inputs.Unpack(callData[4:])
@@ -601,7 +619,7 @@ func TestFindDataSetByClientDataSetIDDecodesPackedAddPiecesNonce(t *testing.T) {
 	packed := new(big.Int).Lsh(big.NewInt(5), 128)
 	packed.Or(packed, dataSetID.Big())
 	mc.setViewReply(t, "clientNonces", packed)
-	mc.setViewReply(t, "getDataSet", view)
+	mc.setFWSSReply(t, "getDataSetV2", view)
 
 	got, err := s.FindDataSetByClientDataSetID(context.Background(), payer, clientDataSetID)
 	if err != nil {
@@ -610,19 +628,19 @@ func TestFindDataSetByClientDataSetIDDecodesPackedAddPiecesNonce(t *testing.T) {
 	if got == nil || !got.DataSetID.Equal(dataSetID) {
 		t.Fatalf("record=%+v want dataSetID %s", got, dataSetID.String())
 	}
-	inputs, err := mc.viewABI.Methods["getDataSet"].Inputs.Unpack(mc.lastIn["getDataSet"][4:])
+	inputs, err := mc.fwssABI.Methods["getDataSetV2"].Inputs.Unpack(mc.lastIn["getDataSetV2"][4:])
 	if err != nil {
-		t.Fatalf("unpack getDataSet input: %v", err)
+		t.Fatalf("unpack getDataSetV2 input: %v", err)
 	}
 	if inputs[0].(*big.Int).Cmp(dataSetID.Big()) != 0 {
-		t.Fatalf("getDataSet input=%s want %s", inputs[0], dataSetID.String())
+		t.Fatalf("getDataSetV2 input=%s want %s", inputs[0], dataSetID.String())
 	}
 }
 
 func TestFindDataSetByClientDataSetIDMappingZeroIsNotFound(t *testing.T) {
 	s, mc := newTestService(t)
 	mc.setViewReply(t, "clientNonces", big.NewInt(0))
-	mc.errs["getDataSet"] = errors.New("getDataSet must not be called")
+	mc.errs["getDataSetV2"] = errors.New("getDataSetV2 must not be called")
 
 	got, err := s.FindDataSetByClientDataSetID(
 		context.Background(),
@@ -632,8 +650,8 @@ func TestFindDataSetByClientDataSetIDMappingZeroIsNotFound(t *testing.T) {
 	if !errors.Is(err, ErrNotFound) || got != nil {
 		t.Fatalf("record=%+v error=%v want ErrNotFound", got, err)
 	}
-	if _, called := mc.lastIn["getDataSet"]; called {
-		t.Fatal("zero mapping queried getDataSet")
+	if _, called := mc.lastIn["getDataSetV2"]; called {
+		t.Fatal("zero mapping queried getDataSetV2")
 	}
 }
 
@@ -643,35 +661,35 @@ func TestFindDataSetByClientDataSetIDRejectsStableCorrelationConflicts(t *testin
 	dataSetID := types.NewBigInt(42)
 	tests := []struct {
 		name   string
-		mutate func(*fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView)
+		mutate func(*fwssbind.DataSetInfoViewV2)
 	}{
 		{
 			name: "consumed add nonce or deleted data set",
-			mutate: func(view *fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView) {
+			mutate: func(view *fwssbind.DataSetInfoViewV2) {
 				view.PdpRailId = big.NewInt(0)
 			},
 		},
 		{
 			name: "mapped data set ID mismatch",
-			mutate: func(view *fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView) {
+			mutate: func(view *fwssbind.DataSetInfoViewV2) {
 				view.DataSetId = big.NewInt(43)
 			},
 		},
 		{
 			name: "payer mismatch",
-			mutate: func(view *fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView) {
+			mutate: func(view *fwssbind.DataSetInfoViewV2) {
 				view.Payer = common.HexToAddress("0x44")
 			},
 		},
 		{
 			name: "client data set ID mismatch",
-			mutate: func(view *fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView) {
+			mutate: func(view *fwssbind.DataSetInfoViewV2) {
 				view.ClientDataSetId = big.NewInt(8)
 			},
 		},
 		{
 			name: "zero provider ID",
-			mutate: func(view *fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView) {
+			mutate: func(view *fwssbind.DataSetInfoViewV2) {
 				view.ProviderId = big.NewInt(0)
 			},
 		},
@@ -683,7 +701,7 @@ func TestFindDataSetByClientDataSetIDRejectsStableCorrelationConflicts(t *testin
 			view.Payer = payer
 			view.ClientDataSetId = clientDataSetID.Big()
 			test.mutate(&view)
-			mc.setViewReply(t, "getDataSet", view)
+			mc.setFWSSReply(t, "getDataSetV2", view)
 			nonceCalls := 0
 			mc.handlers["clientNonces"] = func([]byte) ([]byte, error) {
 				nonceCalls++
@@ -706,7 +724,7 @@ func TestFindDataSetByClientDataSetIDChangedMappingIsNotFound(t *testing.T) {
 	payer := common.HexToAddress("0x33")
 	clientDataSetID := types.NewBigInt(7)
 	dataSetID := types.NewBigInt(42)
-	mc.setViewReply(t, "getDataSet", dataSetInfoView(0))
+	mc.setFWSSReply(t, "getDataSetV2", dataSetInfoView(0))
 	nonceCalls := 0
 	mc.handlers["clientNonces"] = func([]byte) ([]byte, error) {
 		nonceCalls++
@@ -743,11 +761,11 @@ func TestFindDataSetByClientDataSetIDConfirmsTransientMissingRecord(t *testing.T
 	// Model replicas at different heights: a standalone record read would
 	// miss, while the atomic confirmation sees the mapping and record together.
 	inConfirmation := false
-	mc.handlers["getDataSet"] = func([]byte) ([]byte, error) {
+	mc.handlers["getDataSetV2"] = func([]byte) ([]byte, error) {
 		if !inConfirmation {
-			return mc.viewABI.Methods["getDataSet"].Outputs.Pack(dataSetInfoView(0))
+			return mc.fwssABI.Methods["getDataSetV2"].Outputs.Pack(dataSetInfoView(0))
 		}
-		return mc.viewABI.Methods["getDataSet"].Outputs.Pack(view)
+		return mc.fwssABI.Methods["getDataSetV2"].Outputs.Pack(view)
 	}
 	mc.multicallFn = func(data []byte) ([]byte, error) {
 		inConfirmation = true
@@ -789,13 +807,13 @@ func TestFindDataSetByClientDataSetIDPropagatesReadErrors(t *testing.T) {
 			name: "data set correlation read",
 			setup: func(t *testing.T, mc *mockCaller) {
 				mc.setViewReply(t, "clientNonces", dataSetID.Big())
-				mc.errs["getDataSet"] = readErr
+				mc.errs["getDataSetV2"] = readErr
 			},
 		},
 		{
 			name: "confirmation mapping read",
 			setup: func(t *testing.T, mc *mockCaller) {
-				mc.setViewReply(t, "getDataSet", dataSetInfoView(0))
+				mc.setFWSSReply(t, "getDataSetV2", dataSetInfoView(0))
 				calls := 0
 				mc.handlers["clientNonces"] = func([]byte) ([]byte, error) {
 					calls++
@@ -907,24 +925,22 @@ func TestFindAddedPiecesByNonce(t *testing.T) {
 
 func TestGetClientDataSets(t *testing.T) {
 	s, mc := newTestService(t)
-	mc.setViewReply(t, "getClientDataSets0", []fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView{
-		{PdpRailId: big.NewInt(1), CacheMissRailId: big.NewInt(0), CdnRailId: big.NewInt(0), CommissionBps: big.NewInt(0), ClientDataSetId: big.NewInt(0), PdpEndEpoch: big.NewInt(0), ProviderId: big.NewInt(0), DataSetId: big.NewInt(1), PendingOneTimePayments: big.NewInt(0), LifecycleReserveBalance: big.NewInt(0)},
-		{PdpRailId: big.NewInt(2), CacheMissRailId: big.NewInt(0), CdnRailId: big.NewInt(0), CommissionBps: big.NewInt(0), ClientDataSetId: big.NewInt(0), PdpEndEpoch: big.NewInt(0), ProviderId: big.NewInt(0), DataSetId: big.NewInt(2), PendingOneTimePayments: big.NewInt(0), LifecycleReserveBalance: big.NewInt(0)},
-	})
-	// The overloaded getClientDataSets has two variants. We call the
-	// (address,offset,limit) one, which abigen exposes as GetClientDataSets
-	// (first overload -> "getClientDataSets", second -> "getClientDataSets0").
-	// Pack correctly:
-	mc.setViewReply(t, "getClientDataSets", []fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView{
-		{PdpRailId: big.NewInt(1), CacheMissRailId: big.NewInt(0), CdnRailId: big.NewInt(0), CommissionBps: big.NewInt(0), ClientDataSetId: big.NewInt(0), PdpEndEpoch: big.NewInt(0), ProviderId: big.NewInt(0), DataSetId: big.NewInt(1), PendingOneTimePayments: big.NewInt(0), LifecycleReserveBalance: big.NewInt(0)},
-		{PdpRailId: big.NewInt(2), CacheMissRailId: big.NewInt(0), CdnRailId: big.NewInt(0), CommissionBps: big.NewInt(0), ClientDataSetId: big.NewInt(0), PdpEndEpoch: big.NewInt(0), ProviderId: big.NewInt(0), DataSetId: big.NewInt(2), PendingOneTimePayments: big.NewInt(0), LifecycleReserveBalance: big.NewInt(0)},
-	})
+	first, second := dataSetInfoView(1), dataSetInfoView(2)
+	second.StorageTermsId = common.Hash{0xab}
+	mc.setFWSSReply(t, "getClientDataSetsV2", []fwssbind.DataSetInfoViewV2{first, second})
 	list, err := s.GetClientDataSets(context.Background(), common.HexToAddress("0xaa"), types.ListOptions{Offset: 0, Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(list) != 2 {
 		t.Fatalf("len=%d", len(list))
+	}
+	if !list[0].HasDefaultStorageTerms() || list[1].HasDefaultStorageTerms() ||
+		list[1].StorageTermsID == nil || *list[1].StorageTermsID != second.StorageTermsId {
+		t.Fatalf("storage terms = %v, %v", list[0].StorageTermsID, list[1].StorageTermsID)
+	}
+	if target := mc.fwssTargets["getClientDataSetsV2"]; target != s.fwssAddr {
+		t.Fatalf("getClientDataSetsV2 target=%s want %s", target, s.fwssAddr)
 	}
 	if _, err := s.GetClientDataSets(context.Background(), common.Address{}, types.ListOptions{Limit: 50}); err == nil || !errors.Is(err, ErrInvalidArgument) {
 		t.Errorf("expected ErrInvalidArgument for zero payer, got %v", err)
@@ -1098,7 +1114,7 @@ func TestGetClientDataSetsLength_RPCError(t *testing.T) {
 
 func TestGetDataSet_RPCError(t *testing.T) {
 	s, mc := newTestService(t)
-	mc.errs["getDataSet"] = errors.New("rpc error")
+	mc.errs["getDataSetV2"] = errors.New("rpc error")
 	_, err := s.GetDataSet(context.Background(), types.NewBigInt(1))
 	if err == nil {
 		t.Error("expected error")
@@ -1554,23 +1570,23 @@ func TestGetAllClientDataSetIds_CollectsAcrossPages(t *testing.T) {
 
 func TestGetAllClientDataSets_CollectsAcrossPages(t *testing.T) {
 	s, mc := newTestService(t)
-	mc.handlers["getClientDataSets"] = func(data []byte) ([]byte, error) {
-		args, err := mc.viewABI.Methods["getClientDataSets"].Inputs.Unpack(data[4:])
+	mc.handlers["getClientDataSetsV2"] = func(data []byte) ([]byte, error) {
+		args, err := mc.fwssABI.Methods["getClientDataSetsV2"].Inputs.Unpack(data[4:])
 		if err != nil {
 			return nil, err
 		}
 		offset := args[1].(*big.Int).Uint64()
 		switch offset {
 		case 0:
-			entries := make([]fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView, defaultIteratePageSize)
+			entries := make([]fwssbind.DataSetInfoViewV2, defaultIteratePageSize)
 			for i := range entries {
 				entries[i] = dataSetInfoView(int64(i + 1))
 			}
-			return mc.viewABI.Methods["getClientDataSets"].Outputs.Pack(entries)
+			return mc.fwssABI.Methods["getClientDataSetsV2"].Outputs.Pack(entries)
 		case defaultIteratePageSize:
-			return mc.viewABI.Methods["getClientDataSets"].Outputs.Pack([]fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView{dataSetInfoView(101)})
+			return mc.fwssABI.Methods["getClientDataSetsV2"].Outputs.Pack([]fwssbind.DataSetInfoViewV2{dataSetInfoView(101)})
 		default:
-			return mc.viewABI.Methods["getClientDataSets"].Outputs.Pack([]fwssviewbind.FilecoinWarmStorageServiceDataSetInfoView{})
+			return mc.fwssABI.Methods["getClientDataSetsV2"].Outputs.Pack([]fwssbind.DataSetInfoViewV2{})
 		}
 	}
 
@@ -1588,7 +1604,7 @@ func TestGetAllClientDataSets_CollectsAcrossPages(t *testing.T) {
 
 func TestIterateAllClientDataSets_Error(t *testing.T) {
 	s, mc := newTestService(t)
-	mc.errs["getClientDataSets"] = errors.New("rpc error")
+	mc.errs["getClientDataSetsV2"] = errors.New("rpc error")
 	sawErr := false
 	for _, err := range s.IterateAllClientDataSets(context.Background(), common.HexToAddress("0xabcd")) {
 		if err != nil {

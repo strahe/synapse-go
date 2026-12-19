@@ -171,8 +171,10 @@ type PullResult struct {
 type CreateAndAddRequest struct {
 	Pieces []PieceInput
 	// ExtraData is an EIP-712 signed create-and-add payload. Leave it nil to
-	// let the ProviderContext sign the request. Payloads whose encoded
-	// add-pieces calldata exceeds pdp.MaxAddPiecesMessageSize are rejected.
+	// let the ProviderContext sign the request. The payload must use default
+	// storage terms and include exactly one empty "withCDN" marker when CDN
+	// is enabled, or none when disabled. Payloads whose encoded add-pieces
+	// calldata exceeds pdp.MaxAddPiecesMessageSize are rejected.
 	ExtraData []byte
 	// ClientDataSetID is the caller-owned uint256 used when creating the data
 	// set. Nil generates a random ID. When ExtraData is set, the value must

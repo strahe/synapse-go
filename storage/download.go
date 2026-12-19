@@ -152,7 +152,7 @@ func (r *ServiceResolver) DownloadDataSet(ctx context.Context, dataSetID types.B
 		return nil, fmt.Errorf("%s: get metadata: %w", op, err)
 	}
 	var cdnErr error
-	if _, withCDN := metadata["withCDN"]; withCDN && r.cdnRetriever != nil {
+	if _, withCDN := metadata[cdnMetadataKey]; withCDN && r.cdnRetriever != nil {
 		var body io.ReadCloser
 		body, cdnErr = r.cdnRetriever.DownloadPiece(ctx, pieceCID)
 		if cdnErr == nil && body != nil {

@@ -1203,6 +1203,7 @@ func TestManagerUpload_ReplacementKeepsImmutableClientDataSetID(t *testing.T) {
 	replacementProvider := testProvider()
 	replacementProvider.ServiceURL = "https://secondary-b.example.com"
 	replacement, err := newDataSetContext(replacementProvider, replacementClient, mustTestSigner(t), testDataSetRef(dsID, clientDataSetID),
+		WithFWSSDataSetReader(defaultTermsReader{}),
 		WithPayer(testPayer()),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
@@ -1212,7 +1213,7 @@ func TestManagerUpload_ReplacementKeepsImmutableClientDataSetID(t *testing.T) {
 	}
 
 	reader := &fakeFWSSDataSetReader{
-		info: &warmstorage.DataSetInfo{ClientDataSetID: types.NewBigInt(0xFEED)},
+		info: &warmstorage.DataSetInfo{DataSetID: dsID, ClientDataSetID: clientDataSetID, StorageTermsID: new(common.Hash)},
 	}
 	resolver := &fakeResolver{
 		contexts:     []StorageContext{primary, failedSecondary},
@@ -1272,6 +1273,7 @@ func TestManagerUpload_ReplacementReaderFailureAdvancesToNextProvider(t *testing
 		t.Fatalf("NewDataSetRef: %v", err)
 	}
 	replacementCtx, err := newDataSetContext(replacementProvider, &fakePDPProviderClient{}, mustTestSigner(t), replacementRef,
+		WithFWSSDataSetReader(defaultTermsReader{}),
 		WithPayer(testPayer()),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
@@ -1373,6 +1375,8 @@ type fakeUploadContext struct {
 	findDataSetFn   func(context.Context, types.BigInt) (DataSetRef, bool, error)
 	identity        *ContextIdentity
 }
+
+func (c *fakeUploadContext) dataSetReader() FWSSDataSetReader { return defaultTermsReader{} }
 
 func (c *fakeUploadContext) ProviderID() types.BigInt        { return c.id }
 func (c *fakeUploadContext) legacyPieceStorageLimit() uint64 { return c.legacyLimit }

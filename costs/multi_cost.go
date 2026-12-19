@@ -16,7 +16,7 @@ import (
 type MultiContextRef struct {
 	// IsNewDataSet is true when the target will create a new data set
 	// on this provider (contributes lifecycle and optional CDN/cache-miss
-	// lockup). When false, CurrentDataSetLeafCount is required.
+	// lockup).
 	IsNewDataSet bool
 
 	// CurrentDataSetLeafCount is the non-negative on-chain leaf count of an
@@ -26,14 +26,15 @@ type MultiContextRef struct {
 	// CurrentLifecycleReserveBalance is required and non-negative for an
 	// existing data set. It is ignored when IsNewDataSet is true.
 	CurrentLifecycleReserveBalance *big.Int
-	// PendingOneTimePayments is the non-negative operation-fee total already
-	// waiting to be paid from an existing data set's reserve. Nil defaults to
-	// zero. It is ignored when IsNewDataSet is true.
+	// PendingOneTimePayments is required and non-negative for an existing
+	// data set. Zero means no pending fees. Ignored when IsNewDataSet is true.
 	PendingOneTimePayments *big.Int
 	// PDPEndEpoch is required for an existing data set. It must point to zero;
 	// a non-zero epoch means the data set can no longer accept uploads. It is
 	// ignored when IsNewDataSet is true.
 	PDPEndEpoch *types.Epoch
+	// Pricing is required for an existing data set and ignored for a new one.
+	Pricing *DataSetPricing
 
 	// WithCDN toggles CDN and cache-miss lockup for this target. Only
 	// meaningful when IsNewDataSet is true.
@@ -74,8 +75,7 @@ type MultiContextCosts struct {
 // pieceSizes contains each piece's raw payload size, replicated to every
 // target. Each size must be between chain.MinUploadSize and
 // chain.MaxUploadSize. Only ExtraRunwayEpochs and BufferEpochs are used from opts.
-// EnableCDN, IsNewDataSet, and CurrentDataSetLeafCount in opts are ignored;
-// supply the dataset state, current leaf count, and CDN setting through each ref.
+// Supply data set state, pricing and the CDN setting through each ref.
 // Nil opts uses defaults; a nil BufferEpochs uses DefaultBufferEpochs.
 func (s *Service) CalculateMultiContextCosts(
 	ctx context.Context,
@@ -107,6 +107,7 @@ func (s *Service) CalculateMultiContextCosts(
 			ref.CurrentLifecycleReserveBalance,
 			ref.PendingOneTimePayments,
 			ref.PDPEndEpoch,
+			ref.Pricing,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("costs.CalculateMultiContextCosts: refs[%d]: %w", i, err)

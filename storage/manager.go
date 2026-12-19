@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"slices"
@@ -10,7 +11,6 @@ import (
 
 	"github.com/strahe/synapse-go/chain"
 	"github.com/strahe/synapse-go/costs"
-	"github.com/strahe/synapse-go/types"
 )
 
 // FindDataSetsOptions configures Service.FindDataSets. A nil pointer or
@@ -79,15 +79,16 @@ func (s *Service) GetStorageInfo(ctx context.Context, opts *GetStorageInfoOption
 // chain.MaxUploadSize. A zero payer uses the configured default payer.
 //
 // A ref that carries a DataSetID and no state fields is priced from the data
-// set's current on-chain state. This needs [Options.DataSetLeafCountReader]
-// and [Options.FWSSDataSetReader] and returns [ErrUninitialized] without
-// them. Read errors keep their cause: a data set that is missing from
-// PDPVerifier or no longer live there returns [ErrDataSetUnavailable], and
-// one the configured FWSS has no record of returns [warmstorage.ErrNotFound].
-// An ended data set returns [DataSetPDPPaymentTerminatedError], and one owned
-// by another payer [ErrInvalidArgument]. A ref that carries a DataSetID and
-// any state field must also set a non-negative leaf count and lifecycle
-// reserve balance, plus a zero PDP end epoch.
+// set's current on-chain state. Missing [Options.DataSetCostReader],
+// [Options.PaymentToken] or [Options.RecordKeeper] returns [ErrUninitialized].
+// An ended data set returns [DataSetPDPPaymentTerminatedError] even when
+// PDPVerifier reports [ErrDataSetUnavailable]. Other read failures retain
+// their cause, including [warmstorage.ErrNotFound] for a missing FWSS record.
+// A data set owned by another payer returns [ErrInvalidArgument].
+//
+// A ref with a DataSetID and any explicit state requires non-negative leaf
+// count, reserve balance and pending fees, [costs.DataSetPricing] and a zero
+// PDP end epoch.
 func (s *Service) CalculateMultiContextCosts(ctx context.Context, pieceSizes []uint64, refs []ContextCostRef, opts MultiCostOptions, payer common.Address) (*costs.MultiContextCosts, error) {
 	if err := s.checkInit(); err != nil {
 		return nil, err
@@ -104,16 +105,16 @@ func (s *Service) CalculateMultiContextCosts(ctx context.Context, pieceSizes []u
 	if len(refs) == 0 {
 		return nil, fmt.Errorf("storage.Service.CalculateMultiContextCosts: %w: empty refs", ErrInvalidArgument)
 	}
-	var byID []int
+	var byID []dataSetCostTarget
 	for i, ref := range refs {
 		if ref.DataSetID == nil {
 			continue
 		}
+		if ref.DataSetID.IsZero() {
+			return nil, fmt.Errorf("storage.Service.CalculateMultiContextCosts: %w: refs[%d] has a zero DataSetID", ErrInvalidArgument, i)
+		}
 		if !hasCostState(ref) {
-			if ref.DataSetID.IsZero() {
-				return nil, fmt.Errorf("storage.Service.CalculateMultiContextCosts: %w: refs[%d] has a zero DataSetID", ErrInvalidArgument, i)
-			}
-			byID = append(byID, i)
+			byID = append(byID, dataSetCostTarget{index: i})
 			continue
 		}
 		if ref.CurrentDataSetLeafCount == nil || ref.CurrentDataSetLeafCount.Sign() < 0 {
@@ -122,13 +123,19 @@ func (s *Service) CalculateMultiContextCosts(ctx context.Context, pieceSizes []u
 		if ref.CurrentLifecycleReserveBalance == nil || ref.CurrentLifecycleReserveBalance.Sign() < 0 {
 			return nil, fmt.Errorf("storage.Service.CalculateMultiContextCosts: %w: refs[%d] requires a non-negative CurrentLifecycleReserveBalance", ErrInvalidArgument, i)
 		}
-		if ref.PendingOneTimePayments != nil && ref.PendingOneTimePayments.Sign() < 0 {
+		if ref.PendingOneTimePayments == nil || ref.PendingOneTimePayments.Sign() < 0 {
 			return nil, fmt.Errorf("storage.Service.CalculateMultiContextCosts: %w: refs[%d] requires non-negative PendingOneTimePayments", ErrInvalidArgument, i)
 		}
 		if ref.PDPEndEpoch == nil {
 			return nil, fmt.Errorf("storage.Service.CalculateMultiContextCosts: %w: refs[%d] requires PDPEndEpoch", ErrInvalidArgument, i)
 		}
 		if err := validateDataSetAcceptsUploads(*ref.DataSetID, *ref.PDPEndEpoch); err != nil {
+			return nil, fmt.Errorf("storage.Service.CalculateMultiContextCosts: refs[%d]: %w", i, err)
+		}
+		if err := ref.Pricing.Validate(); err != nil {
+			if errors.Is(err, costs.ErrInvalidArgument) {
+				err = fmt.Errorf("%w: %w", ErrInvalidArgument, err)
+			}
 			return nil, fmt.Errorf("storage.Service.CalculateMultiContextCosts: refs[%d]: %w", i, err)
 		}
 	}
@@ -144,17 +151,8 @@ func (s *Service) CalculateMultiContextCosts(ctx context.Context, pieceSizes []u
 	if len(byID) > 0 {
 		// The state is filled into a copy so the caller's refs stay as supplied.
 		refs = slices.Clone(refs)
-		records, err := s.readDataSetCostState(ctx, "storage.Service.CalculateMultiContextCosts", refs, byID)
-		if err != nil {
+		if err := s.readDataSetCostState(ctx, "storage.Service.CalculateMultiContextCosts", payer, refs, byID); err != nil {
 			return nil, err
-		}
-		for k, i := range byID {
-			if records[k].Payer != payer {
-				return nil, fmt.Errorf(
-					"storage.Service.CalculateMultiContextCosts: %w: refs[%d]: data set %s is not owned by payer %s",
-					ErrInvalidArgument, i, refs[i].DataSetID, payer.Hex(),
-				)
-			}
 		}
 	}
 	return s.calculateMultiContextCosts(ctx, payer, pieceSizes, refs, opts)
@@ -162,7 +160,7 @@ func (s *Service) CalculateMultiContextCosts(ctx context.Context, pieceSizes []u
 
 // hasCostState reports whether ref carries any explicit data-set cost state.
 func hasCostState(ref ContextCostRef) bool {
-	return ref.CurrentDataSetLeafCount != nil ||
+	return ref.Pricing != nil || ref.CurrentDataSetLeafCount != nil ||
 		ref.CurrentLifecycleReserveBalance != nil ||
 		ref.PendingOneTimePayments != nil ||
 		ref.PDPEndEpoch != nil
@@ -171,32 +169,21 @@ func hasCostState(ref ContextCostRef) bool {
 func (s *Service) calculateMultiContextCosts(ctx context.Context, payer common.Address, pieceSizes []uint64, refs []ContextCostRef, opts MultiCostOptions) (*costs.MultiContextCosts, error) {
 	costRefs := make([]costs.MultiContextRef, len(refs))
 	for i, ref := range refs {
-		isNewDataSet := ref.DataSetID == nil
-		currentLeaves := ref.CurrentDataSetLeafCount
-		currentReserve := ref.CurrentLifecycleReserveBalance
-		pendingPayments := ref.PendingOneTimePayments
-		var pdpEndEpoch *types.Epoch
-		if isNewDataSet {
-			currentLeaves = nil
-			currentReserve = nil
-			pendingPayments = nil
-		} else if currentLeaves != nil {
-			currentLeaves = new(big.Int).Set(currentLeaves)
-			currentReserve = new(big.Int).Set(currentReserve)
-			if pendingPayments != nil {
-				pendingPayments = new(big.Int).Set(pendingPayments)
-			}
-			endEpoch := *ref.PDPEndEpoch
-			pdpEndEpoch = &endEpoch
+		target := &costRefs[i]
+		target.WithCDN = ref.WithCDN || opts.EnableCDN
+		target.IsNewDataSet = ref.DataSetID == nil
+		if target.IsNewDataSet {
+			continue
 		}
-		costRefs[i] = costs.MultiContextRef{
-			IsNewDataSet:                   isNewDataSet,
-			CurrentDataSetLeafCount:        currentLeaves,
-			CurrentLifecycleReserveBalance: currentReserve,
-			PendingOneTimePayments:         pendingPayments,
-			PDPEndEpoch:                    pdpEndEpoch,
-			WithCDN:                        ref.WithCDN || opts.EnableCDN,
+		target.Pricing = &costs.DataSetPricing{
+			StorageTermsID: new(*ref.Pricing.StorageTermsID),
+			PaymentRate:    new(big.Int).Set(ref.Pricing.PaymentRate),
+			LockupPeriod:   new(big.Int).Set(ref.Pricing.LockupPeriod),
 		}
+		target.CurrentDataSetLeafCount = new(big.Int).Set(ref.CurrentDataSetLeafCount)
+		target.CurrentLifecycleReserveBalance = new(big.Int).Set(ref.CurrentLifecycleReserveBalance)
+		target.PendingOneTimePayments = new(big.Int).Set(ref.PendingOneTimePayments)
+		target.PDPEndEpoch = new(*ref.PDPEndEpoch)
 	}
 	return s.costCalc.CalculateMultiContextCosts(ctx, payer, pieceSizes, costRefs, &costs.UploadCostOptions{
 		ExtraRunwayEpochs: opts.ExtraRunwayEpochs,

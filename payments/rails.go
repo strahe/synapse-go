@@ -52,15 +52,24 @@ type RailPage struct {
 
 // GetRail returns the full view of a single rail by id.
 func (s *Service) GetRail(ctx context.Context, railID sdktypes.BigInt) (*RailView, error) {
+	return s.getRail(ctx, "payments.GetRail", railID, nil)
+}
+
+// GetRailAt returns the rail at the specified block number, including block zero.
+func (s *Service) GetRailAt(ctx context.Context, railID sdktypes.BigInt, block uint64) (*RailView, error) {
+	return s.getRail(ctx, "payments.GetRailAt", railID, new(big.Int).SetUint64(block))
+}
+
+func (s *Service) getRail(ctx context.Context, op string, railID sdktypes.BigInt, block *big.Int) (*RailView, error) {
 	if err := s.checkInit(); err != nil {
 		return nil, err
 	}
 	if railID.IsZero() {
-		return nil, fmt.Errorf("payments.GetRail: %w: railID must be > 0", ErrInvalidArgument)
+		return nil, fmt.Errorf("%s: %w: railID must be > 0", op, ErrInvalidArgument)
 	}
-	v, err := s.filPayCall.GetRail(&bind.CallOpts{Context: ctx}, railID.Big())
+	v, err := s.filPayCall.GetRail(&bind.CallOpts{Context: ctx, BlockNumber: block}, railID.Big())
 	if err != nil {
-		return nil, fmt.Errorf("payments.GetRail: %w", err)
+		return nil, fmt.Errorf("%s: %w", op, err)
 	}
 	return &RailView{
 		Token:               v.Token,

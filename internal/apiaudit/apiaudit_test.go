@@ -190,14 +190,21 @@ var (
 	}
 	_ costs.ContractCaller = blockNumberReader{}
 	_                      = costs.Options{Caller: blockNumberReader{}, Lifecycle: sharedLifecycle}
+	pricing = &costs.DataSetPricing{
+		StorageTermsID: new(common.Hash),
+		PaymentRate:    big.NewInt(0),
+		LockupPeriod:   big.NewInt(costs.DefaultLockupPeriod),
+	}
 	_ = costs.UploadCostOptions{
 		BufferEpochs:                   &sharedBuffer,
+		Pricing:                        pricing,
 		CurrentDataSetLeafCount:        big.NewInt(0),
 		CurrentLifecycleReserveBalance: big.NewInt(0),
 		PendingOneTimePayments:         big.NewInt(0),
 		PDPEndEpoch:                    new(types.Epoch),
 	}
 	_ = costs.MultiContextRef{
+		Pricing:                        pricing,
 		CurrentDataSetLeafCount:        big.NewInt(0),
 		CurrentLifecycleReserveBalance: big.NewInt(0),
 		PendingOneTimePayments:         big.NewInt(0),
@@ -209,7 +216,7 @@ var (
 	_ func(*costs.Service, context.Context, common.Address, []uint64, []costs.MultiContextRef, *costs.UploadCostOptions) (*costs.MultiContextCosts, error) = (*costs.Service).CalculateMultiContextCosts
 	_ func(*warmstorage.PriceList, bool, []uint64) (costs.UploadFees, error) = costs.CalculateUploadFees
 	_ func(costs.LifecycleReserveCalculation) (costs.LifecycleReserveFunding, error) = costs.CalculateLifecycleReserveFunding
-	_ func([]uint64, *big.Int, *warmstorage.PriceList, *big.Int, bool, bool) (costs.AdditionalLockup, error) = costs.CalculateAdditionalLockupRequired
+	_ func(costs.AdditionalLockupCalculation) (costs.AdditionalLockup, error) = costs.CalculateAdditionalLockupRequired
 	_ func([]uint64) (*big.Int, error) = costs.PieceSizesToLeafCount
 	_ func(*big.Int) (*big.Int, error) = costs.LeafCountToBillableBytes
 	_ = filbeam.Options{Lifecycle: sharedLifecycle}
@@ -240,12 +247,13 @@ var (
 	_ = storage.MultiCostOptions{BufferEpochs: &sharedBuffer}
 	_ = storage.PrepareOptions{BufferEpochs: &sharedBuffer, PieceSizes: []uint64{128}}
 	_ = storage.ContextCostRef{
+		Pricing:                        pricing,
 		CurrentDataSetLeafCount:        big.NewInt(0),
 		CurrentLifecycleReserveBalance: big.NewInt(0),
 		PendingOneTimePayments:         big.NewInt(0),
 		PDPEndEpoch:                    new(types.Epoch),
 	}
-	_ = storage.Options{DataSetLeafCountReader: nil}
+	_ = storage.Options{DataSetCostReader: nil}
 	_ = storage.Options{UploadBatcher: (*storage.UploadBatcher)(nil)}
 	_ = storage.UploadBatcherOptions{Identity: storage.ContextIdentity{}}
 	_ = storage.WithUploadIdleWait(time.Second)
@@ -254,7 +262,10 @@ var (
 	_ = storage.WithoutUploadMaxWait()
 	_ = storage.WithUploadMaxConcurrentSubmissions(2)
 	_ = storage.WithUploadBatcher((*storage.UploadBatcher)(nil))
-	_ func(storage.DataSetLeafCountReader, context.Context, types.BigInt) (*big.Int, error) = storage.DataSetLeafCountReader.GetDataSetLeafCount
+	_ func(storage.DataSetCostReader, context.Context) (uint64, error) = storage.DataSetCostReader.BlockNumber
+	_ func(storage.DataSetCostReader, context.Context, types.BigInt, uint64) (*big.Int, error) = storage.DataSetCostReader.GetDataSetLeafCountAt
+	_ func(storage.DataSetCostReader, context.Context, types.BigInt, uint64) (*warmstorage.DataSetInfo, error) = storage.DataSetCostReader.GetDataSetAt
+	_ func(storage.DataSetCostReader, context.Context, types.BigInt, uint64) (*payments.RailView, error) = storage.DataSetCostReader.GetRailAt
 	_ func(storage.UploadBatcherOptions, ...storage.UploadBatcherOption) (*storage.UploadBatcher, error) = storage.NewUploadBatcher
 	_ func(*storage.UploadBatcher, context.Context) error = (*storage.UploadBatcher).Flush
 	_ func(*storage.UploadBatcher) error                  = (*storage.UploadBatcher).Close
