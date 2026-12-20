@@ -56,7 +56,7 @@ so concurrent uploads can share a transaction; see
 |---------|---------|
 | `synapse` | Root client that initializes chain config, contract addresses, and services |
 | `storage` | Multi-provider upload/download orchestration, dataset discovery, and prepare flows |
-| `payments` | USDFC balances, deposits, withdrawals, approvals, and Filecoin Pay rails |
+| `payments` | USDFC balances, deposits, withdrawals, approvals, Filecoin Pay rails, and settlement |
 | `costs` | Storage pricing, lockup, runway, and funding cost calculations |
 | `warmstorage` | FWSS datasets, pricing, approved-provider discovery, and termination |
 | `spregistry` | Storage provider registry discovery and provider/product management |

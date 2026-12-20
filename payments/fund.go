@@ -46,6 +46,14 @@ var ErrNothingToFund = errors.New("payments: nothing to fund (already approved a
 // [big.NewInt](0) explicitly so an omitted amount cannot silently broadcast an
 // approval transaction.
 //
+// Fund broadcasts at most one transaction. Errors returned before signing —
+// argument validation, missing configuration, approval reads, and nonce
+// acquisition — prove that no transaction was sent. Once a signed transaction
+// is sent, a send failure is returned as [BroadcastError], which retains the
+// signed transaction; a nil [types.WriteResult] does not establish that the
+// transaction was rejected. FundSync additionally waits for a receipt, using a
+// five-minute default when WithWait is omitted or non-positive.
+//
 // Pass [WithFundNeedsFwssApproval] to reuse a previously computed approval
 // decision instead of re-reading on-chain state.
 func (s *Service) Fund(ctx context.Context, amount *big.Int, opts ...WriteOption) (*sdktypes.WriteResult, error) {

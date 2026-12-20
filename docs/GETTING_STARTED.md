@@ -219,6 +219,91 @@ List each piece's raw size in `PieceSizes`. See
 for how `DepositNeeded` is calculated. For read-only estimates, use
 `CalculateMultiContextCosts` or `GetStorageInfo`.
 
+`Payments().Fund` combines deposit and approval into one smart call. Its
+errors before it signs prove that no transaction was broadcast; a
+`*payments.BroadcastError` wraps a send failure after signing and retains the
+signed transaction. `Fund` sends at most one transaction, whichever branch it
+takes, and `FundSync` adds a receipt wait. `Payments().Fund` returns an error
+matching `payments.ErrNothingToFund` when approval already covers WarmStorage
+and the requested amount is zero.
+
+## Payments And Rails
+
+`Payments()` reads and moves the USDFC balance backing your storage. Start with
+`AccountSummary`, which reports `Funds`, `AvailableFunds`, `Debt`, and lockup
+for the configured token in one snapshot:
+
+```go
+summary, err := client.Payments().AccountSummary(ctx, client.Payments().Account())
+if err != nil {
+    return err
+}
+fmt.Println("available:", summary.AvailableFunds, "locked:", summary.TotalLockup,
+    "runway epochs:", summary.RunwayInEpochs)
+```
+
+Only `AvailableFunds` can be withdrawn. Deposits and active rails lock the
+rest: `TotalFixedLockup` is fixed lockup from payer rails, and
+`TotalRateBasedLockup` is the per-epoch lockup that grows while uploads run.
+Withdraw with `Payments().Withdraw`, which pre-checks `AvailableFunds` and
+fails with `payments.ErrInsufficientBalance` before signing when the amount is
+too high. A withdrawal while rails are still active can succeed up to the
+available amount, but the account then has less runway.
+
+```go
+usdfc := client.ResolvedAddresses().USDFC
+
+_, err = client.Payments().Withdraw(ctx, usdfc, summary.AvailableFunds,
+    payments.WithWait(time.Minute))
+if err != nil {
+    return err
+}
+```
+
+Rails are created by uploads and end with the data set. List the rails charging
+your account with `GetRailsAsPayer`, which returns the `RailID` used by the
+settlement calls:
+
+```go
+page, err := client.Payments().GetRailsAsPayer(ctx, client.Payments().Account(), usdfc,
+    types.ListOptions{Limit: 100})
+if err != nil {
+    return err
+}
+railID := page.Rails[0].RailID
+```
+
+`Storage().TerminateService` terminates the FWSS-managed rails for a data set;
+a relayed termination requires the account to be fully settled first and
+returns `storage.TerminateServiceDebtError` with the shortfall when it is not.
+After termination the rail end epoch is set and no new charges accrue, but the
+locked amount stays in `TotalFixedLockup` until it is settled. Settle the
+outstanding amount with `Payments().Settle` for an active or terminated rail,
+or `Payments().SettleTerminatedRail`, which pays through the rail end epoch
+without validation and is payer-only. Preview a settlement with
+`Payments().GetSettlementAmounts` before broadcasting it.
+
+```go
+res, err := client.Payments().GetSettlementAmounts(ctx, railID, nil)
+if err != nil {
+    return err
+}
+fmt.Println("settles now:", res.TotalSettledAmount, "net to payee:", res.TotalNetPayeeAmount)
+
+if _, err := client.Payments().SettleTerminatedRail(ctx, railID,
+    payments.WithWait(time.Minute)); err != nil {
+    return err
+}
+```
+
+A settlement that reverts returns `payments.ErrTxFailed`; the rail stays
+outstanding and locked funds are not freed, so read `AccountSummary` again
+before retrying. Revoke the storage operator approval with
+`Payments().RevokeService`, which sets `approved=false` and zero allowances.
+Revoking stops new lockup but does not settle or terminate existing rails;
+existing rails keep charging until they end. A revoked or expired approval
+makes the next upload fail during its funding preflight.
+
 ## Contexts And Data Sets
 
 Use a context when you need a specific target:
@@ -338,7 +423,7 @@ for details.
 | Service | Use it for |
 |---------|------------|
 | `Storage()` | Upload, download, prepare, contexts, data sets |
-| `Payments()` | USDFC balances, account summary, deposits, withdrawals, approvals, rails |
+| `Payments()` | USDFC balances, account summary, deposits, withdrawals, approvals, rails, settlement |
 | `Costs()` | Upload cost, lockup, and deposit estimates |
 | `WarmStorage()` | FWSS data set metadata, pricing, approved-provider discovery, termination |
 | `SPRegistry()` | Provider discovery and PDP capability lookup |

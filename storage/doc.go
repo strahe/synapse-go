@@ -402,6 +402,20 @@
 //     not that it executed; Queued records that the provider reported a
 //     termination in progress.
 //
+// A wait error keeps the last termination facts observed before it failed,
+// including any transaction hash the provider reported. A context deadline or
+// [TerminateServiceWaitOptions.Timeout] during waiting returns a
+// [TerminateServiceError] at the wait stage whose Submission still holds those
+// hashes, so resume with it rather than resubmitting. For a queued relay whose
+// request is not yet visible, [pdp.WaitForTerminateServiceNotFoundError] is
+// joined with [pdp.TerminateServicePendingError]; a relay rejected after its
+// hash was seen reports [pdp.WaitForTerminateServiceRejectedError] instead.
+//
+// [TerminateServiceOptions.ProviderWaitTimeout] bounds provider submission and,
+// for TerminateService, polling and reconciliation together; a negative value
+// leaves only ctx. SubmitTerminateService never waits for a receipt, so its
+// timeout covers provider submission alone.
+//
 // OnSubmitted receives the same submission after provider acceptance or direct
 // broadcast, before waiting; it does not indicate confirmation. When a configured
 // FWSS reader reports a nonzero PDPEndEpoch after a provider error, waiting
