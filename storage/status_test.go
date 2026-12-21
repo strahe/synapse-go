@@ -66,6 +66,7 @@ func mustPieceStatusContext(t *testing.T, pdp *fakePDPReader, cfg PDPConfigReade
 		WithChainID(types.ChainID(314159)),
 		WithPDPVerifierReader(pdp),
 		WithPDPConfigReader(cfg),
+		WithFWSSDataSetReader(defaultTermsReader{ref: testDataSetRef(testID(42), testID(7))}),
 	}
 	options = append(options, opts...)
 	c, err := newDataSetContext(testProvider(), &fakePDPProviderClient{}, mustTestSigner(t), testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)), options...)
@@ -187,7 +188,7 @@ func TestContext_PieceStatus_EstimatedWindow(t *testing.T) {
 			if err != nil {
 				t.Fatalf("PieceStatus: %v", err)
 			}
-			if !st.Exists || !st.PieceID.Equal(types.NewBigInt(99)) || st.RetrievalURL != pieceRetrievalURL(testProvider().ServiceURL, pieceCID) {
+			if !st.Exists || !st.PieceID.Equal(types.NewBigInt(99)) || st.RetrievalURL != testProvider().ServiceURL+"/public/"+pieceCID.String() {
 				t.Fatalf("unexpected piece identity: %+v", st)
 			}
 			if st.InEstimatedChallengeWindow != tt.inWindow || st.EstimatedProofDeadlinePassed != tt.passed || st.HoursUntilNextChallenge != tt.untilHours {

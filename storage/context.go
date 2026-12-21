@@ -10,7 +10,6 @@ import (
 	"maps"
 	"math/big"
 	"net/url"
-	"path"
 	"sort"
 	"time"
 
@@ -877,8 +876,13 @@ func (c *ProviderContext) PieceURL(pieceCID cid.Cid) string {
 	return c.core.pieceURLFor(pieceCID)
 }
 
-// PieceURL returns the HTTPS retrieval URL for the given piece CID on this provider.
+// PieceURL returns the provider retrieval URL without a chain lookup.
+// A manually bound context without a confirmed read policy returns an empty
+// string. Use [Service.NewDataSetContext] to resolve the policy on open.
 func (c *DataSetContext) PieceURL(pieceCID cid.Cid) string {
+	if !c.core.readConfirmed {
+		return ""
+	}
 	return c.core.pieceURLFor(pieceCID)
 }
 
@@ -998,10 +1002,13 @@ func (c *DataSetContext) CDNEnabled() bool {
 func (c *contextCore) pieceURLFor(pieceCID cid.Cid) string {
 	base, err := url.Parse(c.provider.ServiceURL)
 	if err != nil {
-		return c.provider.ServiceURL
+		return ""
 	}
-	base.Path = path.Join(base.Path, "piece", pieceCID.String())
-	return base.String()
+	route := "public"
+	if c.readMode == ReadRestricted {
+		route = "download"
+	}
+	return base.JoinPath(route, pieceCID.String()).String()
 }
 
 // signHashFunc returns a closure that signs a 32-byte hash using c.signer.

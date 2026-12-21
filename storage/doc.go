@@ -10,8 +10,8 @@
 // Neither type changes target after construction.
 //
 // Both types expose provider-scoped operations such as Store and Download.
-// Download therefore behaves the same on both: it retrieves the requested
-// piece from the configured provider or CDN. Data-set inspection, single or
+// Restricted downloads require an authorization for the selected provider.
+// Data-set inspection, single or
 // batch deletion, and termination methods are available only on DataSetContext,
 // while standalone data-set creation and recovery are available only on
 // ProviderContext.
@@ -49,7 +49,7 @@
 //
 // Existing data sets take their policy from the record and metadata at
 // the same chain state. [Service.NewDataSetContext] resolves them on open.
-// [ProviderContext.ForDataSet] is offline. Before a write, a manually bound
+// [ProviderContext.ForDataSet] is offline. Before a transfer, a manually bound
 // context requires a [DataSetSnapshotReader] supplied via [WithFWSSDataSetReader].
 // Missing or inconsistent records fail before transferring data.
 //

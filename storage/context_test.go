@@ -479,8 +479,8 @@ func TestDataSetContextConstructionAndDefensiveCopies(t *testing.T) {
 		t.Fatalf("DataSetContext IDs dataSet=%s client=%s", dataSetLogged.DataSetID(), dataSetLogged.ClientDataSetID())
 	}
 	pieceCID := mustPieceInfo(t).CIDv2
-	if logged.PieceURL(pieceCID) == "" || dataSetLogged.PieceURL(pieceCID) == "" {
-		t.Fatal("PieceURL empty")
+	if logged.PieceURL(pieceCID) != logged.ServiceURL()+"/public/"+pieceCID.String() || dataSetLogged.PieceURL(pieceCID) != "" {
+		t.Fatal("an offline binding must not infer the data set policy from the provider")
 	}
 }
 

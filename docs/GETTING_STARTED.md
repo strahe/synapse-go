@@ -137,6 +137,11 @@ reader, err := client.Storage().Download(ctx, result.PieceCID, &storage.Download
 })
 ```
 
+For a restricted piece, pass an [AuthorizeFunc](https://pkg.go.dev/github.com/strahe/synapse-go/storage#AuthorizeFunc)
+in `DownloadOptions.Authorization` with the URL, data set ID, or context.
+Check the destination and piece before returning the complete authorization
+header. Read to EOF to verify the stored bytes before decrypting them.
+
 ### Commit Batching
 
 The root client batches commits from concurrent uploads to the same target.
