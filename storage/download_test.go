@@ -26,7 +26,7 @@ import (
 )
 
 func TestContextDownload_UsesPDPProviderClientAndValidatesPiece(t *testing.T) {
-	data := bytes.Repeat([]byte("dl"), 128)
+	data := []byte{0x42}
 	info, err := piece.CalculateFromBytes(data)
 	if err != nil {
 		t.Fatalf("CalculateFromBytes: %v", err)

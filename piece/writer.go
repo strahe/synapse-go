@@ -6,7 +6,6 @@ import (
 	"io"
 
 	"github.com/filecoin-project/go-commp-utils/v2/writer"
-	commcid "github.com/filecoin-project/go-fil-commcid"
 )
 
 // Writer is a streaming PieceCID calculator. Data written to a Writer is
@@ -50,10 +49,6 @@ func (pw *Writer) Written() int64 { return pw.written }
 // Sum finalizes the piece commitment and returns the corresponding
 // PieceInfo. It may only be called once; subsequent calls return an error.
 // Returns ErrEmptyInput if no bytes were written.
-//
-// CIDv1 is always populated. CIDv2 is populated when the written byte count
-// is at least 127 (the minimum Filecoin piece payload size); for smaller
-// inputs CIDv2 is cid.Undef, mirroring Calculate semantics.
 func (pw *Writer) Sum() (PieceInfo, error) {
 	if pw.done {
 		return PieceInfo{}, errors.New("piece.Writer: Sum called more than once")
@@ -69,18 +64,7 @@ func (pw *Writer) Sum() (PieceInfo, error) {
 		return PieceInfo{}, fmt.Errorf("piece.Writer.Sum: %w", err)
 	}
 
-	v1 := result.PieceCID
-	rawSize := uint64(result.PayloadSize)
-
-	info := PieceInfo{CIDv1: v1, RawSize: rawSize}
-	if rawSize >= minPayloadSizeForV2 {
-		v2, err := commcid.PieceCidV2FromV1(v1, rawSize)
-		if err != nil {
-			return PieceInfo{}, fmt.Errorf("piece.Writer.Sum: build v2: %w", err)
-		}
-		info.CIDv2 = v2
-	}
-	return info, nil
+	return PieceInfoFromV1(result.PieceCID, uint64(result.PayloadSize))
 }
 
 // ensure Writer satisfies io.Writer.

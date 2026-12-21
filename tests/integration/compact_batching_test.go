@@ -117,10 +117,11 @@ func TestIntegration_CompactDataSetBatching(t *testing.T) {
 	if withCDN {
 		metadata["withCDN"] = ""
 	}
+	const payloadSize = 127
 	prepare := func(target storage.StorageContext, count int) {
 		sizes := make([]uint64, count)
 		for i := range sizes {
-			sizes[i] = chain.MinUploadSize
+			sizes[i] = payloadSize
 		}
 		prep, err := client.Storage().Prepare(ctx, &storage.PrepareOptions{Contexts: []storage.StorageContext{target}, PieceSizes: sizes, ExtraRunwayEpochs: integrationtest.FundingExtraRunwayEpochs, BufferEpochs: new(int64(integrationtest.FundingBufferEpochs))})
 		if err != nil {
@@ -136,7 +137,7 @@ func TestIntegration_CompactDataSetBatching(t *testing.T) {
 	payloads := func(count int) [][]byte {
 		result := make([][]byte, count)
 		for i := range result {
-			result[i] = make([]byte, int(chain.MinUploadSize))
+			result[i] = make([]byte, payloadSize)
 			if _, err := crypto_rand.Read(result[i]); err != nil {
 				t.Fatal(err)
 			}

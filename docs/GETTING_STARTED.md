@@ -54,9 +54,9 @@ and do not expose its signing endpoint as a general signing service.
 ## Upload And Download
 
 `Storage().Upload` selects providers, stores the primary copy, has secondary
-providers pull it, and commits each copy on-chain. Payloads must be between 127
-bytes and `chain.MaxUploadSize` (63.5 GiB raw, 64 GiB padded).
-Providers may impose a smaller size limit. Use a streaming reader and allow
+providers pull it, and commits each copy on-chain. Payloads must be between 1
+byte and `chain.MaxUploadSize` (63.5 GiB raw, 64 GiB padded).
+Providers may impose stricter size limits. Use a streaming reader and allow
 enough time in the context for large transfers.
 
 ```go

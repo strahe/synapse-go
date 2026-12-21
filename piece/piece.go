@@ -42,8 +42,8 @@ var (
 	// tree height it does not accept.
 	ErrInvalidV2Height = errors.New("PieceCIDv2 tree height out of range")
 
-	// ErrZeroRawSize is returned when PieceInfoFromV1 is called with rawSize == 0.
-	ErrZeroRawSize = errors.New("rawSize must be non-zero to construct PieceInfo from v1 CID")
+	// ErrZeroRawSize is returned when a piece CID describes an empty payload.
+	ErrZeroRawSize = errors.New("piece raw size must be non-zero")
 )
 
 // PieceInfo holds lossless piece information at the upload/download boundary.
@@ -65,17 +65,8 @@ type PieceInfo struct {
 	RawSize uint64
 }
 
-// minPayloadSizeForV2 is the minimum raw byte count for which PieceCIDv2 can
-// be constructed. It corresponds to the minimum valid Filecoin piece size
-// (128 bytes padded = 127 bytes unpadded).
-const minPayloadSizeForV2 = 127
-
 // Calculate reads all data from r, computes the piece commitment, and returns
 // a fully-populated PieceInfo. Returns ErrEmptyInput if r is empty.
-//
-// CIDv1 is always populated. CIDv2 is populated when RawSize >= 127 (the
-// minimum Filecoin piece payload size). For smaller inputs CIDv2 is cid.Undef
-// because the fr32 encoding standard does not define pieces below 127 bytes.
 func Calculate(r io.Reader) (PieceInfo, error) {
 	w := NewWriter()
 	if _, err := io.Copy(w, r); err != nil {
@@ -99,7 +90,8 @@ func CalculateFromBytes(data []byte) (PieceInfo, error) {
 
 // ParseV2 decodes a PieceCIDv2 and returns the fully-populated PieceInfo.
 // Returns ErrNotV2 if c is a v1 piece CID or any other non-v2 CID, and
-// ErrInvalidV2Height if its tree height is outside 2..52.
+// ErrInvalidV2Height if its tree height is outside 2..52, or ErrZeroRawSize
+// if it encodes an empty payload.
 func ParseV2(c cid.Cid) (PieceInfo, error) {
 	if c.Type() != uint64(multicodec.Raw) {
 		return PieceInfo{}, fmt.Errorf("piece.ParseV2: %w", ErrNotV2)
@@ -115,6 +107,9 @@ func ParseV2(c cid.Cid) (PieceInfo, error) {
 	if err != nil {
 		return PieceInfo{}, fmt.Errorf("piece.ParseV2: %w", err)
 	}
+	if rawSize == 0 {
+		return PieceInfo{}, fmt.Errorf("piece.ParseV2: %w", ErrZeroRawSize)
+	}
 
 	return PieceInfo{
 		CIDv1:   v1,
@@ -126,8 +121,6 @@ func ParseV2(c cid.Cid) (PieceInfo, error) {
 const (
 	// minV2Height is the height of the smallest piece (128 padded bytes).
 	minV2Height = 2
-	// maxV2Height is the largest height go-fil-commcid sizes correctly; from
-	// 53 its uint64 size arithmetic overflows.
 	maxV2Height = 52
 )
 
@@ -150,8 +143,7 @@ func v2Height(c cid.Cid) (height uint8, ok bool) {
 // This is useful when reading from storage systems that persist v1 + size separately
 // and need to reconstruct the full v2-aware PieceInfo.
 //
-// Returns ErrZeroRawSize if rawSize is 0. For raw sizes below 127 bytes, CIDv2 is
-// returned as cid.Undef to mirror Calculate semantics.
+// Returns ErrZeroRawSize if rawSize is 0.
 func PieceInfoFromV1(v1 cid.Cid, rawSize uint64) (PieceInfo, error) {
 	if rawSize == 0 {
 		return PieceInfo{}, fmt.Errorf("piece.PieceInfoFromV1: %w", ErrZeroRawSize)
@@ -161,13 +153,9 @@ func PieceInfoFromV1(v1 cid.Cid, rawSize uint64) (PieceInfo, error) {
 		return PieceInfo{}, fmt.Errorf("piece.PieceInfoFromV1: %w", err)
 	}
 
-	var v2 cid.Cid
-	if rawSize >= minPayloadSizeForV2 {
-		var err error
-		v2, err = commcid.PieceCidV2FromV1(v1, rawSize)
-		if err != nil {
-			return PieceInfo{}, fmt.Errorf("piece.PieceInfoFromV1: %w", err)
-		}
+	v2, err := commcid.PieceCidV2FromV1(v1, rawSize)
+	if err != nil {
+		return PieceInfo{}, fmt.Errorf("piece.PieceInfoFromV1: %w", err)
 	}
 
 	return PieceInfo{

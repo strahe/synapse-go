@@ -16,8 +16,7 @@
 //	}
 //	defer client.Close()
 //
-//	// data must contain uploadable content; PieceCIDv2 requires at least
-//	// 127 raw bytes.
+//	// data is a non-empty io.Reader.
 //	result, err := client.Storage().Upload(ctx, data, &storage.UploadOptions{Copies: 2})
 //
 // [WithStorageSigner] can delegate Storage EIP-712 authorization signatures to

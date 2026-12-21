@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -1726,6 +1727,28 @@ func TestContextStoreUploadsAndWaits(t *testing.T) {
 				t.Fatalf("Store result=%+v", result)
 			}
 		})
+	}
+}
+
+func TestContextStoreRejectsEmptyInputBeforeUpload(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "payload")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	if _, err := file.WriteString("consumed"); err != nil {
+		t.Fatal(err)
+	}
+	c := mustProviderContext(t, &fakePDPProviderClient{
+		uploadStreamingFn: func(context.Context, io.Reader, pdp.UploadPieceStreamingOptions) (*pdp.UploadStreamingResult, error) {
+			t.Fatal("empty input reached the provider")
+			return nil, nil
+		},
+	})
+	for _, r := range []io.Reader{file, bytes.NewReader(nil), &bytes.Buffer{}, strings.NewReader("")} {
+		if _, err := c.Store(t.Context(), r, nil); !errors.Is(err, piece.ErrEmptyInput) {
+			t.Fatalf("Store(%T) error=%v, want ErrEmptyInput", r, err)
+		}
 	}
 }
 

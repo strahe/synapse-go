@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -9,13 +8,10 @@ import (
 	"io"
 	"log/slog"
 	"maps"
-	"math"
 	"math/big"
 	"net/url"
-	"os"
 	"path"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -25,6 +21,7 @@ import (
 	"github.com/strahe/synapse-go/chain"
 	"github.com/strahe/synapse-go/internal/ifaceutil"
 	ityped "github.com/strahe/synapse-go/internal/typeddata"
+	"github.com/strahe/synapse-go/internal/uploadsize"
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/piece"
 	"github.com/strahe/synapse-go/signer"
@@ -387,15 +384,20 @@ func (c *contextCore) store(ctx context.Context, op string, r io.Reader, opts *S
 	if opts == nil {
 		opts = &StoreOptions{}
 	}
+	size, err := uploadsize.Remaining(r)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w: %w", op, ErrInvalidArgument, err)
+	}
 	if opts.PieceCID.Defined() {
-		if _, err := piece.ParseV2(opts.PieceCID); err != nil {
+		info, err := piece.ParseV2(opts.PieceCID)
+		if err != nil {
 			return nil, fmt.Errorf("%s: invalid PieceCID: %w", op, err)
 		}
+		size = int64(info.RawSize)
 	}
 	if err := ensurePublic(c.readMode); err != nil {
 		return nil, err
 	}
-	size := detectSize(r, opts.PieceCID)
 	res, err := c.client.UploadPieceStreaming(ctx, r, pdp.UploadPieceStreamingOptions{
 		Size:       size,
 		PieceCID:   opts.PieceCID,
@@ -414,46 +416,6 @@ func (c *contextCore) store(ctx context.Context, op string, r io.Reader, opts *S
 		return nil, fmt.Errorf("%s: wait for parked: %w", op, err)
 	}
 	return &StoreResult{PieceCID: res.PieceCID, Size: res.Size}, nil
-}
-
-// detectSize reports the payload size without consuming the reader when
-// possible. A return value of 0 means "unknown" — callers should fall
-// back to chunked transfer-encoding.
-//
-// Detection, in order of preference:
-//  1. pc is defined → decode RawSize from the PieceCIDv2 (most accurate).
-//  2. Reader type is a well-known in-memory buffer (bytes.Reader,
-//     bytes.Buffer, strings.Reader) → use Len().
-//  3. Reader is an *os.File referring to a regular file → Stat().Size()
-//     minus the current seek position (remaining bytes).
-//
-// This function is intentionally side-effect free except for the
-// *os.File case, which uses Seek(0, io.SeekCurrent) — a no-movement
-// seek that returns the current position without advancing it.
-func detectSize(r io.Reader, pc cid.Cid) int64 {
-	if pc.Defined() {
-		if info, err := piece.ParseV2(pc); err == nil && info.RawSize > 0 {
-			if info.RawSize <= math.MaxInt64 {
-				return int64(info.RawSize)
-			}
-		}
-	}
-	switch v := r.(type) {
-	case *bytes.Reader:
-		return int64(v.Len())
-	case *bytes.Buffer:
-		return int64(v.Len())
-	case *strings.Reader:
-		return int64(v.Len())
-	case *os.File:
-		if fi, err := v.Stat(); err == nil && fi.Mode().IsRegular() {
-			cur, err := v.Seek(0, io.SeekCurrent)
-			if err == nil && cur >= 0 && cur <= fi.Size() {
-				return fi.Size() - cur
-			}
-		}
-	}
-	return 0
 }
 
 // PresignForCommit signs a create-and-add payload for a new data set.

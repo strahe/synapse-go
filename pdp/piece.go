@@ -16,6 +16,7 @@ import (
 	"github.com/ipfs/go-cid"
 
 	"github.com/strahe/synapse-go/chain"
+	"github.com/strahe/synapse-go/internal/uploadsize"
 	"github.com/strahe/synapse-go/piece"
 )
 
@@ -72,11 +73,14 @@ func (c *Client) UploadPieceStreaming(
 	if data == nil {
 		return nil, errors.New("pdp.UploadPieceStreaming: nil data reader")
 	}
-	if opts.Size > 0 && opts.Size > chain.MaxUploadSize {
+	if opts.Size > chain.MaxUploadSize {
 		return nil, fmt.Errorf("pdp.UploadPieceStreaming: payload size %d exceeds maximum %d bytes", opts.Size, uint64(chain.MaxUploadSize))
 	}
+	if _, err := uploadsize.Remaining(data); err != nil {
+		return nil, fmt.Errorf("pdp.UploadPieceStreaming: %w", err)
+	}
 	if opts.PieceCID.Defined() {
-		if err := validatePieceCIDV2("pdp.UploadPieceStreaming", opts.PieceCID); err != nil {
+		if err := validateUploadPieceCID("pdp.UploadPieceStreaming", 0, opts.PieceCID); err != nil {
 			return nil, err
 		}
 	}
@@ -133,6 +137,9 @@ func (c *Client) UploadPieceStreaming(
 	if putErr != nil {
 		return nil, fmt.Errorf("pdp.UploadPieceStreaming: PUT: %w", putErr)
 	}
+	if uploaded == 0 {
+		return nil, fmt.Errorf("pdp.UploadPieceStreaming: %w", piece.ErrEmptyInput)
+	}
 	// Note: if the PUT fails, the upload session is left on the server.
 	// The provider has no HTTP DELETE endpoint for sessions; orphaned sessions are
 	// cleaned up by the server's background maintenance tasks.
@@ -145,9 +152,6 @@ func (c *Client) UploadPieceStreaming(
 		info, err := pw.Sum()
 		if err != nil {
 			return nil, fmt.Errorf("pdp.UploadPieceStreaming: compute piece: %w", err)
-		}
-		if !info.CIDv2.Defined() {
-			return nil, fmt.Errorf("pdp.UploadPieceStreaming: payload too small for PieceCIDv2 (%d bytes)", info.RawSize)
 		}
 		pieceCID = info.CIDv2
 	}

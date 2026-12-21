@@ -15,7 +15,16 @@ import (
 // these vectors when the contract baseline changes.
 func TestPDPSize_RealPieceCIDs(t *testing.T) {
 	for _, tc := range []struct{ raw, leaves, billed uint64 }{
-		{127, 4, 127}, {128, 5, 158}, {159, 6, 190}, {190, 6, 190},
+		{1, 1, 31},
+		{31, 1, 31},
+		{32, 2, 63},
+		{64, 3, 95},
+		{65, 3, 95},
+		{126, 4, 127},
+		{127, 4, 127},
+		{128, 5, 158},
+		{159, 6, 190},
+		{190, 6, 190},
 	} {
 		info, err := piece.CalculateFromBytes(make([]byte, tc.raw))
 		if err != nil {
@@ -62,16 +71,14 @@ func TestPDPSize_MatchesCommCIDHeightAndPadding(t *testing.T) {
 			t.Fatalf("raw=%d height=%d padding=%d: leaves=%s want %s", raw, height, padding, got, want)
 		}
 	}
-	for raw := uint64(127); raw <= 65_536; raw++ {
+	for raw := uint64(1); raw <= 65_536; raw++ {
 		check(raw)
 	}
 	for k := uint(0); k <= 40; k++ {
 		boundary := uint64(127) << k
 		for delta := int64(-2); delta <= 2; delta++ {
 			raw := uint64(int64(boundary) + delta)
-			if raw >= 127 {
-				check(raw)
-			}
+			check(raw)
 		}
 	}
 }
@@ -84,6 +91,7 @@ func TestPDPSize_ArbitraryPrecisionAndZeroValues(t *testing.T) {
 		{nil, "0", "0"},
 		{[]uint64{}, "0", "0"},
 		{[]uint64{0, 128, 0}, "5", "158"},
+		{[]uint64{1, 1, 1, 1}, "4", "127"},
 		{[]uint64{128, 190}, "11", "349"},
 		{[]uint64{159, 159}, "12", "381"},
 		{[]uint64{^uint64(0), ^uint64(0)}, "1161999626690365458", "36893488147419103291"},

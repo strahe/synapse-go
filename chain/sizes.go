@@ -16,7 +16,7 @@ const (
 	MaxUploadSize = 64 * GiB * 127 / 128
 
 	// MinUploadSize is the minimum data size for a single upload.
-	MinUploadSize = 127
+	MinUploadSize = 1
 
 	// BytesPerLeaf is the number of bytes per leaf in a Merkle tree.
 	BytesPerLeaf = 32

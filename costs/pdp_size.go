@@ -8,7 +8,10 @@ import (
 	"github.com/strahe/synapse-go/types"
 )
 
-const leavesPerFR32Block = (chain.MinUploadSize + 1) / chain.BytesPerLeaf
+const (
+	payloadPerFR32Block = 127
+	leavesPerFR32Block  = 128 / chain.BytesPerLeaf
+)
 
 // PieceSizesToLeafCount returns the PDP leaf count added by pieces with the
 // given raw sizes. Pass each piece's size: leaves are rounded per piece, so a
@@ -42,9 +45,9 @@ func pieceSizesToLeafCount(pieceSizes []uint64) *big.Int {
 	leaves := new(big.Int)
 	var pieceLeaves big.Int
 	for _, size := range pieceSizes {
-		fullBlocks := size / chain.MinUploadSize
-		partialBlock := size % chain.MinUploadSize
-		partialLeaves := (partialBlock*leavesPerFR32Block + chain.MinUploadSize - 1) / chain.MinUploadSize
+		fullBlocks := size / payloadPerFR32Block
+		partialBlock := size % payloadPerFR32Block
+		partialLeaves := (partialBlock*leavesPerFR32Block + payloadPerFR32Block - 1) / payloadPerFR32Block
 		pieceLeafCount := fullBlocks*leavesPerFR32Block + partialLeaves
 		leaves.Add(leaves, pieceLeaves.SetUint64(pieceLeafCount))
 	}
@@ -52,7 +55,7 @@ func pieceSizesToLeafCount(pieceSizes []uint64) *big.Int {
 }
 
 func leafCountToBillableBytes(leaves *big.Int) *big.Int {
-	bytes := new(big.Int).Mul(leaves, big.NewInt(chain.MinUploadSize))
+	bytes := new(big.Int).Mul(leaves, big.NewInt(payloadPerFR32Block))
 	return bytes.Div(bytes, big.NewInt(leavesPerFR32Block))
 }
 

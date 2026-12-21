@@ -1,4 +1,4 @@
-.PHONY: build test test-cover test-cover-public test-race bench lint vet generate generate-contracts check-generated clean fmt tidy check test-integration test-integration-readonly test-integration-fast test-integration-cross
+.PHONY: build test test-cover test-cover-public test-race bench lint vet generate generate-contracts check-generated clean fmt tidy check test-integration test-integration-readonly test-integration-fast test-integration-cross test-integration-one-byte
 
 INTEGRATION_PKGS := ./costs ./payments ./sessionkey ./spregistry ./storage ./tests/integration ./warmstorage
 INTEGRATION_READONLY_PKGS := ./costs ./spregistry ./warmstorage
@@ -71,6 +71,9 @@ test-integration-fast: test-integration-readonly
 # Run only the cross-package integration flows under tests/integration.
 test-integration-cross:
 	go test -tags=integration -run '^TestIntegration' -count=1 -v -timeout 90m ./tests/integration
+
+test-integration-one-byte:
+	go test -tags=integration -run '^TestCalibrationOneByteUpload$$' -p 1 -count=1 -v -timeout 20m ./tests/integration
 
 # Run linter
 lint:

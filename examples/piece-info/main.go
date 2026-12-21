@@ -75,11 +75,7 @@ func runPieceInfo(r io.Reader, stdout io.Writer) error {
 	if err := exampleutil.WriteKV(stdout, "cidV1", info.CIDv1); err != nil {
 		return err
 	}
-	cidV2 := "<undefined: raw payload smaller than 127 bytes>"
-	if info.CIDv2.Defined() {
-		cidV2 = info.CIDv2.String()
-	}
-	if err := exampleutil.WriteKV(stdout, "cidV2", cidV2); err != nil {
+	if err := exampleutil.WriteKV(stdout, "cidV2", info.CIDv2); err != nil {
 		return err
 	}
 	if err := exampleutil.WriteKV(stdout, "rawSize", info.RawSize); err != nil {

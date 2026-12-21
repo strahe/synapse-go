@@ -29,13 +29,13 @@ func TestRunPieceInfoPrintsCIDv2ForNormalPayload(t *testing.T) {
 	}
 }
 
-func TestRunPieceInfoExplainsSmallPayloadCIDv2(t *testing.T) {
+func TestRunPieceInfoPrintsSmallPayloadCIDv2(t *testing.T) {
 	var stdout bytes.Buffer
-	err := runPieceInfo(strings.NewReader("small payload"), &stdout)
+	err := runPieceInfo(bytes.NewReader([]byte{1}), &stdout)
 	if err != nil {
 		t.Fatalf("runPieceInfo: %v", err)
 	}
-	if !strings.Contains(stdout.String(), "cidV2=<undefined: raw payload smaller than 127 bytes>") {
+	if !strings.Contains(stdout.String(), "cidV2=bafkzcib") {
 		t.Fatalf("output=%s", stdout.String())
 	}
 }

@@ -336,14 +336,18 @@ func TestUploadPieceStreaming_ComputesPieceCID(t *testing.T) {
 }
 
 func TestUploadPieceStreaming_UnknownSizeUsesChunked(t *testing.T) {
-	payload := bytes.Repeat([]byte{0xcd}, 512)
+	payload := []byte{1}
 	// Wrap reader so *bytes.Reader length hint isn't used by net/http.
 	wrapped := struct{ io.Reader }{bytes.NewReader(payload)}
 
 	h := &streamingUploadHandler{t: t}
 	c, _ := newTestClient(t, h)
-	if _, err := c.UploadPieceStreaming(context.Background(), wrapped, UploadPieceStreamingOptions{}); err != nil {
+	res, err := c.UploadPieceStreaming(t.Context(), wrapped, UploadPieceStreamingOptions{})
+	if err != nil {
 		t.Fatalf("UploadPieceStreaming: %v", err)
+	}
+	if res.Size != 1 || !res.PieceCID.Defined() || h.finalizePieceCID != res.PieceCID.String() {
+		t.Fatalf("upload=%+v finalize=%q", res, h.finalizePieceCID)
 	}
 	if h.contentLength > 0 {
 		t.Errorf("expected chunked transfer, got Content-Length=%d", h.contentLength)
@@ -353,6 +357,21 @@ func TestUploadPieceStreaming_UnknownSizeUsesChunked(t *testing.T) {
 	}
 	if !bytes.Equal(h.receivedBody, payload) {
 		t.Error("body mismatch")
+	}
+}
+
+func TestUploadPieceStreaming_RejectsEmptyInput(t *testing.T) {
+	for _, pc := range []cid.Cid{cid.Undef, testPieceInfoV2(t).CIDv2} {
+		opts := UploadPieceStreamingOptions{PieceCID: pc}
+		h := &streamingUploadHandler{t: t}
+		c, _ := newTestClient(t, h)
+		if _, err := c.UploadPieceStreaming(t.Context(), bytes.NewReader(nil), opts); !errors.Is(err, piece.ErrEmptyInput) || h.uuid != "" {
+			t.Fatalf("empty reader: err=%v session=%q", err, h.uuid)
+		}
+		stream := struct{ io.Reader }{bytes.NewReader(nil)}
+		if _, err := c.UploadPieceStreaming(t.Context(), stream, opts); !errors.Is(err, piece.ErrEmptyInput) || h.finalizePieceCID != "" {
+			t.Fatalf("empty stream: err=%v finalize=%q", err, h.finalizePieceCID)
+		}
 	}
 }
 
@@ -1125,7 +1144,7 @@ func TestAddPieces_CompactLargeBatchAccepted(t *testing.T) {
 	}
 }
 
-func TestAddAndPullRejectPieceCIDsOutsideUploadBounds(t *testing.T) {
+func TestPieceRequestsRejectCIDsOutsideUploadBounds(t *testing.T) {
 	info := testPieceInfoV2(t)
 	withRawSize := func(rawSize uint64) cid.Cid { return testutil.PieceCIDv2WithRawSize(t, info.CIDv1, rawSize) }
 	c, _ := newTestClient(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
@@ -1143,6 +1162,9 @@ func TestAddAndPullRejectPieceCIDsOutsideUploadBounds(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			pieces := []AddPieceInput{{PieceCID: tt.pieceCID}}
+			if _, err := c.UploadPieceStreaming(t.Context(), strings.NewReader("a"), UploadPieceStreamingOptions{PieceCID: tt.pieceCID}); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("UploadPieceStreaming error=%v, want %q", err, tt.want)
+			}
 			if _, err := c.AddPieces(context.Background(), types.NewBigInt(5), pieces, []byte{1}); err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("AddPieces error=%v, want %q", err, tt.want)
 			}
@@ -1181,7 +1203,7 @@ func TestAddPiecesRejectsDuplicateCIDBeforeRequest(t *testing.T) {
 
 func TestPieceRequestsAcceptExpandedSizeRange(t *testing.T) {
 	info := testPieceInfoV2(t)
-	for _, size := range []uint64{chain.GiB*127/128 + 1, 2 << 30, chain.MaxUploadSize} {
+	for _, size := range []uint64{1, chain.GiB*127/128 + 1, 2 << 30, chain.MaxUploadSize} {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			pc := testutil.PieceCIDv2WithRawSize(t, info.CIDv1, size)
 			var requests atomic.Int32
@@ -1235,7 +1257,8 @@ func TestUploadPieceStreamingLargeContentLength(t *testing.T) {
 				t.Fatal(err)
 			}
 			pc := testutil.PieceCIDv2WithRawSize(t, info.CIDv1, size)
-			_, err = client.UploadPieceStreaming(context.Background(), bytes.NewReader(nil), UploadPieceStreamingOptions{Size: int64(size), PieceCID: pc})
+			stream := struct{ io.Reader }{bytes.NewReader(nil)}
+			_, err = client.UploadPieceStreaming(t.Context(), stream, UploadPieceStreamingOptions{Size: int64(size), PieceCID: pc})
 			if puts != 1 || !errors.Is(err, inspected) {
 				t.Fatalf("PUTs=%d error=%v, want inspected streaming request", puts, err)
 			}
