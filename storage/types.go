@@ -273,8 +273,8 @@ type CreateDataSetOptions struct {
 	// before calling CreateDataSet when recovery from an ambiguous provider
 	// response is required.
 	ClientDataSetID *types.BigInt
-	// OnSubmitted is invoked after the create transaction is submitted and
-	// before waiting for confirmation. It may be nil.
+	// OnSubmitted, if set, runs once after the SDK validates the provider's
+	// transaction hash and status URL and before it waits for confirmation.
 	OnSubmitted func(CreateDataSetSubmission)
 }
 
