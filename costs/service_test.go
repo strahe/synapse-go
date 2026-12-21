@@ -484,7 +484,7 @@ func TestCostServices_ReturnAccountUsedForDeposit(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantRunway := tc.account.ResolveAt(bi(epoch)).RunwayInEpochs
-			check := func(label string, got AccountSnapshot, lockup AdditionalLockup, deposit *big.Int, singleNew bool) {
+			check := func(label string, got AccountSnapshot, lockup AdditionalLockup, deposit *big.Int, singleNew bool, bufferEpochs int64) {
 				t.Helper()
 				assertBigIntEquals(t, label+" available funds", got.AvailableFunds, tc.wantAvailable)
 				assertBigIntEquals(t, label+" debt", got.Debt, tc.wantDebt)
@@ -495,7 +495,7 @@ func TestCostServices_ReturnAccountUsedForDeposit(t *testing.T) {
 					CurrentLockupRate: tc.account.LockupRate,
 					Debt:              got.Debt,
 					AvailableFunds:    got.AvailableFunds,
-					BufferEpochs:      DefaultBufferEpochs,
+					BufferEpochs:      bufferEpochs,
 					IsNewDataSet:      singleNew,
 				}))
 			}
@@ -504,7 +504,7 @@ func TestCostServices_ReturnAccountUsedForDeposit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			check("single", single.Account, single.Lockup, single.DepositNeeded, true)
+			check("single", single.Account, single.Lockup, single.DepositNeeded, true, DefaultBufferEpochs)
 
 			multi, err := svc.CalculateMultiContextCosts(
 				context.Background(), common.Address{}, []uint64{1024}, []MultiContextRef{{IsNewDataSet: true}, existing}, nil,
@@ -512,7 +512,7 @@ func TestCostServices_ReturnAccountUsedForDeposit(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			check("multi", multi.Account, multi.Lockup, multi.DepositNeeded, false)
+			check("multi", multi.Account, multi.Lockup, multi.DepositNeeded, false, DefaultMultiContextBufferEpochs)
 		})
 	}
 }

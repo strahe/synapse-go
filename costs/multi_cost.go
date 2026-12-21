@@ -76,7 +76,7 @@ type MultiContextCosts struct {
 // target. Each size must be between chain.MinUploadSize and
 // chain.MaxUploadSize. Only ExtraRunwayEpochs and BufferEpochs are used from opts.
 // Supply data set state, pricing and the CDN setting through each ref.
-// Nil opts uses defaults; a nil BufferEpochs uses DefaultBufferEpochs.
+// Nil opts uses the defaults in [UploadCostOptions].
 func (s *Service) CalculateMultiContextCosts(
 	ctx context.Context,
 	payer common.Address,
@@ -114,7 +114,7 @@ func (s *Service) CalculateMultiContextCosts(
 		}
 		targets[i] = uploadCostTarget{isNewDataSet: ref.IsNewDataSet, withCDN: ref.WithCDN, state: state}
 	}
-	bufferEpochs, err := resolveBufferEpochs(opts.BufferEpochs)
+	bufferEpochs, err := resolveBufferEpochs(opts.BufferEpochs, len(targets))
 	if err != nil {
 		return nil, fmt.Errorf("costs.CalculateMultiContextCosts: %w", err)
 	}

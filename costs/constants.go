@@ -9,8 +9,10 @@ import (
 const (
 	// DefaultExtraRunwayEpochs adds no runway above the lockup period.
 	DefaultExtraRunwayEpochs int64 = 0
-	// DefaultBufferEpochs is a 5-epoch deposit cushion for transaction execution latency.
+	// DefaultBufferEpochs is the deposit buffer for one upload target.
 	DefaultBufferEpochs int64 = 5
+	// DefaultMultiContextBufferEpochs is the deposit buffer for multiple upload targets.
+	DefaultMultiContextBufferEpochs int64 = 240
 	// DefaultLockupPeriod is the standard lockup horizon (30 days in epochs).
 	DefaultLockupPeriod int64 = chain.EpochsPerMonth
 )
