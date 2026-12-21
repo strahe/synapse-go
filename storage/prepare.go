@@ -21,7 +21,7 @@ type PrepareOptions struct {
 	// chain.MaxUploadSize. Required when Costs is nil; must be empty otherwise.
 	PieceSizes []uint64
 	// Contexts is the exact set of upload targets used for cost calculation.
-	// It is required when Costs is nil.
+	// It is required when Costs is nil. All targets must share one read mode.
 	Contexts []StorageContext
 	// Costs short-circuits cost calculation. When set, no other
 	// PrepareOptions fields are accepted. Funding that includes FWSS
@@ -247,6 +247,11 @@ func (s *Service) prepareCosts(ctx context.Context, opts *PrepareOptions) (*cost
 }
 
 func (s *Service) prepareRefs(ctx context.Context, opts *PrepareOptions, snapshots []batchTargetSnapshot) ([]ContextCostRef, error) {
+	if len(opts.Contexts) > 1 {
+		if _, err := resolveTargetModes(ctx, "prepare upload", opts.Contexts, ""); err != nil {
+			return nil, err
+		}
+	}
 	refs := make([]ContextCostRef, len(opts.Contexts))
 	var existing []dataSetCostTarget
 	for i, target := range opts.Contexts {

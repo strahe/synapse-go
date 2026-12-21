@@ -52,15 +52,15 @@ func checkSharedDataSetConfirmation(t *testing.T, order [3]int) {
 	batcher := chainCheckUploadBatcher(t)
 	id := types.NewBigInt(42)
 	reader := &fakeFWSSDataSetReader{
-		info: activePrepareDataSetInfo(id),
 		findFn: func(_ context.Context, _ common.Address, clientID types.BigInt) (*warmstorage.DataSetInfo, error) {
 			return matchingRecoveryDataSetInfo(testProvider(), id, clientID), nil
 		},
 		addedFn: recordedPieces(42, 8, 9),
 	}
-	reader.snapshotFn = func(ctx context.Context, id types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
-		info, err := reader.findFn(ctx, testPayer(), reader.gotClientDataSetID)
-		return info, map[string]string{}, err
+	reader.infoFn = func(_ context.Context, id types.BigInt) (*warmstorage.DataSetInfo, error) {
+		info := activePrepareDataSetInfo(id)
+		info.ClientDataSetID = reader.gotClientDataSetID
+		return info, nil
 	}
 	var creates, adds int
 	provider := &fakePDPProviderClient{

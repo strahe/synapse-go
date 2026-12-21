@@ -1953,7 +1953,8 @@ func chainCheckUploadTarget(t *testing.T, data []byte, reader *fakeFWSSDataSetRe
 		},
 	}
 	ref := testDataSetRef(types.NewBigInt(42), types.NewBigInt(7))
-	reader.info = &warmstorage.DataSetInfo{DataSetID: ref.DataSetID(), StorageTermsID: new(common.Hash)}
+	reader.info = activePrepareDataSetInfo(ref.DataSetID())
+	reader.info.ClientDataSetID = ref.ClientDataSetID()
 	opts := []ContextOption{WithFWSSDataSetReader(reader)}
 	if batcher != nil {
 		opts = append(opts, WithUploadBatcher(batcher))
@@ -3001,7 +3002,6 @@ func TestProviderContextUploadReusesBatcherDataSet(t *testing.T) {
 		},
 	}
 	reader := &fakeFWSSDataSetReader{
-		info: &warmstorage.DataSetInfo{DataSetID: types.NewBigInt(55), StorageTermsID: new(common.Hash)},
 		findFn: func(_ context.Context, payer common.Address, clientID types.BigInt) (*warmstorage.DataSetInfo, error) {
 			return &warmstorage.DataSetInfo{
 				DataSetID: types.NewBigInt(55), ProviderID: testProvider().ID, Payer: payer,
@@ -3009,9 +3009,8 @@ func TestProviderContextUploadReusesBatcherDataSet(t *testing.T) {
 			}, nil
 		},
 	}
-	reader.snapshotFn = func(ctx context.Context, id types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
-		info, err := reader.findFn(ctx, testPayer(), reader.gotClientDataSetID)
-		return info, map[string]string{}, err
+	reader.infoFn = func(ctx context.Context, id types.BigInt) (*warmstorage.DataSetInfo, error) {
+		return reader.findFn(ctx, testPayer(), reader.gotClientDataSetID)
 	}
 	target := mustWritableProviderContext(t, client, WithUploadBatcher(batcher), WithFWSSDataSetReader(reader))
 	var results []*UploadResult
@@ -3056,6 +3055,7 @@ type sharedBatchCommits struct {
 // recordSharedBatchCommits creates data sets 101, 102, ... and adds to the latest.
 func recordSharedBatchCommits(target *fakeUploadContext) *sharedBatchCommits {
 	rec := &sharedBatchCommits{providerID: target.id}
+	target.sharedDataSet = rec.lastDataSet
 	target.commitRequestFn = func(_ context.Context, req commitRequest) (*CommitSubmission, error) {
 		commit := sharedBatchCommit{create: req.clientDataSetID != nil, pieces: len(req.Pieces)}
 		if commit.create {

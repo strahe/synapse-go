@@ -52,8 +52,6 @@ type Client struct {
 	maxRetries                int                                        // 0 = disabled; set to DefaultMaxRetries in New()
 	retryDelayFn              func(err error, attempt int) time.Duration // nil = httpRetryDelay
 	pullQueueFullDelayFn      func(err error) time.Duration              // nil = pullQueueFullDelay
-	versionCheck              chan struct{}                              // serializes restricted-version probes and guards restrictedOK
-	restrictedOK              bool
 }
 
 // Option configures a Client. Nil options are ignored.
@@ -138,7 +136,6 @@ func New(serviceURL string, opts ...Option) (*Client, error) {
 		streamingHTTPClient: &http.Client{Transport: http.DefaultTransport},
 		userAgent:           DefaultUserAgent,
 		maxRetries:          DefaultMaxRetries,
-		versionCheck:        make(chan struct{}, 1),
 	}
 	for _, opt := range opts {
 		if opt != nil {

@@ -142,7 +142,7 @@ type PullRequest struct {
 	Pieces []cid.Cid
 	From   func(cid.Cid) string // returns the HTTPS URL for a given piece CID
 	// PullAuthorization approves the receiving provider and every source in
-	// this pull. Restricted pulls require a single header covering the batch.
+	// a restricted pull. Leave nil for public pulls.
 	PullAuthorization AuthorizeFunc
 	// ExtraData is the required EIP-712 signed payload authorising the pull,
 	// usually from PresignForCommit. Oversized payloads are rejected before
@@ -408,8 +408,9 @@ func (r *UploadResult) PartialSuccess() bool {
 // goroutine. A configured logger records the original stack at Error level
 // except for PullAuthorization. Work already handed to a batcher may still commit.
 type UploadOptions struct {
-	// PullAuthorization authorizes restricted secondary pulls. It may run
-	// concurrently for different providers, including replacements.
+	// PullAuthorization is required for multiple restricted copies. Leave
+	// nil for public uploads. It may run concurrently for different providers,
+	// including replacements.
 	PullAuthorization AuthorizeFunc
 	// Copies is the number of provider copies to store. It must be positive.
 	Copies int
@@ -477,7 +478,7 @@ type UploadOptions struct {
 // Handlers that share mutable state must be concurrency-safe. Callback panics
 // are handled as described for [UploadOptions].
 type UploadToContextsOptions struct {
-	// PullAuthorization authorizes pulls for restricted secondary targets.
+	// PullAuthorization has the same requirements as [UploadOptions.PullAuthorization].
 	PullAuthorization AuthorizeFunc
 	// PieceMetadata is validated, signed, and emitted in the FWSS PieceAdded
 	// event. FWSS does not persist it in contract state.

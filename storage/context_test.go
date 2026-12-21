@@ -30,7 +30,6 @@ import (
 	"github.com/strahe/synapse-go/piece"
 	"github.com/strahe/synapse-go/signer"
 	"github.com/strahe/synapse-go/types"
-	"github.com/strahe/synapse-go/warmstorage"
 )
 
 func mustPieceInfo(t *testing.T) piece.PieceInfo {
@@ -182,7 +181,7 @@ func mustDataSetContext(t *testing.T, client pdpProviderClient, ref DataSetRef, 
 func mustWritableDataSetContext(t *testing.T, client pdpProviderClient, ref DataSetRef, opts ...ContextOption) *DataSetContext {
 	t.Helper()
 	base := []ContextOption{
-		WithFWSSDataSetReader(defaultTermsReader{}),
+		WithFWSSDataSetReader(defaultTermsReader{ref: ref}),
 		WithPayer(testPayer()),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
@@ -237,6 +236,10 @@ func (f *fakePDPProviderClient) DownloadPiece(ctx context.Context, pieceCID cid.
 		return nil, 0, errors.New("unexpected DownloadPiece")
 	}
 	return f.downloadPieceFn(ctx, pieceCID)
+}
+
+func (f *fakePDPProviderClient) DownloadPieceWithAuthorization(context.Context, cid.Cid, AuthorizeFunc) (io.ReadCloser, int64, error) {
+	return nil, 0, errors.New("unexpected DownloadPieceWithAuthorization")
 }
 
 func (f *fakePDPProviderClient) WaitForPieceParked(ctx context.Context, pieceCID cid.Cid, pollInterval time.Duration) error {
@@ -838,9 +841,8 @@ func TestDataSetContextCommitRejectsEndedAndValidatorFailuresBeforeAddPieces(t *
 
 	t.Run("ended rail", func(t *testing.T) {
 		addCalls := 0
-		reader := &fakeFWSSDataSetReader{
-			info: &warmstorage.DataSetInfo{DataSetID: dataSetID, PDPEndEpoch: 3778900},
-		}
+		reader := &fakeFWSSDataSetReader{info: matchingRecoveryDataSetInfo(testProvider(), dataSetID, testID(7))}
+		reader.info.PDPEndEpoch = 3778900
 		client := &fakePDPProviderClient{
 			addPiecesFn: func(context.Context, types.BigInt, []pdp.AddPieceInput, []byte) (*pdp.AddPiecesResult, error) {
 				addCalls++
@@ -886,9 +888,8 @@ func TestDataSetContextCommitRejectsEndedAndValidatorFailuresBeforeAddPieces(t *
 func TestDataSetContextUploadRejectsEndedExistingDataSetBeforeStore(t *testing.T) {
 	dataSetID := types.NewBigInt(13269)
 	storeCalled := false
-	reader := &fakeFWSSDataSetReader{
-		info: &warmstorage.DataSetInfo{DataSetID: dataSetID, PDPEndEpoch: 3778900},
-	}
+	reader := &fakeFWSSDataSetReader{info: matchingRecoveryDataSetInfo(testProvider(), dataSetID, testID(99))}
+	reader.info.PDPEndEpoch = 3778900
 	client := &fakePDPProviderClient{
 		uploadStreamingFn: func(context.Context, io.Reader, pdp.UploadPieceStreamingOptions) (*pdp.UploadStreamingResult, error) {
 			storeCalled = true
@@ -1942,14 +1943,17 @@ func TestContextErrorWrappingRetainsCause(t *testing.T) {
 func TestAppendRequiresKnownDefaultTerms(t *testing.T) {
 	ref := testDataSetRef(types.NewBigInt(10), types.NewBigInt(42))
 	pieces := []PieceInput{{PieceCID: mustPieceInfo(t).CIDv2}}
+	unknown := matchingRecoveryDataSetInfo(testProvider(), ref.DataSetID(), ref.ClientDataSetID())
+	other := *unknown
+	other.StorageTermsID = &common.Hash{1}
 	for _, tc := range []struct {
 		name   string
 		reader FWSSDataSetReader
 		want   error
 	}{
 		{"no reader", nil, ErrUninitialized},
-		{"unknown terms", &fakeFWSSDataSetReader{info: &warmstorage.DataSetInfo{DataSetID: ref.DataSetID()}}, ErrUnsupportedStorageTerms},
-		{"other terms", &fakeFWSSDataSetReader{info: &warmstorage.DataSetInfo{DataSetID: ref.DataSetID(), StorageTermsID: &common.Hash{1}}}, ErrUnsupportedStorageTerms},
+		{"unknown terms", &fakeFWSSDataSetReader{info: unknown}, ErrUnsupportedStorageTerms},
+		{"other terms", &fakeFWSSDataSetReader{info: &other}, ErrUnsupportedStorageTerms},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			target := mustWritableDataSetContext(t, &fakePDPProviderClient{}, ref, WithFWSSDataSetReader(tc.reader))

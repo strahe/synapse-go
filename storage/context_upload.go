@@ -6,6 +6,7 @@ import (
 	"io"
 
 	"github.com/strahe/synapse-go/internal/redact"
+	"github.com/strahe/synapse-go/internal/uploadcheck"
 )
 
 // Upload stores a single copy and commits it to a new data set. opts may be
@@ -69,6 +70,11 @@ func (c *contextCore) upload(ctx context.Context, op string, target StorageConte
 	if resolved != c {
 		c = resolved
 		target = &DataSetContext{core: c, ref: *ref}
+	}
+	if c.readMode == ReadRestricted {
+		var finish func()
+		ctx, finish = uploadcheck.Begin(ctx)
+		defer finish()
 	}
 	var transfer *uploadBatchTransfer
 	if reservation != nil {

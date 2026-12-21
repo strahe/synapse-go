@@ -55,16 +55,6 @@ func (s *Service) uploadWithContexts(ctx context.Context, op string, r io.Reader
 		}
 	}
 	primary := contexts[0]
-	mode, err := readModeFromMetadata(primary.DataSetMetadata())
-	if err != nil {
-		return nil, err
-	}
-	if mode == ReadRestricted && requestedCopies > 1 && (opts == nil || opts.PullAuthorization == nil) {
-		return nil, fmt.Errorf("%s: %w: restricted copies need PullAuthorization", op, ErrAuthorization)
-	}
-	if mode != ReadRestricted && opts != nil && opts.PullAuthorization != nil {
-		return nil, fmt.Errorf("%s: %w: public upload cannot use PullAuthorization", op, ErrAuthorization)
-	}
 	var transfer *uploadBatchTransfer
 	if s.uploadBatcher != nil {
 		var err error
@@ -213,7 +203,7 @@ func (p *uploadPipeline) selectReplacement() (uploadReplacement, error) {
 	validationErr := p.service.validateUploadReplacement(p.op, target, p.usedProviders, excluded)
 	if validationErr == nil {
 		targets := []StorageContext{target}
-		validationErr = resolveUploadTargets(p.ctx, p.op, targets, mode)
+		_, validationErr = resolveTargetModes(p.ctx, p.op, targets, mode)
 		target = targets[0]
 	}
 	if !isNilStorageContext(target) {

@@ -14,14 +14,14 @@ type defaultTermsReader struct{ ref DataSetRef }
 
 func (r defaultTermsReader) GetDataSetWithMetadata(ctx context.Context, id types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
 	info, err := r.GetDataSet(ctx, id)
-	info.Payer = testPayer()
-	info.ProviderID = r.ref.ProviderID()
-	info.ClientDataSetID = r.ref.ClientDataSetID()
 	return info, map[string]string{}, err
 }
 
-func (defaultTermsReader) GetDataSet(_ context.Context, id types.BigInt) (*warmstorage.DataSetInfo, error) {
-	return &warmstorage.DataSetInfo{DataSetID: id, StorageTermsID: new(common.Hash)}, nil
+func (r defaultTermsReader) GetDataSet(_ context.Context, id types.BigInt) (*warmstorage.DataSetInfo, error) {
+	return &warmstorage.DataSetInfo{
+		DataSetID: id, Payer: testPayer(), ProviderID: r.ref.ProviderID(),
+		ClientDataSetID: r.ref.ClientDataSetID(), StorageTermsID: new(common.Hash),
+	}, nil
 }
 
 func (defaultTermsReader) FindDataSetByClientDataSetID(context.Context, common.Address, types.BigInt) (*warmstorage.DataSetInfo, error) {
@@ -101,6 +101,7 @@ func TestValidateUploadContextsWritable_DoesNotMutateImmutableTarget(t *testing.
 	reader := &fakeFWSSDataSetReader{
 		info: &warmstorage.DataSetInfo{
 			DataSetID:       dataSetID,
+			Payer:           testPayer(),
 			StorageTermsID:  new(common.Hash),
 			ProviderID:      testProvider().ID,
 			ClientDataSetID: clientDataSetID,

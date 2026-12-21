@@ -60,11 +60,9 @@
 // providers request fresh authorization. Polls within the same accepted
 // pull reuse its header. A callback refusal stops replacement for that copy.
 //
-// A direct [PullRequest] needs one authorization covering all its pieces.
-// When resuming a pull, supply the original pieces, source URLs and ExtraData
-// with a new authorization callback. Only the application can grant access
-// to a wider scope. Downloads return the stored bytes for the caller to
-// verify and decrypt.
+// For a restricted [PullRequest], return one header covering all pieces.
+// Only the application can grant access to a wider scope. Downloads return
+// the stored bytes for the caller to verify and decrypt.
 //
 // # Upload batching
 //
@@ -379,23 +377,20 @@
 // or DataSetContext on the same chain with the same record keeper.
 //
 // Pulls have no status URL. [ProviderContext.SubmitPull] and
-// [DataSetContext.SubmitPull] make one pull request and return the provider's
-// current status without waiting for the pull to finish; the provider
-// identifies the pull by its ExtraData. When the provider's pull queue is
-// full, SubmitPull returns an error matching [pdp.ErrPullQueueFull] without
-// waiting; resend the same request after the RetryAfter of the wrapped
-// [pdp.HTTPError]. Pull waits for that delay itself. To resume after a
-// restart, persist the piece CIDs, their source URLs, and ExtraData, then
-// resend the original request unchanged: SubmitPull reports progress, and
-// Pull waits. SubmitPull returns a valid failed status without an error.
-// Pull requires every requested piece to complete. For terminal responses
-// missing pieces, both methods follow [pdp.Client.PullPieces].
-// New ExtraData starts a separate pull, and a failed pull stays
-// failed until retried with new ExtraData. Providers keep pull records for a
-// limited time, so commit soon after every piece completes; the same ExtraData
-// authorizes the commit. A pull through ProviderContext does not create a data
-// set: pass its ExtraData to SubmitCreateAndAdd, which creates one data set per
-// authorization.
+// [DataSetContext.SubmitPull] return the current status, including a valid
+// failed status, without waiting. A full queue returns an error matching
+// [pdp.ErrPullQueueFull]. Retry after the wrapped [pdp.HTTPError]'s RetryAfter.
+// Pull waits for that delay itself and requires every piece to complete.
+// For terminal responses missing pieces, see [pdp.Client.PullPieces].
+//
+// To resume, resend the original piece CIDs, source URLs and ExtraData.
+// Restricted pulls invoke PullAuthorization again. Curio returns the status
+// of an existing pull and keeps the grant it accepted. If that grant expires
+// and the pull fails, starting a new pull requires new ExtraData.
+//
+// Providers retain pull records for a limited time. Commit promptly after all
+// pieces complete using the same ExtraData. For a ProviderContext, pass it to
+// SubmitCreateAndAdd to create one data set per authorization.
 //
 // # Service termination
 //

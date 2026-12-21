@@ -241,7 +241,8 @@ func WithSource(s string) ClientOption {
 //
 // This is a default only: [storage.UploadOptions] and the context-construction
 // and selection option types carry their own *bool WithCDN override. Leaving
-// the per-operation value nil inherits this Client default.
+// the per-operation value nil inherits this Client default, except when
+// opening an existing restricted data set, which always disables CDN.
 //
 // Example — override per upload:
 //

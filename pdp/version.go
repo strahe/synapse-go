@@ -12,10 +12,12 @@ import (
 	"strings"
 
 	"github.com/strahe/synapse-go/internal/redact"
+	"github.com/strahe/synapse-go/internal/uploadcheck"
 )
 
-// ErrRestrictedUnsupported indicates a missing, malformed or outdated Curio version.
-var ErrRestrictedUnsupported = errors.New("pdp: restricted uploads require Curio 1.29.5 or later")
+// ErrRestrictedUnsupported indicates an invalid restricted endpoint or an
+// unsupported version response. HTTP failures retain their HTTPError.
+var ErrRestrictedUnsupported = errors.New("pdp: restricted uploads require HTTPS and Curio 1.29.5 or later")
 
 const maxVersionResponseBytes = 64
 
@@ -39,7 +41,7 @@ func supportsRestricted(version string) bool {
 }
 
 // CheckRestrictedSupport checks for Curio 1.29.5 or later over HTTPS.
-// A successful check is reused for this client's fixed service URL.
+// A successful check may be reused during the same upload.
 func (c *Client) CheckRestrictedSupport(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -47,19 +49,7 @@ func (c *Client) CheckRestrictedSupport(ctx context.Context) error {
 	if !secureEndpoint(c.baseURL) {
 		return ErrRestrictedUnsupported
 	}
-	select {
-	case c.versionCheck <- struct{}{}:
-		defer func() { <-c.versionCheck }()
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	if !c.restrictedOK {
-		if err := c.checkRestrictedSupport(ctx); err != nil {
-			return err
-		}
-		c.restrictedOK = true
-	}
-	return ctx.Err()
+	return uploadcheck.Check(ctx, c.baseURL, c.checkRestrictedSupport)
 }
 
 func (c *Client) checkRestrictedSupport(ctx context.Context) error {
@@ -93,5 +83,5 @@ func (c *Client) checkRestrictedSupport(ctx context.Context) error {
 	if len(body) > maxVersionResponseBytes || !supportsRestricted(strings.TrimSpace(string(body))) {
 		return ErrRestrictedUnsupported
 	}
-	return nil
+	return ctx.Err()
 }

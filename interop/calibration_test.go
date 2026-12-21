@@ -6,12 +6,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ethereum/go-ethereum/common"
 
 	synapse "github.com/strahe/synapse-go"
 	"github.com/strahe/synapse-go/chain"
@@ -80,22 +83,38 @@ func TestIntegrationRestrictedCopies(t *testing.T) {
 		}
 	}
 
-	created := make(map[string]types.BigInt)
-	t.Cleanup(func() { cleanupRestricted(t, client, run, created) })
+	byProvider := make(map[string]types.BigInt, len(targets))
+	for _, target := range targets {
+		byProvider[target.ProviderID().String()] = types.BigInt{}
+	}
+	t.Cleanup(func() { cleanupRestricted(t, client, run, byProvider) })
 	upload, err := service.UploadToContexts(ctx, bytes.NewReader(f.piece), targets, &storage.UploadToContextsOptions{
 		PullAuthorization: authorize,
 	})
+	var failures []storage.FailedAttempt
 	if upload != nil {
+		failures = upload.FailedAttempts
 		for _, cp := range upload.Copies {
-			if cp.IsNewDataSet && !cp.DataSetID.IsZero() {
-				created[cp.DataSetID.String()] = cp.DataSetID
+			key := cp.ProviderID.String()
+			if _, selected := byProvider[key]; selected && cp.IsNewDataSet {
+				byProvider[key] = cp.DataSetID
 			}
+		}
+	} else if failed, ok := errors.AsType[*storage.CommitError](err); ok {
+		failures = failed.FailedAttempts
+	} else {
+		clear(byProvider)
+	}
+	for _, failure := range failures {
+		if failure.Stage != storage.CopyStageCommit {
+			delete(byProvider, failure.ProviderID.String())
 		}
 	}
 	if err != nil {
 		t.Fatalf("restricted upload: %v", err)
 	}
-	if upload == nil || !upload.Complete || len(upload.Copies) != 2 || len(created) != 2 || !upload.PieceCID.Equals(f.cid) {
+	if upload == nil || !upload.Complete || len(upload.Copies) != 2 || !upload.PieceCID.Equals(f.cid) ||
+		upload.Copies[0].DataSetID.Equal(upload.Copies[1].DataSetID) {
 		t.Fatal("expected two new restricted copies of the encrypted CAR")
 	}
 
@@ -103,7 +122,7 @@ func TestIntegrationRestrictedCopies(t *testing.T) {
 	defer unauthenticated.CloseIdleConnections()
 	unauthenticated.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	for i, cp := range upload.Copies {
-		if !cp.ProviderID.Equal(targets[i].ProviderID()) || cp.RetrievalURL != downloads[i] {
+		if !cp.IsNewDataSet || cp.DataSetID.IsZero() || !cp.ProviderID.Equal(targets[i].ProviderID()) || cp.RetrievalURL != downloads[i] {
 			t.Fatalf("unexpected result for copy %d", i)
 		}
 		publicURL, err := url.JoinPath(targets[i].ServiceURL(), "public", f.cid.String())
@@ -134,30 +153,64 @@ func TestIntegrationRestrictedCopies(t *testing.T) {
 	}
 }
 
-func cleanupRestricted(t *testing.T, client *synapse.Client, run string, created map[string]types.BigInt) {
+func cleanupRestricted(t *testing.T, client *synapse.Client, run string, byProvider map[string]types.BigInt) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	if len(created) < 2 {
-		sets, err := client.Storage().FindDataSets(ctx, &storage.FindDataSetsOptions{OnlyManaged: true})
-		if err != nil {
-			t.Errorf("reconcile restricted test data sets: %v", err)
-		}
-		for _, ds := range sets {
-			if ds != nil && ds.Metadata["run"] == run {
-				created[ds.DataSetID.String()] = ds.DataSetID
-			}
-		}
+	discovery, stop := context.WithTimeout(ctx, 3*time.Minute)
+	err := reconcileRestricted(discovery, client.Storage(), client.Address(), run, byProvider)
+	stop()
+	if err != nil {
+		t.Errorf("check run %s for unconfirmed data sets: %v", run, err)
 	}
-	for _, id := range created {
+	for provider, id := range byProvider {
+		if id.IsZero() {
+			continue
+		}
 		ds, metadata, err := client.WarmStorage().GetDataSetWithMetadata(ctx, id)
-		if err != nil || ds == nil || ds.Payer != client.Address() || metadata["run"] != run {
-			t.Errorf("cannot verify ownership of test data set %s: %v", id, err)
+		if err != nil || ds == nil || ds.Payer != client.Address() || ds.ProviderID.String() != provider || metadata["run"] != run {
+			t.Errorf("cannot verify data set %s for provider %s in run %s: %v", id, provider, run, err)
 			continue
 		}
 		tx, err := client.WarmStorage().TerminateDataSet(ctx, id, warmstorage.WithWait(3*time.Minute))
 		if err != nil || tx == nil || tx.Receipt == nil || tx.Receipt.Status != 1 {
-			t.Errorf("terminate test data set %s: %v", id, err)
+			t.Errorf("terminate test data set %s for run %s: %v", id, run, err)
+		}
+	}
+}
+
+func reconcileRestricted(ctx context.Context, service *storage.Service, payer common.Address, run string, byProvider map[string]types.BigInt) error {
+	missing := 0
+	for _, id := range byProvider {
+		if id.IsZero() {
+			missing++
+		}
+	}
+	if missing == 0 {
+		return nil
+	}
+	drain, stop := context.WithTimeout(ctx, time.Minute)
+	flushErr := service.Flush(drain)
+	stop()
+	for {
+		sets, err := service.FindDataSets(ctx, &storage.FindDataSetsOptions{Payer: payer, OnlyManaged: true})
+		for _, ds := range sets {
+			if ds == nil || ds.DataSetID.IsZero() || ds.Payer != payer || ds.Metadata["run"] != run {
+				continue
+			}
+			key := ds.ProviderID.String()
+			if id, selected := byProvider[key]; selected && id.IsZero() {
+				byProvider[key] = ds.DataSetID
+				missing--
+			}
+		}
+		if missing == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return errors.Join(ctx.Err(), flushErr, err)
+		case <-time.After(5 * time.Second):
 		}
 	}
 }

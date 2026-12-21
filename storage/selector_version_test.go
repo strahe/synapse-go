@@ -81,11 +81,6 @@ func TestRestrictedSelectionProbesOnlyForRestrictedUploads(t *testing.T) {
 	if got := providerIDs(selection.Contexts); !slices.Equal(got, []string{"5", "4"}) {
 		t.Fatalf("providers=%v, want endorsed 5 then 4", got)
 	}
-	for _, selected := range selection.Contexts {
-		if err := selected.(*ProviderContext).core.client.CheckRestrictedSupport(ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
 	for i := range versions {
 		if factories[i] != 1 || probes[i].Load() != 1 {
 			t.Fatalf("provider %d factories=%d version probes=%d, want 1 each", i+1, factories[i], probes[i].Load())
@@ -109,6 +104,66 @@ func TestRestrictedSelectionProbesOnlyForRestrictedUploads(t *testing.T) {
 	var httpErr *pdp.HTTPError
 	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("rate limit cause lost: %v", err)
+	}
+}
+
+func TestUploadToContextsRechecksRestrictedProviders(t *testing.T) {
+	var probes [2]int
+	var sessions int
+	var targets []StorageContext
+	for i := range probes {
+		p := testProvider()
+		p.ID = testID(uint64(i + 1))
+		p.ServiceURL = fmt.Sprintf("https://sp-%d.example.com", i)
+		transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			w := httptest.NewRecorder()
+			switch req.URL.Path {
+			case "/version":
+				probes[i]++
+				switch {
+				case i == 1 && probes[i] == 2:
+					_, _ = io.WriteString(w, "1.29.4")
+				case i == 1 && probes[i] > 2:
+					w.WriteHeader(http.StatusServiceUnavailable)
+				default:
+					_, _ = io.WriteString(w, "1.29.5")
+				}
+			case "/pdp/piece/uploads":
+				sessions++
+				w.WriteHeader(http.StatusBadRequest)
+			default:
+				t.Errorf("unexpected endpoint %s", req.URL.Path)
+			}
+			return w.Result(), nil
+		})
+		client, err := pdp.New(p.ServiceURL, pdp.WithMaxRetries(0), pdp.WithHTTPClient(&http.Client{Transport: transport}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		target, err := NewProviderContext(p, client, mustTestSigner(t), WithReadMode(ReadRestricted),
+			WithPayer(testPayer()), WithChainID(serviceTestIdentity().ChainID), WithRecordKeeper(testRecordKeeper()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		targets = append(targets, target)
+	}
+	opts := &UploadToContextsOptions{PullAuthorization: func(context.Context, AuthorizationRequest) (string, error) {
+		t.Error("unexpected pull")
+		return "", ErrAuthorization
+	}}
+	svc := newTestService()
+	for attempt := 1; attempt <= 3; attempt++ {
+		input := new(readCountingReader)
+		_, err := svc.UploadToContexts(t.Context(), input, targets, opts)
+		if err == nil || sessions != 1 || probes != [2]int{attempt, attempt} || input.reads != 0 {
+			t.Fatalf("attempt %d: probes=%v sessions=%d reads=%d err=%v", attempt, probes, sessions, input.reads, err)
+		}
+		if attempt == 2 && !errors.Is(err, pdp.ErrRestrictedUnsupported) {
+			t.Fatalf("downgrade: %v", err)
+		}
+		if e, ok := errors.AsType[*pdp.HTTPError](err); attempt == 3 && (!ok || e.StatusCode != http.StatusServiceUnavailable) {
+			t.Fatalf("version unavailable: %v", err)
+		}
 	}
 }
 

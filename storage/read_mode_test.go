@@ -34,7 +34,12 @@ func TestReadModeMetadata(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			original := maps.Clone(tt.md)
-			got, err := normalizedDataSetMetadata(tt.md, tt.cdn, tt.mode)
+			got, mode, err := normalizedDataSetMetadata(tt.md, tt.cdn, tt.mode)
+			if err == nil {
+				if parsed, parseErr := readModeFromMetadata(got); parseErr != nil || parsed != mode {
+					t.Fatalf("inconsistent read mode %q for %v", mode, got)
+				}
+			}
 			if (err != nil) != tt.invalid || tt.invalid && !errors.Is(err, ErrInvalidArgument) || !maps.Equal(got, tt.want) {
 				t.Fatalf("metadata=%v err=%v", got, err)
 			}

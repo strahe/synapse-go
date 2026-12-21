@@ -50,7 +50,7 @@ test-cover-public:
 		exit failed \
 	}' coverage.public.out
 
-# Run the full integration suite (requires env vars).
+# Run the standard integration suite (requires env vars).
 # -tags adds integration-only files to the build.
 # -run restricts execution to integration entry points so unit tests do not also run.
 # -p 1 is required when using a single shared wallet, otherwise package-level
@@ -68,7 +68,7 @@ test-integration-readonly:
 test-integration-fast: test-integration-readonly
 	go test -tags=integration -run '$(INTEGRATION_FAST_RUN)' -p 1 -count=1 -v -timeout 30m ./tests/integration
 
-# Run only the cross-package integration flows under tests/integration.
+# Run the standard cross-package flows under tests/integration.
 test-integration-cross:
 	go test -tags=integration -run '^TestIntegration' -count=1 -v -timeout 90m ./tests/integration
 

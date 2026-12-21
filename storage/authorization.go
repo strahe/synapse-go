@@ -17,5 +17,6 @@ const (
 	AuthorizePull     = pdp.AuthorizePull
 )
 
-// ErrAuthorization matches missing, rejected or unusable authorization.
+// ErrAuthorization matches local authorization failures, including callback
+// refusals. A provider's HTTP 401 or 403 response returns a [pdp.HTTPError].
 var ErrAuthorization = pdp.ErrAuthorization

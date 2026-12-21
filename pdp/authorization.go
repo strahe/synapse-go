@@ -43,9 +43,10 @@ type AuthorizationRequest struct {
 // granting access. A scope grant covers every piece in the grant's scope.
 type AuthorizeFunc func(context.Context, AuthorizationRequest) (string, error)
 
-// ErrAuthorization indicates a rejected authorization, invalid header, or an
-// invalid destination for a credential. Use errors.Is to check a callback
-// error without displaying its text.
+// ErrAuthorization indicates a local authorization failure, including a
+// callback refusal, invalid header or invalid destination. Use errors.Is
+// to check a callback error without displaying its text. A provider's
+// HTTP 401 or 403 response returns an [HTTPError].
 var ErrAuthorization = errors.New("pdp: authorization failed")
 
 type authorizationError struct{ cause error }

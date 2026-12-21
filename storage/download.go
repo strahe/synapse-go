@@ -54,8 +54,8 @@ type AuthorizedDataSetDownloader interface {
 // URL, or DataSetID must be set; other combinations return an error matching
 // both [ErrInvalidDownloadOptions] and [ErrInvalidArgument].
 type DownloadOptions struct {
-	Context DownloadContext // delegates to DownloadContext.Download
-	URL     string          // direct HTTP or HTTPS URL; validated against pieceCID on read completion
+	Context DownloadContext
+	URL     string // direct HTTP or HTTPS URL; validated against pieceCID on read completion
 	// DataSetID downloads an owned data set's piece, using its CDN setting.
 	// CDN retrieval can succeed even when the provider is inactive.
 	DataSetID *types.BigInt
@@ -300,10 +300,6 @@ func checkDownloadAuthorization(mode ReadMode, authorize AuthorizeFunc) error {
 	return nil
 }
 
-type restrictedPieceDownloader interface {
-	DownloadPieceWithAuthorization(context.Context, cid.Cid, AuthorizeFunc) (io.ReadCloser, int64, error)
-}
-
 // download retrieves a piece from CDN when enabled and available, otherwise
 // from the storage provider. Validation is streaming: the integrity check runs
 // at EOF, so callers must inspect the terminal error returned by the last Read
@@ -338,11 +334,7 @@ func (c *contextCore) download(ctx context.Context, op string, pieceCID cid.Cid,
 	var body io.ReadCloser
 	var contentLength int64
 	if authorize != nil {
-		client, ok := c.client.(restrictedPieceDownloader)
-		if !ok {
-			return nil, fmt.Errorf("%s: %w: provider client does not support authorization", op, ErrAuthorization)
-		}
-		body, contentLength, err = client.DownloadPieceWithAuthorization(ctx, pieceCID, authorize)
+		body, contentLength, err = c.client.DownloadPieceWithAuthorization(ctx, pieceCID, authorize)
 	} else {
 		body, contentLength, err = c.client.DownloadPiece(ctx, pieceCID)
 	}

@@ -66,6 +66,7 @@ type pdpProviderClient interface {
 	CheckRestrictedSupport(context.Context) error
 	UploadPieceStreaming(context.Context, io.Reader, pdp.UploadPieceStreamingOptions) (*pdp.UploadStreamingResult, error)
 	DownloadPiece(context.Context, cid.Cid) (io.ReadCloser, int64, error)
+	DownloadPieceWithAuthorization(context.Context, cid.Cid, AuthorizeFunc) (io.ReadCloser, int64, error)
 	WaitForPieceParked(context.Context, cid.Cid, time.Duration) error
 	PullPieces(context.Context, pdp.PullRequest) (*pdp.PullResult, error)
 	WaitForPullComplete(context.Context, pdp.PullRequest, time.Duration, func(*pdp.PullResult)) (*pdp.PullResult, error)
@@ -123,6 +124,7 @@ type contextCore struct {
 	chainID                      types.ChainID
 	recordKeeper                 common.Address
 	withCDN                      bool
+	cdnInherited                 bool
 	cdnRetriever                 CDNRetriever
 	logger                       *slog.Logger
 	uploadBatcher                *UploadBatcher
@@ -193,12 +195,12 @@ func newProviderContext(provider Provider, client pdpProviderClient, storageSign
 	}
 	_, present := core.dataSetMetadata[readMetadataKey]
 	core.readExplicit = core.readMode != "" || present
-	metadata, err := normalizedDataSetMetadata(core.dataSetMetadata, core.withCDN, core.readMode)
+	metadata, mode, err := normalizedDataSetMetadata(core.dataSetMetadata, core.withCDN, core.readMode)
 	if err != nil {
 		return nil, fmt.Errorf("storage.NewProviderContext: %w", err)
 	}
 	core.dataSetMetadata = metadata
-	core.readMode, _ = readModeFromMetadata(metadata)
+	core.readMode = mode
 	if !core.legacyPieceStorageIDLimitSet {
 		if network, err := chain.FromID(int64(core.chainID)); err == nil {
 			core.legacyPieceStorageIDLimit = network.LegacyPieceStorageIDLimit()
@@ -394,9 +396,6 @@ func (c *contextCore) store(ctx context.Context, op string, r io.Reader, opts *S
 			return nil, fmt.Errorf("%s: invalid PieceCID: %w", op, err)
 		}
 		size = int64(info.RawSize)
-	}
-	if err := c.checkUploadSupport(ctx); err != nil {
-		return nil, err
 	}
 	res, err := c.client.UploadPieceStreaming(ctx, r, pdp.UploadPieceStreamingOptions{
 		ReadMode:   pdp.ReadMode(c.readMode),
@@ -853,7 +852,7 @@ func (c *contextCore) validateWritableDataSet(ctx context.Context, op string, re
 	if ref == nil {
 		return nil
 	}
-	if err := checkUploadDataSet(ctx, c.dataSetReader, ref.dataSetID); err != nil {
+	if err := checkUploadDataSet(ctx, c.dataSetReader, c.payer, *ref); err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
 	return c.validateDataSet(ctx, op, ref)

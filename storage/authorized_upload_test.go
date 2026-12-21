@@ -87,9 +87,11 @@ func restrictedUploadResolver(t *testing.T, allowPull bool) (*fakeResolver, cid.
 	}, piece.PieceCID
 }
 
-func TestRestrictedPullResumeRefreshesOnlyTheGrant(t *testing.T) {
+func TestRestrictedPullResumeKeepsAcceptedGrant(t *testing.T) {
 	pc := mustPieceInfo(t).CIDv2
 	source := "https://source.example.com/download/" + pc.String()
+	validGrant := "FOC-Grant first"
+	var acceptedGrant string
 	var original []byte
 	var grants []string
 	transport := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
@@ -103,15 +105,21 @@ func TestRestrictedPullResumeRefreshesOnlyTheGrant(t *testing.T) {
 			if err != nil {
 				return nil, err
 			}
-			grants = append(grants, r.Header.Get("Authorization"))
+			header := r.Header.Get("Authorization")
+			grants = append(grants, header)
 			if original == nil {
 				original = body
+				acceptedGrant = header
 				_, _ = rec.WriteString(`{"status":"pending"}`)
 			} else {
 				if !bytes.Equal(body, original) {
 					t.Error("resumed pull changed the original request body")
 				}
-				_, _ = fmt.Fprintf(rec, `{"status":"complete","pieces":[{"pieceCid":%q,"status":"complete"}]}`, pc.String())
+				status := PullStatusComplete
+				if acceptedGrant != validGrant {
+					status = PullStatusFailed
+				}
+				_, _ = fmt.Fprintf(rec, `{"status":%q,"pieces":[{"pieceCid":%q,"status":%q}]}`, status, pc.String(), status)
 			}
 		default:
 			return nil, fmt.Errorf("unexpected path %s", r.URL.Path)
@@ -134,14 +142,16 @@ func TestRestrictedPullResumeRefreshesOnlyTheGrant(t *testing.T) {
 			resolutions++
 			return source
 		},
-		PullAuthorization: func(context.Context, AuthorizationRequest) (string, error) { return "FOC-Grant first", nil },
+		PullAuthorization: func(context.Context, AuthorizationRequest) (string, error) { return validGrant, nil },
 	}
 	if result, err := target.SubmitPull(t.Context(), req); err != nil || result.Status != PullStatusPending {
 		t.Fatalf("submit: %+v, %v", result, err)
 	}
-	req.PullAuthorization = func(context.Context, AuthorizationRequest) (string, error) { return "FOC-Grant second", nil }
-	if _, err := target.Pull(t.Context(), req); err != nil {
-		t.Fatal(err)
+	validGrant = "FOC-Grant second"
+	result, err := target.Pull(t.Context(), req)
+	if !errors.Is(err, pdp.ErrPullFailed) || result == nil || result.Status != PullStatusFailed ||
+		len(result.Pieces) != 1 || result.Pieces[0].PieceCID != pc || result.Pieces[0].Status != PullStatusFailed {
+		t.Fatalf("resume with expired original grant: %+v, %v", result, err)
 	}
 	if resolutions != 2 || !slices.Equal(grants, []string{"FOC-Grant first", "FOC-Grant second"}) {
 		t.Fatalf("source resolutions=%d, grants=%v", resolutions, grants)
@@ -150,6 +160,9 @@ func TestRestrictedPullResumeRefreshesOnlyTheGrant(t *testing.T) {
 
 func TestRestrictedUploadRequiresAuthorizationBeforeStore(t *testing.T) {
 	resolver, _ := restrictedUploadResolver(t, false)
+	resolver.captureFn = func(SelectUploadContextsOptions) {
+		t.Fatal("selected providers before validating authorization options")
+	}
 	resolver.contexts[0].(*fakeUploadContext).storeFn = func(context.Context, io.Reader, *StoreOptions) (*StoreResult, error) {
 		t.Fatal("started store without pull authorization")
 		return nil, nil
@@ -158,6 +171,14 @@ func TestRestrictedUploadRequiresAuthorizationBeforeStore(t *testing.T) {
 	input := &readCountingReader{}
 	if _, err := svc.Upload(t.Context(), input, &UploadOptions{Copies: 2, ReadMode: ReadRestricted}); !errors.Is(err, ErrAuthorization) {
 		t.Fatalf("automatic upload: %v", err)
+	}
+	if _, err := svc.Upload(t.Context(), input, &UploadOptions{
+		Copies: 1,
+		PullAuthorization: func(context.Context, AuthorizationRequest) (string, error) {
+			return "", errors.New("unexpected public authorization")
+		},
+	}); !errors.Is(err, ErrAuthorization) {
+		t.Fatalf("public upload: %v", err)
 	}
 	if _, err := svc.UploadToContexts(t.Context(), input, resolver.contexts, nil); !errors.Is(err, ErrAuthorization) {
 		t.Fatalf("explicit upload: %v", err)

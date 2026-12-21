@@ -41,24 +41,26 @@ func readModeFromMetadata(metadata map[string]string) (ReadMode, error) {
 	return parseReadMode(metadata[readMetadataKey])
 }
 
-func normalizedDataSetMetadata(metadata map[string]string, withCDN bool, mode ReadMode) (map[string]string, error) {
+func normalizedDataSetMetadata(metadata map[string]string, withCDN bool, mode ReadMode) (map[string]string, ReadMode, error) {
 	if mode != "" && mode != ReadPublic && mode != ReadRestricted {
-		return nil, fmt.Errorf("%w: invalid ReadMode", ErrInvalidArgument)
+		return nil, "", fmt.Errorf("%w: invalid ReadMode", ErrInvalidArgument)
 	}
 	value, present := metadata[readMetadataKey]
 	parsed, err := parseReadMode(value)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	if present && mode != "" && mode != parsed {
-		return nil, fmt.Errorf("%w: ReadMode conflicts with read metadata", ErrInvalidArgument)
+	if mode == "" {
+		mode = parsed
+	} else if present && mode != parsed {
+		return nil, "", fmt.Errorf("%w: ReadMode conflicts with read metadata", ErrInvalidArgument)
 	}
 	if _, exists := metadata[cdnMetadataKey]; exists && !withCDN {
-		return nil, fmt.Errorf("%w: withCDN metadata requires CDN to be enabled", ErrInvalidArgument)
+		return nil, "", fmt.Errorf("%w: withCDN metadata requires CDN to be enabled", ErrInvalidArgument)
 	}
-	restricted := mode == ReadRestricted || parsed == ReadRestricted
+	restricted := mode == ReadRestricted
 	if restricted && withCDN {
-		return nil, fmt.Errorf("%w: restricted data sets cannot use CDN", ErrInvalidArgument)
+		return nil, "", fmt.Errorf("%w: restricted data sets cannot use CDN", ErrInvalidArgument)
 	}
 	out := cloneStringMap(metadata)
 	if (withCDN || restricted) && out == nil {
@@ -71,9 +73,9 @@ func normalizedDataSetMetadata(metadata map[string]string, withCDN bool, mode Re
 		out[readMetadataKey] = string(ReadRestricted)
 	}
 	if len(out) > maxDataSetMetadataKeys {
-		return nil, fmt.Errorf("%w: too many data set metadata keys", ErrInvalidArgument)
+		return nil, "", fmt.Errorf("%w: too many data set metadata keys", ErrInvalidArgument)
 	}
-	return out, nil
+	return out, mode, nil
 }
 
 // DataSetSnapshotReader returns the record and metadata from one chain state.
@@ -109,10 +111,11 @@ func (c *ProviderContext) bindSnapshot(ref DataSetRef, metadata map[string]strin
 	if c.core.readExplicit && c.core.readMode != mode {
 		return nil, fmt.Errorf("%w: read mode does not match data set %s", ErrInvalidArgument, ref.dataSetID)
 	}
-	if _, cdn := metadata[cdnMetadataKey]; mode == ReadRestricted && (cdn || c.core.withCDN) {
+	if _, cdn := metadata[cdnMetadataKey]; mode == ReadRestricted && (cdn || c.core.withCDN && !c.core.cdnInherited) {
 		return nil, fmt.Errorf("%w: restricted data sets cannot use CDN", ErrInvalidArgument)
 	}
 	core := *c.core
+	core.withCDN = mode == ReadPublic && core.withCDN
 	core.readMode = mode
 	core.dataSetMetadata = cloneStringMap(metadata)
 	target.core = &core
@@ -134,12 +137,15 @@ func (c *DataSetContext) resolveReadMode(ctx context.Context) (*DataSetContext, 
 	return c.bindReadMode(info, md)
 }
 
-func (c *DataSetContext) bindReadMode(info *warmstorage.DataSetInfo, md map[string]string) (*DataSetContext, error) {
-	payer := c.core.payer
+func (ref DataSetRef) validateIdentity(info *warmstorage.DataSetInfo, payer common.Address) error {
 	if payer == (common.Address{}) {
 		payer = info.Payer
 	}
-	if err := validateDataSetIdentity(info, payer, c.ref.providerID, &c.ref.clientDataSetID); err != nil {
+	return validateDataSetIdentity(info, payer, ref.providerID, &ref.clientDataSetID)
+}
+
+func (c *DataSetContext) bindReadMode(info *warmstorage.DataSetInfo, md map[string]string) (*DataSetContext, error) {
+	if err := c.ref.validateIdentity(info, c.core.payer); err != nil {
 		return nil, err
 	}
 	return (&ProviderContext{core: c.core}).bindSnapshot(c.ref, md)
@@ -167,29 +173,33 @@ func (c *DataSetContext) checkUploadSupport(ctx context.Context) error {
 	return c.core.checkUploadSupport(ctx)
 }
 
-func resolveUploadTargets(ctx context.Context, op string, targets []StorageContext, want ReadMode) error {
+func resolveTargetModes(ctx context.Context, op string, targets []StorageContext, want ReadMode) (ReadMode, error) {
 	for i, target := range targets {
 		resolved, err := resolveTarget(ctx, target)
 		if err != nil {
-			return fmt.Errorf("%s: target %d: %w", op, i, err)
+			return "", fmt.Errorf("%s: target %d: %w", op, i, err)
+		}
+		mode, err := readModeFromMetadata(resolved.DataSetMetadata())
+		if err != nil {
+			return "", fmt.Errorf("%s: target %d: %w", op, i, err)
 		}
 		if want == "" {
-			want, err = readModeFromMetadata(resolved.DataSetMetadata())
-			if err != nil {
-				return err
-			}
+			want = mode
 		}
-		if err := validateTargetReadMode(op, resolved, want); err != nil {
-			return err
+		if err := validateReadMode(op, mode, want, resolved.CDNEnabled()); err != nil {
+			return "", err
 		}
 		targets[i] = resolved
 	}
-	if want == ReadRestricted {
-		for i, target := range targets {
-			if err := target.checkUploadSupport(ctx); err != nil {
-				return fmt.Errorf("%s: target %d: %w", op, i, err)
-			}
-		}
+	return want, nil
+}
+
+func validatePullAuthorization(mode ReadMode, copies int, authorize AuthorizeFunc) error {
+	if mode == ReadRestricted && copies > 1 && authorize == nil {
+		return fmt.Errorf("%w: restricted copies need PullAuthorization", ErrAuthorization)
+	}
+	if mode != ReadRestricted && authorize != nil {
+		return fmt.Errorf("%w: public upload cannot use PullAuthorization", ErrAuthorization)
 	}
 	return nil
 }

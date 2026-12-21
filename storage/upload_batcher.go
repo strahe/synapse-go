@@ -596,7 +596,7 @@ func (b *UploadBatcher) checkSharedUpload(ctx context.Context, target StorageCon
 		}
 		return nil
 	}
-	err = checkUploadDataSet(ctx, target.dataSetReader(), ref.dataSetID)
+	err = checkUploadDataSet(ctx, target.dataSetReader(), b.identity.Payer, *ref)
 	if err == nil {
 		_, err = resolveSharedTarget(ctx, unbound, *ref)
 	}
@@ -1520,7 +1520,7 @@ func (b *UploadBatcher) authorizePull(ctx context.Context, target StorageContext
 			}
 			return target, extraData, nil
 		}
-		if err := checkUploadDataSet(ctx, plan.target.dataSetReader(), plan.ref.dataSetID); err != nil {
+		if err := checkUploadDataSet(ctx, plan.target.dataSetReader(), b.identity.Payer, *plan.ref); err != nil {
 			if b.forgetTerminatedSharedDataSet(plan.state, *plan.ref, err) {
 				continue
 			}

@@ -142,7 +142,9 @@ reader, err := client.Storage().Download(ctx, result.PieceCID, &storage.Download
 New data sets default to public access. For restricted uploads, set
 `ReadMode: storage.ReadRestricted` and disable CDN. The SDK checks for
 Curio 1.29.5 or later on each restricted upload target. When opening an
-existing data set, it reads the access policy from the chain.
+existing data set, it reads the access policy from the chain. Opening a
+restricted data set ignores the client's CDN default. Explicitly enabling
+CDN for it returns an error.
 
 Prepare the encrypted CAR before uploading it. With go-keysmith, use the
 group key's `DataSetMetadata()` and set `metadata["foc/enc"] = "1"` for

@@ -16,6 +16,7 @@ import (
 	"github.com/strahe/synapse-go/internal/idconv"
 	"github.com/strahe/synapse-go/internal/ifaceutil"
 	"github.com/strahe/synapse-go/internal/safehttp"
+	"github.com/strahe/synapse-go/internal/uploadcheck"
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/signer"
 	"github.com/strahe/synapse-go/types"
@@ -182,7 +183,7 @@ type Options struct {
 
 	// DefaultWithCDN is the Client-level CDN default applied when an
 	// UploadOptions.WithCDN or context-selection WithCDN field is nil.
-	// Ignored when the per-operation field is non-nil.
+	// Ignored for existing restricted data sets or an explicit override.
 	DefaultWithCDN bool
 
 	// MaxSecondaryAttempts caps the number of provider candidates tried for
@@ -436,13 +437,17 @@ func (s *Service) Upload(ctx context.Context, r io.Reader, opts *UploadOptions) 
 		opts = s.withSourceMetadata(opts)
 	}
 	opts = s.resolveWithCDN(opts)
-	opts.DataSetMetadata, err = normalizedDataSetMetadata(opts.DataSetMetadata, *opts.WithCDN, opts.ReadMode)
+	opts.DataSetMetadata, opts.ReadMode, err = normalizedDataSetMetadata(opts.DataSetMetadata, *opts.WithCDN, opts.ReadMode)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
-	opts.ReadMode, err = readModeFromMetadata(opts.DataSetMetadata)
-	if err != nil {
+	if err := validatePullAuthorization(opts.ReadMode, opts.Copies, opts.PullAuthorization); err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	if opts.ReadMode == ReadRestricted {
+		var finish func()
+		ctx, finish = uploadcheck.Begin(ctx)
+		defer finish()
 	}
 	contexts, err := s.resolver.ResolveUploadContexts(ctx, selectUploadContextsOptionsFromUpload(opts))
 	if err != nil {
@@ -458,7 +463,7 @@ func (s *Service) Upload(ctx context.Context, r io.Reader, opts *UploadOptions) 
 		return nil, err
 	}
 	contexts = append([]StorageContext(nil), contexts...)
-	if err := resolveUploadTargets(ctx, op, contexts, opts.ReadMode); err != nil {
+	if _, err := resolveTargetModes(ctx, op, contexts, opts.ReadMode); err != nil {
 		return nil, uploadBatchContextError(ctx, err)
 	}
 	if err := s.validateUploadContextsWritable(ctx, contexts); err != nil {
@@ -472,6 +477,7 @@ func (s *Service) Upload(ctx context.Context, r io.Reader, opts *UploadOptions) 
 
 // UploadToContexts uploads to the exact contexts supplied by the caller. The
 // first context is primary; later contexts receive provider-to-provider pulls.
+// Multiple restricted targets require opts.PullAuthorization. Otherwise
 // opts may be nil. When batching is configured, cancellation follows the
 // ownership-transfer contract documented by [Service.Upload].
 func (s *Service) UploadToContexts(ctx context.Context, r io.Reader, contexts []StorageContext, opts *UploadToContextsOptions) (*UploadResult, error) {
@@ -493,8 +499,21 @@ func (s *Service) UploadToContexts(ctx context.Context, r io.Reader, contexts []
 	if err := s.validateStorageContexts(op, contexts); err != nil {
 		return nil, err
 	}
-	if err := resolveUploadTargets(ctx, op, contexts, ""); err != nil {
+	mode, err := resolveTargetModes(ctx, op, contexts, "")
+	if err != nil {
 		return nil, uploadBatchContextError(ctx, err)
+	}
+	var authorize AuthorizeFunc
+	if opts != nil {
+		authorize = opts.PullAuthorization
+	}
+	if err := validatePullAuthorization(mode, len(contexts), authorize); err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	if mode == ReadRestricted {
+		var finish func()
+		ctx, finish = uploadcheck.Begin(ctx)
+		defer finish()
 	}
 	if err := s.validateUploadContextsWritable(ctx, contexts); err != nil {
 		return nil, fmt.Errorf("%s: %w", op, uploadBatchContextError(ctx, err))
@@ -506,7 +525,10 @@ func (s *Service) UploadToContexts(ctx context.Context, r io.Reader, contexts []
 }
 
 func (s *Service) validateUploadContextsWritable(ctx context.Context, contexts []StorageContext) error {
-	for _, target := range contexts {
+	for i, target := range contexts {
+		if err := target.checkUploadSupport(ctx); err != nil {
+			return fmt.Errorf("target %d: %w", i, err)
+		}
 		ref, bound := target.DataSetRef()
 		if !bound {
 			if s.uploadBatcher != nil {
@@ -517,20 +539,21 @@ func (s *Service) validateUploadContextsWritable(ctx context.Context, contexts [
 			continue
 		}
 		reader := target.dataSetReader()
-		if err := checkUploadDataSet(ctx, reader, ref.dataSetID); err != nil {
+		if err := checkUploadDataSet(ctx, reader, s.payerAddr, ref); err != nil {
 			return err
 		}
 		if s.dsReader == nil || (reflect.ValueOf(reader).Comparable() && s.dsReader == reader) {
 			continue
 		}
-		if err := checkUploadDataSet(ctx, s.dsReader, ref.dataSetID); err != nil {
+		if err := checkUploadDataSet(ctx, s.dsReader, s.payerAddr, ref); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func checkUploadDataSet(ctx context.Context, reader FWSSDataSetReader, id types.BigInt) error {
+func checkUploadDataSet(ctx context.Context, reader FWSSDataSetReader, payer common.Address, ref DataSetRef) error {
+	id := ref.dataSetID
 	if reader == nil {
 		return fmt.Errorf("%w: no FWSSDataSetReader for data set %s", ErrUninitialized, id)
 	}
@@ -540,6 +563,11 @@ func checkUploadDataSet(ctx context.Context, reader FWSSDataSetReader, id types.
 			err = ctx.Err()
 		}
 		return fmt.Errorf("validate data set %s: %w", id, err)
+	}
+	if info != nil {
+		if err := ref.validateIdentity(info, payer); err != nil {
+			return fmt.Errorf("validate data set %s: %w", id, err)
+		}
 	}
 	return validateUploadRecord(id, info)
 }

@@ -24,7 +24,9 @@ type NewProviderContextOptions struct {
 // context. ProviderID, when set, asserts the data set's provider.
 type NewDataSetContextOptions struct {
 	ProviderID *types.BigInt
-	WithCDN    *bool
+	// WithCDN defaults to the client preference for public data sets.
+	// Restricted data sets disable CDN and reject an explicit true.
+	WithCDN *bool
 }
 
 // SelectProviderContextOptions configures selection of one healthy provider.
@@ -85,7 +87,20 @@ func (s *Service) NewProviderContext(ctx context.Context, providerID types.BigIn
 	if err := validateTargetReadMode(op, storageCtx, resolved.ReadMode); err != nil {
 		return nil, err
 	}
-	return storageCtx, nil
+	return storageCtx.withCDNPreference(opts.WithCDN, opts.DataSetMetadata), nil
+}
+
+// Preserve whether CDN was requested when this provider is later bound
+// to an existing data set with its own access policy.
+func (c *ProviderContext) withCDNPreference(preference *bool, metadata map[string]string) *ProviderContext {
+	_, marked := metadata[cdnMetadataKey]
+	inherited := c.core.withCDN && preference == nil && !marked
+	if c.core.cdnInherited == inherited {
+		return c
+	}
+	core := *c.core
+	core.cdnInherited = inherited
+	return &ProviderContext{core: &core}
 }
 
 // NewDataSetContext opens an existing data set owned by the Service payer.
@@ -93,7 +108,6 @@ func (s *Service) NewProviderContext(ctx context.Context, providerID types.BigIn
 func (s *Service) NewDataSetContext(ctx context.Context, dataSetID types.BigInt, opts NewDataSetContextOptions) (*DataSetContext, error) {
 	const op = "storage.Service.NewDataSetContext"
 	dataSetID = copyBigInt(dataSetID)
-	opts = cloneNewDataSetContextOptions(opts)
 	if err := s.checkInit(); err != nil {
 		return nil, err
 	}
@@ -106,16 +120,30 @@ func (s *Service) NewDataSetContext(ctx context.Context, dataSetID types.BigInt,
 	if s.contextResolver == nil {
 		return nil, fmt.Errorf("%s: %w: context resolver not configured", op, ErrUninitialized)
 	}
-	resolved := opts
-	resolved.WithCDN = boolPtr(resolveBoolDefault(resolved.WithCDN, s.defaultWithCDN))
-	storageCtx, err := s.contextResolver.ResolveDataSetContext(ctx, copyBigInt(dataSetID), resolved)
+	withCDN := resolveBoolDefault(opts.WithCDN, s.defaultWithCDN)
+	storageCtx, err := s.contextResolver.ResolveDataSetContext(ctx, copyBigInt(dataSetID), cloneNewDataSetContextOptions(opts))
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
-	if err := s.validateDataSetContext(op, storageCtx, dataSetID, resolved.ProviderID); err != nil {
+	if err := s.validateDataSetContext(op, storageCtx, dataSetID, opts.ProviderID); err != nil {
 		return nil, err
 	}
-	return storageCtx.resolveReadMode(ctx)
+	target, err := storageCtx.resolveReadMode(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if target.core.readMode == ReadRestricted {
+		if opts.WithCDN != nil && withCDN {
+			return nil, fmt.Errorf("%s: %w: restricted data sets cannot use CDN", op, ErrInvalidArgument)
+		}
+		return target, nil
+	}
+	if target.core.withCDN != withCDN {
+		core := *target.core
+		core.withCDN = withCDN
+		target = &DataSetContext{core: &core, ref: target.ref}
+	}
+	return target, nil
 }
 
 // SelectProviderContext selects one approved, active, healthy provider without
@@ -145,7 +173,7 @@ func (s *Service) SelectProviderContext(ctx context.Context, opts SelectProvider
 	if err := validateTargetReadMode(op, storageCtx, resolved.ReadMode); err != nil {
 		return nil, err
 	}
-	return storageCtx, nil
+	return storageCtx.withCDNPreference(opts.WithCDN, opts.DataSetMetadata), nil
 }
 
 // SelectUploadContexts selects targets for Prepare and UploadToContexts. A
@@ -182,6 +210,9 @@ func (s *Service) SelectUploadContexts(ctx context.Context, opts SelectUploadCon
 		if err := validateTargetReadMode(op, resolvedTarget, resolved.ReadMode); err != nil {
 			return nil, err
 		}
+		if provider, ok := resolvedTarget.(*ProviderContext); ok {
+			resolvedTarget = provider.withCDNPreference(opts.WithCDN, opts.DataSetMetadata)
+		}
 		result.Contexts[i] = resolvedTarget
 	}
 	if selectErr != nil {
@@ -195,10 +226,14 @@ func validateTargetReadMode(op string, target StorageContext, want ReadMode) err
 	if err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
+	return validateReadMode(op, got, want, target.CDNEnabled())
+}
+
+func validateReadMode(op string, got, want ReadMode, withCDN bool) error {
 	if want == "" {
 		want = ReadPublic
 	}
-	if got != want || (got == ReadRestricted && target.CDNEnabled()) {
+	if got != want || (got == ReadRestricted && withCDN) {
 		return fmt.Errorf("%s: %w: target does not match requested read mode", op, ErrInvalidArgument)
 	}
 	return nil
@@ -210,12 +245,12 @@ func (s *Service) resolveNewProviderContextOptions(opts NewProviderContextOption
 	if s.source != "" {
 		metadata = s.withSourceMetadata(&UploadOptions{DataSetMetadata: metadata}).DataSetMetadata
 	}
-	metadata, err := normalizedDataSetMetadata(metadata, withCDN, opts.ReadMode)
+	metadata, mode, err := normalizedDataSetMetadata(metadata, withCDN, opts.ReadMode)
 	if err != nil {
 		return NewProviderContextOptions{}, err
 	}
 	if _, ok := metadata[readMetadataKey]; ok {
-		opts.ReadMode, _ = readModeFromMetadata(metadata)
+		opts.ReadMode = mode
 	}
 	return NewProviderContextOptions{
 		DataSetMetadata: metadata,

@@ -117,6 +117,8 @@ func TestManagerUpload_SafetyNetRejectsEndedDataSetBeforeStore(t *testing.T) {
 	reader := &fakeFWSSDataSetReader{
 		info: &warmstorage.DataSetInfo{
 			DataSetID:   dataSetID,
+			Payer:       testPayer(),
+			ProviderID:  ctxWithEndedDataSet.ProviderID(),
 			PDPEndEpoch: 1234,
 		},
 	}
@@ -206,6 +208,8 @@ func TestManagerUpload_SafetyNetRejectsEndedReplacementBeforePull(t *testing.T) 
 	reader := &fakeFWSSDataSetReader{
 		info: &warmstorage.DataSetInfo{
 			DataSetID:   dataSetID,
+			Payer:       testPayer(),
+			ProviderID:  replacement.ProviderID(),
 			PDPEndEpoch: 1234,
 		},
 	}
@@ -1212,9 +1216,8 @@ func TestManagerUpload_ReplacementKeepsImmutableClientDataSetID(t *testing.T) {
 		t.Fatalf("NewContext: %v", err)
 	}
 
-	reader := &fakeFWSSDataSetReader{
-		info: &warmstorage.DataSetInfo{DataSetID: dsID, ClientDataSetID: clientDataSetID, StorageTermsID: new(common.Hash)},
-	}
+	reader := &fakeFWSSDataSetReader{info: activePrepareDataSetInfo(dsID)}
+	reader.info.ClientDataSetID = clientDataSetID
 	resolver := &fakeResolver{
 		contexts:     []StorageContext{primary, failedSecondary},
 		replacements: []StorageContext{replacement},
@@ -1373,12 +1376,19 @@ type fakeUploadContext struct {
 	commitRequestFn func(context.Context, commitRequest) (*CommitSubmission, error)
 	waitCommitFn    func(context.Context, CommitSubmission) (*CommitResult, error)
 	findDataSetFn   func(context.Context, types.BigInt) (DataSetRef, bool, error)
+	sharedDataSet   func() DataSetRef
 	identity        *ContextIdentity
 }
 
 func (c *fakeUploadContext) checkUploadSupport(context.Context) error { return nil }
 
-func (c *fakeUploadContext) dataSetReader() FWSSDataSetReader { return defaultTermsReader{} }
+func (c *fakeUploadContext) dataSetReader() FWSSDataSetReader {
+	ref, bound := c.DataSetRef()
+	if !bound && c.sharedDataSet != nil {
+		ref = c.sharedDataSet()
+	}
+	return defaultTermsReader{ref: ref}
+}
 
 func (c *fakeUploadContext) ProviderID() types.BigInt        { return c.id }
 func (c *fakeUploadContext) legacyPieceStorageLimit() uint64 { return c.legacyLimit }

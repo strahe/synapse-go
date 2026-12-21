@@ -25,19 +25,17 @@
 // custom client's timeout to control and streaming requests;
 // WithStreamingHTTPClient overrides only streaming requests. Piece downloads
 // and streaming uploads do not go through the automatic retry loop.
-// Non-success PDP HTTP responses surface *HTTPError. Use
+// A missing piece on download returns [ErrPieceNotFound]. For [HTTPError], use
 // errors.AsType[*pdp.HTTPError] to inspect status code, response body, and
 // Retry-After. Authorized requests omit response text from HTTP errors.
 // Legacy providers reporting a full deletion queue additionally match
 // ErrTooManyPiecesQueued; the wrapped *HTTPError remains available.
 //
 // POST and DELETE requests are executed exactly once unless an endpoint
-// documents server-side idempotency. The PullPieces POST is retried for
-// transient failures because the provider de-duplicates by request body
-// and returns the existing pull status for repeated calls. A full provider
-// pull queue (HTTP 429) is not retried: PullPieces returns an error matching
-// ErrPullQueueFull, and WaitForPullComplete waits for the provider's
-// Retry-After before sending the request again. [Client.AddPieces] and
+// documents server-side idempotency. [Client.PullPieces] retries transient
+// failures but returns an error matching [ErrPullQueueFull] for a full queue.
+// [Client.WaitForPullComplete] waits before retrying unless
+// [PullRequest.FailOnQueueFull] is set. [Client.AddPieces] and
 // [Client.CreateDataSetAndAddPieces] never follow redirects, even when the
 // HTTP client supplied through [WithHTTPClient] allows them.
 //

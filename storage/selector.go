@@ -37,8 +37,9 @@ const resolveConcurrency = 10
 
 type autoSelectCandidate struct {
 	resolvedUploadContext
-	probed   bool
-	probeErr error
+	probed         bool
+	probeErr       error
+	retrySelection bool
 }
 
 type providerProbeState uint8
@@ -47,6 +48,7 @@ const (
 	providerProbePending providerProbeState = iota
 	providerProbeHealthy
 	providerProbeUnhealthy
+	providerProbeRetry
 )
 
 type providerProbeResult struct {
@@ -60,16 +62,22 @@ func (c *autoSelectCandidate) probe(ctx context.Context, r *ServiceResolver) err
 	if c.probed {
 		return c.probeErr
 	}
-	err := r.providerPing(ctx, c.Provider.ServiceURL)
+	pingCtx, cancelPing := context.WithTimeout(ctx, providerPingTimeout)
+	err := r.providerPing(pingCtx, c.Provider.ServiceURL)
+	cancelPing()
+	var retrySelection bool
 	if err == nil && c.checkedContext != nil && c.DataSet != nil {
 		err = r.confirmSelection(ctx, c.resolvedUploadContext)
+		retrySelection = txutil.IsRetryableRPCError(err)
 	}
 	if err == nil && c.checkedContext != nil {
-		err = c.checkedContext.core.client.CheckRestrictedSupport(ctx)
+		versionCtx, cancelVersion := context.WithTimeout(ctx, providerPingTimeout)
+		err = c.checkedContext.core.client.CheckRestrictedSupport(versionCtx)
+		cancelVersion()
 	}
 	// Discard a speculative result canceled by the primary selection.
-	if !errors.Is(ctx.Err(), context.Canceled) {
-		c.probed, c.probeErr = true, err
+	if ctx.Err() == nil {
+		c.probed, c.probeErr, c.retrySelection = true, err, retrySelection
 	}
 	return err
 }
@@ -272,7 +280,7 @@ func (r *ServiceResolver) ResolveProviderContext(ctx context.Context, providerID
 	const op = "storage.ServiceResolver.ResolveProviderContext"
 	providerID = copyBigInt(providerID)
 	withCDN := resolveBoolDefault(opts.WithCDN, false)
-	metadata, err := normalizedDataSetMetadata(opts.DataSetMetadata, withCDN, opts.ReadMode)
+	metadata, _, err := normalizedDataSetMetadata(opts.DataSetMetadata, withCDN, opts.ReadMode)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
@@ -536,7 +544,7 @@ func (r *ServiceResolver) autoSelect(ctx context.Context, opts SelectUploadConte
 	if count <= 0 {
 		return nil, fmt.Errorf("storage.ServiceResolver.SelectUploadContexts: %w: Copies must be greater than zero", ErrInvalidArgument)
 	}
-	requestedMetadata, err := normalizedDataSetMetadata(opts.DataSetMetadata, resolveBoolDefault(opts.WithCDN, false), opts.ReadMode)
+	requestedMetadata, mode, err := normalizedDataSetMetadata(opts.DataSetMetadata, resolveBoolDefault(opts.WithCDN, false), opts.ReadMode)
 	if err != nil {
 		return nil, err
 	}
@@ -648,7 +656,6 @@ func (r *ServiceResolver) autoSelect(ctx context.Context, opts SelectUploadConte
 		}
 	}
 	candidates := slices.Concat(withDataSet, withLegacyDataSet, withoutDataSet)
-	mode, _ := readModeFromMetadata(requestedMetadata)
 	if !requireEndorsedPrimary {
 		return r.selectHealthyCandidates(ctx, candidates, count, ErrNoHealthyProviders, mode)
 	}
@@ -721,7 +728,7 @@ func (r *ServiceResolver) selectHealthyCandidates(
 			index := nextIndex
 			nextIndex++
 			inFlight++
-			pingCtx, cancel := context.WithTimeout(probeCtx, providerPingTimeout)
+			candidateCtx, cancel := context.WithCancel(probeCtx)
 			probeCancels[index] = cancel
 			candidate := candidates[index]
 			if mode == ReadRestricted && candidate.checkedContext == nil && !candidate.probed {
@@ -733,7 +740,7 @@ func (r *ServiceResolver) selectHealthyCandidates(
 				candidate.probed = candidate.probeErr != nil
 			}
 			go func() {
-				err := candidate.probe(pingCtx, r)
+				err := candidate.probe(candidateCtx, r)
 				cancel()
 				results <- providerProbeResult{index: index, err: err}
 			}()
@@ -761,6 +768,9 @@ func (r *ServiceResolver) selectHealthyCandidates(
 					states[result.index] = providerProbeHealthy
 				} else {
 					states[result.index] = providerProbeUnhealthy
+					if candidates[result.index].retrySelection {
+						states[result.index] = providerProbeRetry
+					}
 					probeErrors[result.index] = fmt.Errorf(
 						"provider %s (%s): %w",
 						candidates[result.index].Provider.ID.String(),
@@ -770,8 +780,7 @@ func (r *ServiceResolver) selectHealthyCandidates(
 				}
 				frontier, ready := providerSelectionProgress(states, count)
 				if frontier >= 0 && frontier+1 < probeLimit {
-					// Later candidates cannot enter the stable ranking once this
-					// prefix already contains the requested healthy copies.
+					// This prefix either supplies enough targets or forces a retry.
 					probeLimit = frontier + 1
 					cancelProbesFrom(probeLimit)
 				}
@@ -797,6 +806,8 @@ func (r *ServiceResolver) selectHealthyCandidates(
 			if len(selected) == count {
 				return selected, nil
 			}
+		case providerProbeRetry:
+			return nil, probeErrors[i]
 		case providerProbeUnhealthy:
 			failedProviderIDs = append(failedProviderIDs, candidates[i].Provider.ID)
 		}
@@ -823,15 +834,18 @@ func (r *ServiceResolver) selectHealthyCandidates(
 
 func providerSelectionProgress(states []providerProbeState, count int) (frontier int, ready bool) {
 	healthy := 0
-	pending := false
+	pending := 0
 	for i, state := range states {
+		if state == providerProbeRetry {
+			return i, healthy+pending < count
+		}
 		if state == providerProbePending {
-			pending = true
+			pending++
 		}
 		if state == providerProbeHealthy {
 			healthy++
 			if healthy == count {
-				return i, !pending
+				return i, pending == 0
 			}
 		}
 	}

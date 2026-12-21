@@ -58,10 +58,9 @@ type PullRequest struct {
 	DataSetID *types.BigInt
 	// Pieces are the pieces to pull with their source URLs.
 	Pieces []PullPieceInput
-	// Authorization supplies one header for all restricted pieces in the
-	// request. Leave nil for public sources. The provider must support
-	// restricted uploads; the destination's read mode comes from its data
-	// set or the signed create authorization.
+	// Authorization supplies one header covering all restricted sources.
+	// Leave nil for public sources. The destination's read mode comes
+	// from its data set or the signed create authorization.
 	Authorization AuthorizeFunc
 	// FailOnQueueFull makes WaitForPullComplete return ErrPullQueueFull
 	// immediately instead of waiting for the provider's retry delay.
@@ -96,15 +95,15 @@ type pullPieceWireItem struct {
 // PullPieces calls POST /pdp/piece/pull to request that this SP pull the
 // given pieces from the source URLs.
 //
-// The endpoint is idempotent: calling again with the same extraData returns
-// the status of the existing pull request rather than creating a duplicate.
-// This makes it safe to poll for status using repeated calls. Transient
-// failures are retried. When the provider's pull queue is full, the error
-// matches ErrPullQueueFull and is returned without retrying; send the same
-// request again after the wrapped *HTTPError's RetryAfter. Requests exceeding
-// MaxPullPieces or MaxAddPiecesMessageSize are rejected before submission. Existing
-// legacy data sets also have a MaxLegacyAddPiecesBatchSize count limit when
-// WithLegacyPieceStorageIDLimit configures their deployment's cutoff.
+// Repeating an accepted request with the same ExtraData returns its status.
+// A new header cannot replace the grant stored for an accepted pull.
+// Transient failures are retried. When the provider's pull queue is full,
+// the error matches ErrPullQueueFull and is returned without retrying.
+// Send the same request again after the wrapped *HTTPError's RetryAfter.
+//
+// Requests exceeding MaxPullPieces or MaxAddPiecesMessageSize are rejected
+// before submission. Legacy data sets also have a MaxLegacyAddPiecesBatchSize
+// count limit when WithLegacyPieceStorageIDLimit configures their cutoff.
 //
 // Invalid or unrequested entries cause [ErrInvalidStatus] with a nil result.
 // If the entries are valid but a terminal response omits a requested piece,
@@ -294,8 +293,9 @@ func (c *Client) postPull(ctx context.Context, pull *pullOperation) (*PullResult
 		}
 		return req, nil
 	}, func(req *http.Request) (*http.Response, []byte, error) {
-		resp, body, err := c.doWithClient(client, req, http.StatusOK, http.StatusCreated, http.StatusAccepted)
-		if resp != nil && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusAccepted) {
+		accepted := []int{http.StatusOK, http.StatusCreated, http.StatusAccepted}
+		resp, body, err := c.doWithClient(client, req, accepted...)
+		if resp != nil && slices.Contains(accepted, resp.StatusCode) {
 			pull.accepted = req.Header.Get("Authorization")
 		}
 		if err != nil && resp != nil && resp.StatusCode == http.StatusTooManyRequests {

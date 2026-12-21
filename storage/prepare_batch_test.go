@@ -11,7 +11,6 @@ import (
 
 	"github.com/strahe/synapse-go/costs"
 	"github.com/strahe/synapse-go/types"
-	"github.com/strahe/synapse-go/warmstorage"
 )
 
 func TestPrepareSharedTargetStates(t *testing.T) {
@@ -227,7 +226,7 @@ func TestPrepareRechecksSharedTargetAfterFailure(t *testing.T) {
 
 func TestSharedUploadChecksTermsBeforeStore(t *testing.T) {
 	svc, b, _, _, ref := prepareSharedFixture(t)
-	reader := &fakeFWSSDataSetReader{info: &warmstorage.DataSetInfo{DataSetID: ref.DataSetID()}}
+	reader := &fakeFWSSDataSetReader{info: matchingRecoveryDataSetInfo(testProvider(), ref.DataSetID(), ref.ClientDataSetID())}
 	target := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithUploadBatcher(b), WithFWSSDataSetReader(reader))
 	key, _, err := uploadBatchTargetKey(target)
 	if err != nil {

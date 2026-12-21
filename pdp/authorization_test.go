@@ -12,7 +12,6 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -40,7 +39,7 @@ func TestUploadRestrictedBeforeReading(t *testing.T) {
 	c, _ := restrictedServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/version" {
 			version := "1.29.5+mainnet"
-			if probes.Add(1) == 1 {
+			if probes.Add(1) != 2 {
 				version = "1.29.4"
 			}
 			_, _ = io.WriteString(w, version)
@@ -54,22 +53,16 @@ func TestUploadRestrictedBeforeReading(t *testing.T) {
 			t.Fatalf("read mode %q: err=%v, left=%d, uuid=%q", mode, err, data.Len(), upload.uuid)
 		}
 	}
-	// Concurrent preflight calls and the upload use a single successful probe.
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Go(func() {
-			if err := c.CheckRestrictedSupport(t.Context()); err != nil {
-				t.Error(err)
-			}
-		})
-	}
-	wg.Wait()
 	got, err := c.UploadPieceStreaming(t.Context(), data, UploadPieceStreamingOptions{ReadMode: ReadRestricted})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if probes.Load() != 2 || upload.finalizeRead != ReadRestricted || upload.finalizePieceCID != got.PieceCID.String() {
 		t.Fatalf("probes=%d mode=%q piece=%q", probes.Load(), upload.finalizeRead, upload.finalizePieceCID)
+	}
+	data.Reset([]byte{1})
+	if _, err := c.UploadPieceStreaming(t.Context(), data, UploadPieceStreamingOptions{ReadMode: ReadRestricted}); !errors.Is(err, ErrRestrictedUnsupported) || data.Len() != 1 {
+		t.Fatalf("upload after downgrade: err=%v, unread=%d", err, data.Len())
 	}
 }
 
