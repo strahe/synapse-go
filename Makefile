@@ -111,3 +111,13 @@ check: build vet lint test
 clean:
 	rm -f coverage.out coverage.html coverage.public.out coverage.public.html
 	go clean ./...
+
+.PHONY: test-interop test-integration-restricted
+
+# Restricted storage over local TLS with go-keysmith and go-fee.
+test-interop:
+	cd interop && GOWORK=off go test -race -mod=readonly -count=1 ./...
+
+# Opt in with INTEGRATION_RESTRICTED=1 and a funded Calibration test wallet.
+test-integration-restricted:
+	cd interop && GOWORK=off go test -mod=readonly -tags=integration -run '^TestIntegrationRestrictedCopies$$' -p 1 -count=1 -v -timeout 40m .

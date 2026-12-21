@@ -78,9 +78,12 @@ Local test commands (integration targets use Calibration):
 
 ```bash
 make test                      # seconds; normal development loop
+make test-interop              # local restricted transfers with go-keysmith and go-fee
 make test-integration-readonly # 30-60s; read-only Calibration checks
 make test-integration-fast     # 5-10m; upload/download smoke with cleanup
 make test-integration-cross    # all cross-package integration tests; 90m timeout
+make test-integration-one-byte # public one-byte round trip
+INTEGRATION_RESTRICTED=1 make test-integration-restricted # two restricted copies
 make test-integration          # ~30m; final validation before merge
 ```
 

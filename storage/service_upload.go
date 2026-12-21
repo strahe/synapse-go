@@ -55,6 +55,16 @@ func (s *Service) uploadWithContexts(ctx context.Context, op string, r io.Reader
 		}
 	}
 	primary := contexts[0]
+	mode, err := readModeFromMetadata(primary.DataSetMetadata())
+	if err != nil {
+		return nil, err
+	}
+	if mode == ReadRestricted && requestedCopies > 1 && (opts == nil || opts.PullAuthorization == nil) {
+		return nil, fmt.Errorf("%s: %w: restricted copies need PullAuthorization", op, ErrAuthorization)
+	}
+	if mode != ReadRestricted && opts != nil && opts.PullAuthorization != nil {
+		return nil, fmt.Errorf("%s: %w: public upload cannot use PullAuthorization", op, ErrAuthorization)
+	}
 	var transfer *uploadBatchTransfer
 	if s.uploadBatcher != nil {
 		var err error
@@ -239,7 +249,11 @@ func (p *uploadPipeline) pullAttempt(index int) bool {
 		p.recordPullFailure(slot, target.ProviderID(), CopyStagePull, err)
 		return false
 	}
+	var authorize AuthorizeFunc
 	var onProgress func(cid.Cid, PullStatus)
+	if p.opts != nil {
+		authorize = p.opts.PullAuthorization
+	}
 	if p.opts != nil && p.opts.OnPullProgress != nil {
 		onProgress = func(pieceCID cid.Cid, status PullStatus) {
 			p.opts.OnPullProgress(target.ProviderID(), pieceCID, status)
@@ -249,7 +263,7 @@ func (p *uploadPipeline) pullAttempt(index int) bool {
 	// queue than waiting for this one.
 	result, err := pullTarget.pull(p.ctx, PullRequest{
 		Pieces: []cid.Cid{p.storeResult.PieceCID}, From: p.copies[0].target.PieceURL,
-		ExtraData: extraData, OnProgress: onProgress,
+		ExtraData: extraData, OnProgress: onProgress, PullAuthorization: authorize,
 	}, p.allowReplacement)
 	if err == nil {
 		switch {
@@ -264,7 +278,8 @@ func (p *uploadPipeline) pullAttempt(index int) bool {
 			p.opts.OnCopyFailed(target.ProviderID(), p.storeResult.PieceCID, err)
 		}
 		p.recordPullFailure(slot, target.ProviderID(), CopyStagePull, err)
-		return false
+		// A local refusal must not turn into a request to another provider.
+		return errors.Is(err, ErrAuthorization)
 	}
 	if p.ctx.Err() == nil && p.opts != nil && p.opts.OnCopyComplete != nil {
 		p.opts.OnCopyComplete(target.ProviderID(), p.storeResult.PieceCID)

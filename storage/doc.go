@@ -11,8 +11,8 @@
 //
 // Both types expose provider-scoped operations such as Store and Download.
 // Restricted downloads require an authorization for the selected provider.
-// Data-set inspection, single or
-// batch deletion, and termination methods are available only on DataSetContext,
+// Data-set inspection, single or batch deletion, and termination methods
+// are available only on DataSetContext,
 // while standalone data-set creation and recovery are available only on
 // ProviderContext.
 //
@@ -52,6 +52,19 @@
 // [ProviderContext.ForDataSet] is offline. Before a transfer, a manually bound
 // context requires a [DataSetSnapshotReader] supplied via [WithFWSSDataSetReader].
 // Missing or inconsistent records fail before transferring data.
+//
+// Restricted writes require HTTPS and Curio 1.29.5 or later. All copies
+// must use the same mode. For multiple restricted copies, supply
+// PullAuthorization on [UploadOptions] or [UploadToContextsOptions]. Each
+// secondary pulls one piece. Attempts before acceptance and replacement
+// providers request fresh authorization. Polls within the same accepted
+// pull reuse its header. A callback refusal stops replacement for that copy.
+//
+// A direct [PullRequest] needs one authorization covering all its pieces.
+// When resuming a pull, supply the original pieces, source URLs and ExtraData
+// with a new authorization callback. Only the application can grant access
+// to a wider scope. Downloads return the stored bytes for the caller to
+// verify and decrypt.
 //
 // # Upload batching
 //

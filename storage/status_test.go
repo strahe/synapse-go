@@ -165,6 +165,20 @@ func TestContext_PieceStatus_NotFound(t *testing.T) {
 	}
 }
 
+func TestPieceStatusResolvesRestrictedRetrievalURL(t *testing.T) {
+	ref := testDataSetRef(testID(42), testID(7))
+	c := mustPieceStatusContext(t, &fakePDPReader{findIDs: []types.BigInt{testID(99)}}, nil,
+		WithFWSSDataSetReader(restrictedSnapshot{defaultTermsReader{ref: ref}}))
+	pc := mustPieceInfo(t).CIDv2
+	status, err := c.PieceStatus(t.Context(), pc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.RetrievalURL != testProvider().ServiceURL+"/download/"+pc.String() || c.PieceURL(pc) != "" {
+		t.Fatalf("status URL=%q offline URL=%q", status.RetrievalURL, c.PieceURL(pc))
+	}
+}
+
 func TestContext_PieceStatus_EstimatedWindow(t *testing.T) {
 	for _, tt := range []struct {
 		name       string

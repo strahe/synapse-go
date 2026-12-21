@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"testing"
+	"testing/synctest"
 
 	"github.com/strahe/synapse-go/types"
 	"github.com/strahe/synapse-go/warmstorage"
@@ -83,6 +84,59 @@ func TestManualBindingRequiresMatchingSnapshot(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBatchedUploadTracksSnapshotLookup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		batcher := mustUploadBatcher(t, serviceTestIdentity(), mustTestSigner(t))
+		started := make(chan struct{})
+		reader := &fakeFWSSDataSetReader{snapshotFn: func(ctx context.Context, _ types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
+			close(started)
+			<-ctx.Done()
+			return nil, nil, ctx.Err()
+		}}
+		provider := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(reader), WithUploadBatcher(batcher))
+		target, err := provider.ForDataSet(testCommitDataSetRef(1, 42))
+		if err != nil {
+			t.Fatal(err)
+		}
+		input := new(readCountingReader)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		upload := make(chan error, 1)
+		go func() {
+			_, err := target.Upload(ctx, input, nil)
+			upload <- err
+		}()
+		select {
+		case <-started:
+		case err := <-upload:
+			t.Fatalf("upload stopped before snapshot: %v", err)
+		}
+		flush := make(chan error, 1)
+		go func() { flush <- batcher.Flush(ctx) }()
+		synctest.Wait()
+		select {
+		case err := <-flush:
+			t.Fatalf("Flush returned during snapshot lookup: %v", err)
+		default:
+		}
+		if err := batcher.Close(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		select {
+		case err := <-upload:
+			if !errors.Is(err, ErrClosed) || input.reads != 0 {
+				t.Fatalf("upload error=%v reads=%d", err, input.reads)
+			}
+		default:
+			t.Fatal("Close did not cancel the snapshot lookup")
+		}
+		if err := <-flush; !errors.Is(err, ErrClosed) {
+			t.Fatalf("Flush: %v", err)
+		}
+	})
 }
 
 func TestForDataSetUsesIndependentChainModes(t *testing.T) {

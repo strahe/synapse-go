@@ -63,6 +63,7 @@ const (
 
 // pdpProviderClient is the provider HTTP API surface required by storage contexts.
 type pdpProviderClient interface {
+	CheckRestrictedSupport(context.Context) error
 	UploadPieceStreaming(context.Context, io.Reader, pdp.UploadPieceStreamingOptions) (*pdp.UploadStreamingResult, error)
 	DownloadPiece(context.Context, cid.Cid) (io.ReadCloser, int64, error)
 	WaitForPieceParked(context.Context, cid.Cid, time.Duration) error
@@ -394,10 +395,11 @@ func (c *contextCore) store(ctx context.Context, op string, r io.Reader, opts *S
 		}
 		size = int64(info.RawSize)
 	}
-	if err := ensurePublic(c.readMode); err != nil {
+	if err := c.checkUploadSupport(ctx); err != nil {
 		return nil, err
 	}
 	res, err := c.client.UploadPieceStreaming(ctx, r, pdp.UploadPieceStreamingOptions{
+		ReadMode:   pdp.ReadMode(c.readMode),
 		Size:       size,
 		PieceCID:   opts.PieceCID,
 		OnProgress: opts.OnProgress,
@@ -672,13 +674,7 @@ func (c *contextCore) pull(ctx context.Context, op string, ref *DataSetRef, req 
 	if err != nil {
 		return nil, err
 	}
-	if failWhenQueueFull {
-		// WaitForPullComplete waits out a full queue. Providers check the queue
-		// only when they first accept a pull, so one request decides it.
-		if _, err := c.client.PullPieces(ctx, pdpReq); err != nil {
-			return nil, fmt.Errorf("%s: %w", op, err)
-		}
-	}
+	pdpReq.FailOnQueueFull = failWhenQueueFull
 	// A malformed status cannot be reported, so stop polling rather than
 	// waiting for the pull to end.
 	waitCtx, cancel := context.WithCancel(ctx)
@@ -724,8 +720,8 @@ func (c *contextCore) submitPull(ctx context.Context, op string, ref *DataSetRef
 
 // buildPullRequest validates req and resolves its source URLs.
 func (c *contextCore) buildPullRequest(op string, ref *DataSetRef, req PullRequest) (pdp.PullRequest, error) {
-	if err := ensurePublic(c.readMode); err != nil {
-		return pdp.PullRequest{}, err
+	if (c.readMode == ReadRestricted) != (req.PullAuthorization != nil) {
+		return pdp.PullRequest{}, fmt.Errorf("%s: %w: pull authorization must match read mode", op, ErrAuthorization)
 	}
 	if len(req.Pieces) == 0 {
 		return pdp.PullRequest{}, fmt.Errorf("%s: %w: no pieces provided", op, ErrInvalidArgument)
@@ -752,8 +748,9 @@ func (c *contextCore) buildPullRequest(op string, ref *DataSetRef, req PullReque
 		return pdp.PullRequest{}, err
 	}
 	pdpReq := pdp.PullRequest{
-		ExtraData:    append([]byte(nil), req.ExtraData...),
-		RecordKeeper: c.recordKeeper,
+		Authorization: req.PullAuthorization,
+		ExtraData:     append([]byte(nil), req.ExtraData...),
+		RecordKeeper:  c.recordKeeper,
 	}
 	if ref != nil {
 		id := copyBigInt(ref.dataSetID)

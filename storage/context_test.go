@@ -197,6 +197,7 @@ func newTestContextForSelection(t *testing.T, provider Provider, factoryOpts Con
 }
 
 type fakePDPProviderClient struct {
+	checkRestrictedFn     func(context.Context) error
 	uploadStreamingFn     func(context.Context, io.Reader, pdp.UploadPieceStreamingOptions) (*pdp.UploadStreamingResult, error)
 	downloadPieceFn       func(context.Context, cid.Cid) (io.ReadCloser, int64, error)
 	waitForPieceFn        func(context.Context, cid.Cid, time.Duration) error
@@ -215,6 +216,13 @@ type fakePDPProviderClient struct {
 	scheduleDeletionsFn   func(context.Context, types.BigInt, []types.BigInt, []byte) (common.Hash, error)
 	terminateServiceFn    func(context.Context, pdp.TerminateServiceRequest) (*pdp.TerminateServiceResult, error)
 	waitTerminateFn       func(context.Context, types.BigInt, time.Duration, func(common.Hash), ...pdp.WaitForTerminateServiceOption) (*pdp.TerminateServiceStatus, error)
+}
+
+func (f *fakePDPProviderClient) CheckRestrictedSupport(ctx context.Context) error {
+	if f.checkRestrictedFn == nil {
+		return errors.New("unexpected restricted probe")
+	}
+	return f.checkRestrictedFn(ctx)
 }
 
 func (f *fakePDPProviderClient) UploadPieceStreaming(ctx context.Context, r io.Reader, opts pdp.UploadPieceStreamingOptions) (*pdp.UploadStreamingResult, error) {
@@ -993,13 +1001,13 @@ func TestContextPullFailWhenQueueFull(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			waits := 0
 			client := &fakePDPProviderClient{
-				pullPiecesFn: func(context.Context, pdp.PullRequest) (*pdp.PullResult, error) {
+				waitForPullFn: func(_ context.Context, req pdp.PullRequest) (*pdp.PullResult, error) {
+					if !req.FailOnQueueFull {
+						t.Fatal("automatic pull would wait for a full queue")
+					}
 					if tt.pullErr != nil {
 						return nil, tt.pullErr
 					}
-					return &pdp.PullResult{Status: pdp.PullStatusPending}, nil
-				},
-				waitForPullFn: func(_ context.Context, req pdp.PullRequest) (*pdp.PullResult, error) {
 					waits++
 					return completePullResult(req), nil
 				},

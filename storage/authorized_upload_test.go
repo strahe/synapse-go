@@ -1,0 +1,297 @@
+package storage
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ipfs/go-cid"
+
+	"github.com/strahe/synapse-go/pdp"
+	"github.com/strahe/synapse-go/types"
+)
+
+func restrictedUploadResolver(t *testing.T, allowPull bool) (*fakeResolver, cid.Cid) {
+	t.Helper()
+	targets, piece := pipelineTestTargets(t, 1)
+	primary := targets[0].(*fakeUploadContext)
+	primary.dataSetMetadata = map[string]string{"read": "restricted"}
+	primary.pieceURL = primary.endpoint + "/download/" + piece.PieceCID.String()
+
+	secondary := func(id uint64) *DataSetContext {
+		t.Helper()
+		provider := testProvider()
+		provider.ID = testID(id)
+		provider.ServiceURL = fmt.Sprintf("https://sp-%d.example.com", id)
+		ref := testCommitDataSetRef(id, id+10)
+		add := "/pdp/data-sets/" + ref.DataSetID().String() + "/pieces"
+		status := add + "/added/" + chainCheckTx
+		transport := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Body != nil {
+				defer func() { _ = r.Body.Close() }()
+			}
+			resp := httptest.NewRecorder()
+			if r.URL.Path != "/pdp/piece/pull" && r.Header.Get("Authorization") != "" {
+				t.Error("unexpected authorization outside pull")
+			}
+			switch r.URL.Path {
+			case "/version":
+				_, _ = resp.WriteString("1.29.5")
+			case "/pdp/piece/pull":
+				if !allowPull {
+					t.Error("sent pull without permission")
+				}
+				if r.Header.Get("Authorization") != fmt.Sprintf("FOC-Grant for-%d", id) {
+					t.Errorf("wrong authorization for provider %d", id)
+				}
+				if id == 2 {
+					resp.WriteHeader(http.StatusTooManyRequests)
+				} else {
+					_, _ = fmt.Fprintf(resp, `{"status":"complete","pieces":[{"pieceCid":%q,"status":"complete"}]}`, piece.PieceCID.String())
+				}
+			case add:
+				resp.Header().Set("Location", status)
+			case status:
+				_, _ = fmt.Fprintf(resp, `{"txHash":%q,"txStatus":"confirmed","dataSetId":%s,
+					"pieceCount":1,"addMessageOk":true,"piecesAdded":true,"confirmedPieceIds":[1]}`, chainCheckTx, ref.DataSetID())
+			default:
+				return nil, fmt.Errorf("unexpected path %s", r.URL.Path)
+			}
+			return resp.Result(), nil
+		})
+		client, err := pdp.New(provider.ServiceURL, pdp.WithHTTPClient(&http.Client{Transport: transport}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		identity := serviceTestIdentity()
+		target, err := NewDataSetContext(provider, client, mustTestSigner(t), ref,
+			WithPayer(identity.Payer), WithChainID(identity.ChainID), WithRecordKeeper(identity.RecordKeeper),
+			WithFWSSDataSetReader(restrictedSnapshot{defaultTermsReader{ref: ref}}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return target
+	}
+	return &fakeResolver{
+		contexts:     []StorageContext{primary, secondary(2)},
+		replacements: []StorageContext{secondary(3)},
+	}, piece.PieceCID
+}
+
+func TestRestrictedPullResumeRefreshesOnlyTheGrant(t *testing.T) {
+	pc := mustPieceInfo(t).CIDv2
+	source := "https://source.example.com/download/" + pc.String()
+	var original []byte
+	var grants []string
+	transport := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		switch r.URL.Path {
+		case "/version":
+			_, _ = rec.WriteString("1.29.5")
+		case "/pdp/piece/pull":
+			defer func() { _ = r.Body.Close() }()
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				return nil, err
+			}
+			grants = append(grants, r.Header.Get("Authorization"))
+			if original == nil {
+				original = body
+				_, _ = rec.WriteString(`{"status":"pending"}`)
+			} else {
+				if !bytes.Equal(body, original) {
+					t.Error("resumed pull changed the original request body")
+				}
+				_, _ = fmt.Fprintf(rec, `{"status":"complete","pieces":[{"pieceCid":%q,"status":"complete"}]}`, pc.String())
+			}
+		default:
+			return nil, fmt.Errorf("unexpected path %s", r.URL.Path)
+		}
+		return rec.Result(), nil
+	})
+	client, err := pdp.New(testProvider().ServiceURL, pdp.WithHTTPClient(&http.Client{Transport: transport}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := mustWritableProviderContext(t, client, WithReadMode(ReadRestricted))
+	extra, err := target.PresignForCommit(t.Context(), []PieceInput{{PieceCID: pc}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resolutions int
+	req := PullRequest{
+		Pieces: []cid.Cid{pc}, ExtraData: extra,
+		From: func(cid.Cid) string {
+			resolutions++
+			return source
+		},
+		PullAuthorization: func(context.Context, AuthorizationRequest) (string, error) { return "FOC-Grant first", nil },
+	}
+	if result, err := target.SubmitPull(t.Context(), req); err != nil || result.Status != PullStatusPending {
+		t.Fatalf("submit: %+v, %v", result, err)
+	}
+	req.PullAuthorization = func(context.Context, AuthorizationRequest) (string, error) { return "FOC-Grant second", nil }
+	if _, err := target.Pull(t.Context(), req); err != nil {
+		t.Fatal(err)
+	}
+	if resolutions != 2 || !slices.Equal(grants, []string{"FOC-Grant first", "FOC-Grant second"}) {
+		t.Fatalf("source resolutions=%d, grants=%v", resolutions, grants)
+	}
+}
+
+func TestRestrictedUploadRequiresAuthorizationBeforeStore(t *testing.T) {
+	resolver, _ := restrictedUploadResolver(t, false)
+	resolver.contexts[0].(*fakeUploadContext).storeFn = func(context.Context, io.Reader, *StoreOptions) (*StoreResult, error) {
+		t.Fatal("started store without pull authorization")
+		return nil, nil
+	}
+	svc := mustNewService(t, Options{Resolver: resolver})
+	input := &readCountingReader{}
+	if _, err := svc.Upload(t.Context(), input, &UploadOptions{Copies: 2, ReadMode: ReadRestricted}); !errors.Is(err, ErrAuthorization) {
+		t.Fatalf("automatic upload: %v", err)
+	}
+	if _, err := svc.UploadToContexts(t.Context(), input, resolver.contexts, nil); !errors.Is(err, ErrAuthorization) {
+		t.Fatalf("explicit upload: %v", err)
+	}
+	if input.reads != 0 {
+		t.Fatalf("read input %d times", input.reads)
+	}
+}
+
+func TestRestrictedUploadDeclinedKeepsPrimary(t *testing.T) {
+	resolver, _ := restrictedUploadResolver(t, false)
+	denied := errors.New("private refusal")
+	svc := mustNewService(t, Options{Resolver: resolver})
+	result, err := svc.Upload(t.Context(), strings.NewReader("data"), &UploadOptions{
+		Copies: 2, ReadMode: ReadRestricted,
+		PullAuthorization: func(context.Context, AuthorizationRequest) (string, error) { return "", denied },
+	})
+	if err != nil || result == nil || !result.PartialSuccess() || result.RequestedCopies != 2 || len(result.Copies) != 1 ||
+		result.Copies[0].Role != CopyRolePrimary || resolver.replacementCalls != 0 || len(result.FailedAttempts) != 1 {
+		t.Fatalf("result=%+v error=%v replacements=%d", result, err, resolver.replacementCalls)
+	}
+	failure := result.FailedAttempts[0]
+	if failure.Stage != CopyStagePull || !failure.ProviderID.Equal(testID(2)) || !errors.Is(failure.Err, ErrAuthorization) ||
+		!errors.Is(failure.Err, denied) || strings.Contains(failure.Err.Error(), denied.Error()) {
+		t.Fatalf("unexpected authorization failure: %+v", failure)
+	}
+}
+
+func TestRestrictedUploadReauthorizesReplacement(t *testing.T) {
+	for _, batched := range []bool{false, true} {
+		t.Run(fmt.Sprintf("batched=%t", batched), func(t *testing.T) {
+			resolver, pc := restrictedUploadResolver(t, true)
+			opts := Options{Resolver: resolver}
+			if batched {
+				opts.UploadBatcher = mustUploadBatcher(t, serviceTestIdentity(), mustTestSigner(t), WithUploadIdleWait(0))
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			var endpoints []string
+			svc := mustNewService(t, opts)
+			result, err := svc.Upload(ctx, strings.NewReader("data"), &UploadOptions{
+				Copies: 2, DataSetMetadata: map[string]string{"read": "restricted"},
+				PullAuthorization: func(_ context.Context, req AuthorizationRequest) (string, error) {
+					if req.Operation != AuthorizePull || len(req.Pieces) != 1 || req.Pieces[0].PieceCID != pc ||
+						req.Pieces[0].SourceURL != resolver.contexts[0].PieceURL(pc) {
+						t.Errorf("unexpected pull authorization: %+v", req)
+					}
+					endpoints = append(endpoints, req.Endpoint)
+					return fmt.Sprintf("FOC-Grant for-%d", len(endpoints)+1), nil
+				},
+			})
+			if err != nil || result == nil || !result.Complete || len(result.Copies) != 2 ||
+				!result.Copies[1].ProviderID.Equal(testID(3)) || len(result.FailedAttempts) != 1 ||
+				!errors.Is(result.FailedAttempts[0].Err, pdp.ErrPullQueueFull) {
+				t.Fatalf("result=%+v error=%v", result, err)
+			}
+			want := []string{"https://sp-2.example.com/pdp/piece/pull", "https://sp-3.example.com/pdp/piece/pull"}
+			if !slices.Equal(endpoints, want) || result.Copies[1].RetrievalURL != "https://sp-3.example.com/download/"+pc.String() {
+				t.Fatalf("endpoints=%v replacement=%+v", endpoints, result.Copies[1])
+			}
+		})
+	}
+}
+
+func TestRestrictedUploadsShareCommitButNotAuthorization(t *testing.T) {
+	identity := serviceTestIdentity()
+	batcher := mustUploadBatcher(t, identity, mustTestSigner(t), WithoutUploadIdleWait(), WithoutUploadMaxWait())
+	svc := mustNewService(t, Options{UploadBatcher: batcher})
+	primary, secondary := sharedServiceTestTargets(t, identity, 2)
+	primary.dataSetMetadata = map[string]string{"read": "restricted"}
+	secondary.dataSetMetadata = map[string]string{"read": "restricted"}
+	commits := recordSharedBatchCommits(secondary)
+	secondary.pullFn = func(ctx context.Context, req PullRequest) (*PullResult, error) {
+		if req.PullAuthorization == nil || len(req.Pieces) != 1 {
+			t.Error("expected a separately authorized pull for one piece")
+			return nil, ErrAuthorization
+		}
+		pc := req.Pieces[0]
+		header, err := req.PullAuthorization(ctx, AuthorizationRequest{
+			Operation: AuthorizePull, Endpoint: secondary.endpoint,
+			Pieces: []pdp.PullPieceInput{{PieceCID: pc}},
+		})
+		if err != nil || header != "FOC-Grant "+pc.String() {
+			t.Errorf("pull used the wrong authorization for %s: %v", pc, err)
+		}
+		return &PullResult{Status: PullStatusComplete}, nil
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	entered, release := make(chan struct{}, 2), make(chan struct{})
+	outcomes := make(chan sharedServiceUploadOutcome, 2)
+	for range 2 {
+		go func() {
+			var stored cid.Cid
+			result, err := svc.UploadToContexts(ctx, strings.NewReader("data"), []StorageContext{primary, secondary}, &UploadToContextsOptions{
+				OnStored: func(_ types.BigInt, pc cid.Cid) { stored = pc },
+				PullAuthorization: func(ctx context.Context, _ AuthorizationRequest) (string, error) {
+					entered <- struct{}{}
+					select {
+					case <-release:
+						return "FOC-Grant " + stored.String(), nil
+					case <-ctx.Done():
+						return "", ctx.Err()
+					}
+				},
+			})
+			outcomes <- sharedServiceUploadOutcome{result: result, err: err}
+		}()
+	}
+	for range 2 {
+		awaitPipeline(t, entered)
+	}
+	close(release)
+	if err := svc.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertSharedSecondaryUploads(t, outcomes, 2)
+	if got := commits.snapshot(); len(got) != 1 || got[0].pieces != 2 {
+		t.Fatalf("secondary commits=%+v, want both pieces in one commit", got)
+	}
+}
+
+func TestRestrictedUploadAuthorizationPanic(t *testing.T) {
+	resolver, _ := restrictedUploadResolver(t, false)
+	var logs bytes.Buffer
+	svc := mustNewService(t, Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	const secret = "private authorization detail"
+	caught := recoverPanic(func() {
+		_, _ = svc.UploadToContexts(t.Context(), strings.NewReader("data"), resolver.contexts, &UploadToContextsOptions{
+			PullAuthorization: func(context.Context, AuthorizationRequest) (string, error) { panic(secret) },
+		})
+	})
+	if caught != secret || strings.Contains(logs.String(), secret) {
+		t.Fatal("authorization panic was not propagated privately to the caller")
+	}
+}

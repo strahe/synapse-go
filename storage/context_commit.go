@@ -257,7 +257,7 @@ func (c *DataSetContext) waitForSubmission(ctx context.Context, submission Commi
 	)
 }
 
-func (c *contextCore) resolveCommitTarget(ctx context.Context, op string, ref *DataSetRef) (*contextCore, error) {
+func (c *contextCore) resolveWritableTarget(ctx context.Context, op string, ref *DataSetRef) (*contextCore, error) {
 	if ref == nil || c.readConfirmed {
 		return c, c.validateWritableDataSet(ctx, op, ref)
 	}
@@ -265,11 +265,11 @@ func (c *contextCore) resolveCommitTarget(ctx context.Context, op string, ref *D
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
-	if err := validateUploadRecord(ref.dataSetID, info); err != nil {
-		return nil, fmt.Errorf("%s: %w", op, err)
-	}
 	target, err := (&DataSetContext{core: c, ref: *ref}).bindReadMode(info, metadata)
 	if err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	if err := validateUploadRecord(ref.dataSetID, info); err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
 	return target.core, target.core.validateDataSet(ctx, op, ref)
@@ -291,11 +291,11 @@ func (c *contextCore) submitCommit(
 	if err != nil {
 		return nil, err
 	}
-	c, err = c.resolveCommitTarget(ctx, op, ref)
+	c, err = c.resolveWritableTarget(ctx, op, ref)
 	if err != nil {
 		return nil, err
 	}
-	if err := ensurePublic(c.readMode); err != nil {
+	if err := c.checkUploadSupport(ctx); err != nil {
 		return nil, err
 	}
 

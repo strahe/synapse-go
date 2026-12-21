@@ -152,11 +152,19 @@ func resolveTarget(ctx context.Context, target StorageContext) (StorageContext, 
 	return target, nil
 }
 
-func ensurePublic(mode ReadMode) error {
-	if mode == ReadRestricted {
-		return fmt.Errorf("%w: restricted transfers require authorization support", ErrInvalidArgument)
+func (c *contextCore) checkUploadSupport(ctx context.Context) error {
+	if c.readMode == ReadRestricted {
+		return c.client.CheckRestrictedSupport(ctx)
 	}
 	return nil
+}
+
+func (c *ProviderContext) checkUploadSupport(ctx context.Context) error {
+	return c.core.checkUploadSupport(ctx)
+}
+
+func (c *DataSetContext) checkUploadSupport(ctx context.Context) error {
+	return c.core.checkUploadSupport(ctx)
 }
 
 func resolveUploadTargets(ctx context.Context, op string, targets []StorageContext, want ReadMode) error {
@@ -176,7 +184,14 @@ func resolveUploadTargets(ctx context.Context, op string, targets []StorageConte
 		}
 		targets[i] = resolved
 	}
-	return ensurePublic(want)
+	if want == ReadRestricted {
+		for i, target := range targets {
+			if err := target.checkUploadSupport(ctx); err != nil {
+				return fmt.Errorf("%s: target %d: %w", op, i, err)
+			}
+		}
+	}
+	return nil
 }
 
 func resolveSharedTarget(ctx context.Context, parent uploadBatchUnboundTarget, ref DataSetRef) (StorageContext, error) {

@@ -1376,6 +1376,8 @@ type fakeUploadContext struct {
 	identity        *ContextIdentity
 }
 
+func (c *fakeUploadContext) checkUploadSupport(context.Context) error { return nil }
+
 func (c *fakeUploadContext) dataSetReader() FWSSDataSetReader { return defaultTermsReader{} }
 
 func (c *fakeUploadContext) ProviderID() types.BigInt        { return c.id }

@@ -137,10 +137,24 @@ reader, err := client.Storage().Download(ctx, result.PieceCID, &storage.Download
 })
 ```
 
-For a restricted piece, pass an [AuthorizeFunc](https://pkg.go.dev/github.com/strahe/synapse-go/storage#AuthorizeFunc)
-in `DownloadOptions.Authorization` with the URL, data set ID, or context.
-Check the destination and piece before returning the complete authorization
-header. Read to EOF to verify the stored bytes before decrypting them.
+### Restricted Access
+
+New data sets default to public access. For restricted uploads, set
+`ReadMode: storage.ReadRestricted` and disable CDN. The SDK checks for
+Curio 1.29.5 or later on each restricted upload target. When opening an
+existing data set, it reads the access policy from the chain.
+
+Prepare the encrypted CAR before uploading it. With go-keysmith, use the
+group key's `DataSetMetadata()` and set `metadata["foc/enc"] = "1"` for
+the encrypted CAR. Pass the resulting map as `DataSetMetadata`.
+
+For multiple copies, set `PullAuthorization` on the upload options. To
+download by URL, data set ID, or context, set `DownloadOptions.Authorization`.
+Both fields take an [AuthorizeFunc](https://pkg.go.dev/github.com/strahe/synapse-go/storage#AuthorizeFunc).
+Check the operation, destination, every source URL and PieceCID before
+returning the full authorization header. Read to EOF to verify the stored
+bytes before decrypting them. The [go-keysmith example](../interop/transfer_test.go)
+uses a grant for a single PieceCID.
 
 ### Commit Batching
 

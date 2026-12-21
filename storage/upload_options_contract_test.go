@@ -24,6 +24,7 @@ func TestUploadOptionsPublicSurface(t *testing.T) {
 		{name: "OnPiecesConfirmed", typ: reflect.TypeFor[func(types.BigInt, types.BigInt, []ConfirmedPiece)]()},
 	}
 	secondaryFields := []optionField{
+		{name: "PullAuthorization", typ: reflect.TypeFor[AuthorizeFunc]()},
 		{name: "OnCopyComplete", typ: reflect.TypeFor[func(types.BigInt, cid.Cid)]()},
 		{name: "OnCopyFailed", typ: reflect.TypeFor[func(types.BigInt, cid.Cid, error)]()},
 		{name: "OnPullProgress", typ: reflect.TypeFor[func(types.BigInt, cid.Cid, PullStatus)]()},

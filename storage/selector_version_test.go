@@ -1,0 +1,168 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/strahe/synapse-go/pdp"
+	"github.com/strahe/synapse-go/spregistry"
+	"github.com/strahe/synapse-go/types"
+	"github.com/strahe/synapse-go/warmstorage"
+)
+
+func TestRestrictedSelectionProbesOnlyForRestrictedUploads(t *testing.T) {
+	versions := []string{"1.29.4", "busy", "unknown", "1.29.6", "1.29.5+mainnet"}
+	fixture := serviceResolverFixture{
+		endorsementsSet:     true,
+		endorsedProviderIDs: []types.BigInt{testID(1), testID(2), testID(3), testID(5)},
+	}
+	for i := range versions {
+		id := testID(uint64(i + 1))
+		fixture.approvedProviderIDs = append(fixture.approvedProviderIDs, id)
+		fixture.activeProviders = append(fixture.activeProviders, testPDPProvider(id, fmt.Sprintf("https://sp-%d.example.com", i+1)))
+	}
+	resolver := newTestServiceResolver(t, fixture)
+	factories := make([]int, len(versions))
+	probes := make([]atomic.Int32, len(versions))
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	wantDeadline, _ := ctx.Deadline()
+	resolver.newContext = func(provider Provider, opts ContextFactoryOptions) (*ProviderContext, error) {
+		n, _ := provider.ID.Uint64()
+		idx := n - 1
+		factories[idx]++
+		client, err := pdp.New(provider.ServiceURL, pdp.WithMaxRetries(0), pdp.WithHTTPClient(&http.Client{
+			Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				probes[idx].Add(1)
+				if req.Method != http.MethodGet || req.URL.String() != provider.ServiceURL+"/version" {
+					t.Errorf("unexpected request %s %s", req.Method, req.URL)
+				}
+				if deadline, ok := req.Context().Deadline(); !ok || deadline.After(wantDeadline) {
+					t.Error("version probe did not inherit the shorter parent deadline")
+				}
+				w := httptest.NewRecorder()
+				if versions[idx] == "busy" {
+					w.WriteHeader(http.StatusTooManyRequests)
+				} else {
+					_, _ = io.WriteString(w, versions[idx])
+				}
+				return w.Result(), nil
+			}),
+		}))
+		if err != nil {
+			return nil, err
+		}
+		return NewProviderContext(provider, client, nil, WithDataSetMetadata(opts.DataSetMetadata), WithReadMode(opts.ReadMode))
+	}
+
+	public, err := resolver.SelectUploadContexts(ctx, SelectUploadContextsOptions{Copies: 1})
+	if err != nil || !public.Contexts[0].ProviderID().Equal(testID(1)) {
+		t.Fatalf("public selection=%v err=%v", public, err)
+	}
+	if !slices.Equal(factories, []int{1, 0, 0, 0, 0}) || probes[0].Load() != 0 {
+		t.Fatalf("public selection constructed extra contexts or queried /version: %v %d", factories, probes[0].Load())
+	}
+	clear(factories)
+	selection, err := resolver.SelectUploadContexts(ctx, SelectUploadContextsOptions{
+		Copies: 2, DataSetMetadata: map[string]string{"read": " Restricted "},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := providerIDs(selection.Contexts); !slices.Equal(got, []string{"5", "4"}) {
+		t.Fatalf("providers=%v, want endorsed 5 then 4", got)
+	}
+	for _, selected := range selection.Contexts {
+		if err := selected.(*ProviderContext).core.client.CheckRestrictedSupport(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range versions {
+		if factories[i] != 1 || probes[i].Load() != 1 {
+			t.Fatalf("provider %d factories=%d version probes=%d, want 1 each", i+1, factories[i], probes[i].Load())
+		}
+	}
+	replacement, err := resolver.SelectReplacement(ctx, SelectProviderContextOptions{
+		ReadMode: ReadRestricted, ExcludeProviderIDs: []types.BigInt{testID(5)},
+	})
+	if err != nil || !replacement.ProviderID().Equal(testID(4)) {
+		t.Fatalf("replacement=%v err=%v", replacement, err)
+	}
+	if probes[3].Load() != 2 || probes[4].Load() != 1 {
+		t.Fatal("replacement reused an earlier version check or probed an excluded provider")
+	}
+	_, err = resolver.SelectUploadContexts(ctx, SelectUploadContextsOptions{
+		Copies: 1, ReadMode: ReadRestricted, ExcludeProviderIDs: []types.BigInt{testID(5)},
+	})
+	if !errors.Is(err, ErrNoEndorsedProvider) || !errors.Is(err, pdp.ErrRestrictedUnsupported) {
+		t.Fatalf("unsupported endorsed providers: %v", err)
+	}
+	var httpErr *pdp.HTTPError
+	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("rate limit cause lost: %v", err)
+	}
+}
+
+func TestRestrictedReuseChecksSnapshotBeforeVersion(t *testing.T) {
+	info := warmstorage.DataSetInfo{DataSetID: testID(7), ProviderID: testID(1), StorageTermsID: new(common.Hash)}
+	r := newTestServiceResolver(t, serviceResolverFixture{
+		approvedProviderIDs: []types.BigInt{info.ProviderID},
+		activeProviders:     []spregistry.PDPProvider{testPDPProvider(info.ProviderID, "https://sp.example.com")},
+		detailedDataSets: []*warmstorage.EnhancedDataSetInfo{{
+			DataSetInfo: info, IsLive: true, IsManaged: true, Metadata: map[string]string{"read": "restricted"},
+		}},
+		// The authoritative snapshot has no read key.
+		dataSetsByID: map[string]*warmstorage.DataSetInfo{testIDKey(7): &info},
+	})
+	r.newContext = func(p Provider, opts ContextFactoryOptions) (*ProviderContext, error) {
+		return newProviderContext(p, &fakePDPProviderClient{checkRestrictedFn: func(context.Context) error {
+			t.Error("queried version for a data set with a conflicting snapshot")
+			return nil
+		}}, nil, WithReadMode(opts.ReadMode))
+	}
+	_, err := r.SelectUploadContexts(t.Context(), SelectUploadContextsOptions{Copies: 1, ReadMode: ReadRestricted})
+	if !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("snapshot conflict: %v", err)
+	}
+}
+
+func TestExplicitCopiesCheckAllTargetsBeforeStore(t *testing.T) {
+	primary := &fakeUploadContext{
+		id: testID(2), dataSetMetadata: map[string]string{"read": "restricted"},
+		storeFn: func(context.Context, io.Reader, *StoreOptions) (*StoreResult, error) {
+			t.Fatal("started primary upload with an incompatible secondary")
+			return nil, nil
+		},
+	}
+	opts := &UploadToContextsOptions{PullAuthorization: func(context.Context, AuthorizationRequest) (string, error) {
+		t.Error("unexpected authorization")
+		return "", ErrAuthorization
+	}}
+	for _, tc := range []struct {
+		mode ReadMode
+		want error
+	}{
+		{ReadPublic, ErrInvalidArgument},
+		{ReadRestricted, pdp.ErrRestrictedUnsupported},
+	} {
+		t.Run(string(tc.mode), func(t *testing.T) {
+			secondary := mustWritableProviderContext(t, &fakePDPProviderClient{
+				checkRestrictedFn: func(context.Context) error { return pdp.ErrRestrictedUnsupported },
+			}, WithReadMode(tc.mode))
+			input := new(readCountingReader)
+			_, err := newTestService().UploadToContexts(t.Context(), input, []StorageContext{primary, secondary}, opts)
+			if !errors.Is(err, tc.want) || input.reads != 0 {
+				t.Fatalf("upload error=%v reads=%d", err, input.reads)
+			}
+		})
+	}
+}

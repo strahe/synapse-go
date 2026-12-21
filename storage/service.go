@@ -35,6 +35,7 @@ const defaultDownloadTimeout = 24 * time.Hour
 
 // storageContextOps seals StorageContext and defines its internal orchestration.
 type storageContextOps interface {
+	checkUploadSupport(context.Context) error
 	dataSetReader() FWSSDataSetReader
 	legacyPieceStorageLimit() uint64
 	presignForCommit(context.Context, []PieceInput) ([]byte, error)
@@ -458,7 +459,7 @@ func (s *Service) Upload(ctx context.Context, r io.Reader, opts *UploadOptions) 
 	}
 	contexts = append([]StorageContext(nil), contexts...)
 	if err := resolveUploadTargets(ctx, op, contexts, opts.ReadMode); err != nil {
-		return nil, err
+		return nil, uploadBatchContextError(ctx, err)
 	}
 	if err := s.validateUploadContextsWritable(ctx, contexts); err != nil {
 		return nil, fmt.Errorf("%s: %w", op, uploadBatchContextError(ctx, err))
@@ -493,7 +494,7 @@ func (s *Service) UploadToContexts(ctx context.Context, r io.Reader, contexts []
 		return nil, err
 	}
 	if err := resolveUploadTargets(ctx, op, contexts, ""); err != nil {
-		return nil, err
+		return nil, uploadBatchContextError(ctx, err)
 	}
 	if err := s.validateUploadContextsWritable(ctx, contexts); err != nil {
 		return nil, fmt.Errorf("%s: %w", op, uploadBatchContextError(ctx, err))
@@ -625,6 +626,7 @@ func uploadOptionsFromUploadToContexts(opts *UploadToContextsOptions) *UploadOpt
 		OnStored:          opts.OnStored,
 		OnPiecesAdded:     opts.OnPiecesAdded,
 		OnPiecesConfirmed: opts.OnPiecesConfirmed,
+		PullAuthorization: opts.PullAuthorization,
 		OnCopyComplete:    opts.OnCopyComplete,
 		OnCopyFailed:      opts.OnCopyFailed,
 		OnPullProgress:    opts.OnPullProgress,
