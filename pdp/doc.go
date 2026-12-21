@@ -1,8 +1,10 @@
 // Package pdp provides a Curio-compatible PDP provider HTTP client.
 //
-// PDP endpoints are unauthenticated at the HTTP layer. Authorization for
-// state-changing calls is carried inside the request body as caller-provided
-// EIP-712 signed extraData.
+// State-changing calls carry EIP-712 signed extraData in their request body.
+// Restricted downloads and pulls also require an HTTP Authorization header.
+// The caller supplies a per-request [AuthorizeFunc] and decides which
+// providers are trusted. Requests carrying this header require HTTPS and
+// never follow redirects.
 //
 // # Retry policy
 //
@@ -25,7 +27,7 @@
 // and streaming uploads do not go through the automatic retry loop.
 // Non-success PDP HTTP responses surface *HTTPError. Use
 // errors.AsType[*pdp.HTTPError] to inspect status code, response body, and
-// Retry-After.
+// Retry-After. Authorized requests omit response text from HTTP errors.
 // Legacy providers reporting a full deletion queue additionally match
 // ErrTooManyPiecesQueued; the wrapped *HTTPError remains available.
 //
@@ -76,7 +78,9 @@
 //
 // Endpoints covered:
 //
-//   - GET    /piece/{pieceCid}                              (download bytes)
+//   - GET    /public/{pieceCid}                             (public download)
+//   - GET    /download/{pieceCid}                           (restricted download)
+//   - GET    /version                                       (restricted upload support)
 //   - GET    /pdp/ping                                      (strict Curio identity)
 //   - POST   /pdp/piece/uploads                           (create upload)
 //   - PUT    /pdp/piece/uploads/{uploadUUID}               (upload bytes)

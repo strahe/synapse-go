@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"time"
@@ -41,7 +42,8 @@ type PullPieceInput struct {
 	// PieceCID is the piece to pull: a PieceCIDv2 whose raw size is between
 	// chain.MinUploadSize and chain.MaxUploadSize.
 	PieceCID cid.Cid
-	// SourceURL is an HTTPS URL ending in /piece/{pieceCid} on the source SP.
+	// SourceURL is the retrieval URL on the source SP. An authorized pull
+	// requires an HTTPS /download/{pieceCid} URL for every piece.
 	SourceURL string
 }
 
@@ -56,6 +58,14 @@ type PullRequest struct {
 	DataSetID *types.BigInt
 	// Pieces are the pieces to pull with their source URLs.
 	Pieces []PullPieceInput
+	// Authorization supplies one header for all restricted pieces in the
+	// request. Leave nil for public sources. The provider must support
+	// restricted uploads; the destination's read mode comes from its data
+	// set or the signed create authorization.
+	Authorization AuthorizeFunc
+	// FailOnQueueFull makes WaitForPullComplete return ErrPullQueueFull
+	// immediately instead of waiting for the provider's retry delay.
+	FailOnQueueFull bool
 }
 
 // PullPieceStatus is the per-piece status returned by POST /pdp/piece/pull.
@@ -101,6 +111,24 @@ type pullPieceWireItem struct {
 // the error matches both [ErrInvalidStatus] and [ErrPullFailed]. The result
 // retains the reported entries and is nil when there are none.
 func (c *Client) PullPieces(ctx context.Context, req PullRequest) (*PullResult, error) {
+	pull, err := c.preparePull(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return c.postPull(ctx, pull)
+}
+
+// A wait may outlive the caller's initial authorization. Freeze the body and
+// its corresponding sources together and retain acceptance only in this wait.
+type pullOperation struct {
+	body      []byte
+	requested map[cid.Cid]bool
+	authorize AuthorizeFunc
+	pieces    []PullPieceInput
+	accepted  string
+}
+
+func (c *Client) preparePull(ctx context.Context, req PullRequest) (*pullOperation, error) {
 	if err := c.validateLegacyAddPiecesBatch("pdp.PullPieces", req.DataSetID, len(req.Pieces)); err != nil {
 		return nil, err
 	}
@@ -143,6 +171,11 @@ func (c *Client) PullPieces(ctx context.Context, req PullRequest) (*PullResult, 
 		if p.SourceURL == "" {
 			return nil, errors.New("pdp.PullPieces: empty sourceURL in input")
 		}
+		if req.Authorization != nil {
+			if err := ValidateRestrictedURL(p.SourceURL, p.PieceCID); err != nil {
+				return nil, fmt.Errorf("pdp.PullPieces: invalid source for piece %d: %w", i, err)
+			}
+		}
 		wire.Pieces = append(wire.Pieces, pullPieceWireItem{
 			PieceCid:  p.PieceCID.String(),
 			SourceURL: p.SourceURL,
@@ -153,11 +186,18 @@ func (c *Client) PullPieces(ctx context.Context, req PullRequest) (*PullResult, 
 		return nil, err
 	}
 
-	body, err := c.postPull(ctx, wire)
+	body, err := json.Marshal(wire)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("pdp.PullPieces: marshal: %w", err)
 	}
-	return parsePullResult(body, requested)
+	pull := &pullOperation{body: body, requested: requested, authorize: req.Authorization}
+	if req.Authorization != nil {
+		pull.pieces = slices.Clone(req.Pieces)
+		if err := c.CheckRestrictedSupport(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return pull, nil
 }
 
 func parsePullResult(body []byte, requested map[cid.Cid]bool) (*PullResult, error) {
@@ -226,25 +266,38 @@ func parsePullResult(body []byte, requested map[cid.Cid]bool) (*PullResult, erro
 // postPull sends one pull request and retries transient failures. A full pull
 // queue is returned at once as ErrPullQueueFull so the caller decides when to
 // send it again.
-func (c *Client) postPull(ctx context.Context, wire pullPiecesWire) ([]byte, error) {
+func (c *Client) postPull(ctx context.Context, pull *pullOperation) (*PullResult, error) {
 	const path = "pdp/piece/pull"
 	u, err := c.resolve(path)
 	if err != nil {
 		return nil, fmt.Errorf("pdp: resolve %s: %w", path, err)
 	}
-	buf, err := json.Marshal(wire)
-	if err != nil {
-		return nil, fmt.Errorf("pdp: marshal %s: %w", path, err)
+	client := c.httpClient
+	if pull.authorize != nil {
+		client = withoutRedirects(client)
 	}
 	_, body, err := c.doRetryableWithExecutor(ctx, func() (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(buf))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(pull.body))
 		if err != nil {
 			return nil, fmt.Errorf("pdp: build POST %s: %w", path, err)
 		}
 		req.Header.Set("Content-Type", "application/json")
+		if pull.authorize != nil {
+			header := pull.accepted
+			if header == "" {
+				header, err = pull.authorize.header(req, AuthorizePull, pull.pieces)
+				if err != nil {
+					return nil, err
+				}
+			}
+			req.Header.Set("Authorization", header)
+		}
 		return req, nil
 	}, func(req *http.Request) (*http.Response, []byte, error) {
-		resp, body, err := c.do(req, http.StatusOK, http.StatusCreated, http.StatusAccepted)
+		resp, body, err := c.doWithClient(client, req, http.StatusOK, http.StatusCreated, http.StatusAccepted)
+		if resp != nil && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated || resp.StatusCode == http.StatusAccepted) {
+			pull.accepted = req.Header.Get("Authorization")
+		}
 		if err != nil && resp != nil && resp.StatusCode == http.StatusTooManyRequests {
 			// The status and Retry-After arrive before the body, so a body
 			// read failure still reports a full queue.
@@ -255,7 +308,18 @@ func (c *Client) postPull(ctx context.Context, wire pullPiecesWire) ([]byte, err
 		}
 		return resp, body, err
 	})
-	return body, err
+	if err != nil {
+		return nil, err
+	}
+	result, err := parsePullResult(body, maps.Clone(pull.requested))
+	if err != nil && pull.authorize != nil {
+		// A malformed response may echo the credential in any field.
+		if errors.Is(err, ErrPullFailed) {
+			return result, fmt.Errorf("pdp.PullPieces: %w: %w", ErrInvalidStatus, ErrPullFailed)
+		}
+		return nil, ErrInvalidStatus
+	}
+	return result, err
 }
 
 const (
@@ -286,7 +350,9 @@ func pullQueueFullDelay(err error) time.Duration {
 // statuses when [Client.PullPieces] reports missing pieces.
 // When the provider's pull queue is full, it waits for Retry-After (one
 // minute when absent or under a second, at most five minutes) and sends
-// the request again until ctx ends.
+// the request again until ctx ends, unless FailOnQueueFull is set.
+// Authorization runs on each attempt before acceptance. Status polls in
+// the same wait reuse the accepted header.
 // An overall "complete" result can contain failed pieces when another piece
 // completed; callers requiring every piece must inspect the per-piece statuses.
 //
@@ -298,13 +364,17 @@ func (c *Client) WaitForPullComplete(
 	pollInterval time.Duration,
 	onStatus func(*PullResult),
 ) (*PullResult, error) {
+	pull, err := c.preparePull(ctx, req)
+	if err != nil {
+		return nil, err
+	}
 	if pollInterval <= 0 {
 		pollInterval = 4 * time.Second
 	}
 
 	for {
-		res, err := c.PullPieces(ctx, req)
-		if errors.Is(err, ErrPullQueueFull) {
+		res, err := c.postPull(ctx, pull)
+		if errors.Is(err, ErrPullQueueFull) && !req.FailOnQueueFull && !errors.Is(err, ErrAuthorization) {
 			delayFn := c.pullQueueFullDelayFn
 			if delayFn == nil {
 				delayFn = pullQueueFullDelay

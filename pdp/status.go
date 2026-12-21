@@ -222,9 +222,7 @@ func (c *Client) postCommit(ctx context.Context, endpoint string, payload any) (
 	if err != nil {
 		return common.Hash{}, "", err
 	}
-	client := *c.httpClient
-	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, _, err := c.doWithClient(&client, req, http.StatusCreated, http.StatusOK, http.StatusAccepted)
+	resp, _, err := c.doWithClient(withoutRedirects(c.httpClient), req, http.StatusCreated, http.StatusOK, http.StatusAccepted)
 	if err != nil {
 		return common.Hash{}, "", err
 	}

@@ -22,6 +22,9 @@ import (
 
 // UploadPieceStreamingOptions configures a single streaming upload.
 type UploadPieceStreamingOptions struct {
+	// ReadMode defaults to ReadPublic. ReadRestricted requires a provider
+	// that passes CheckRestrictedSupport before the reader is consumed.
+	ReadMode ReadMode
 	// Size is the payload byte count. When > 0 it is used to set the
 	// Content-Length request header. When 0 the request is sent with
 	// Transfer-Encoding: chunked.
@@ -85,6 +88,19 @@ func (c *Client) UploadPieceStreaming(
 		}
 	}
 
+	control, stream := c.httpClient, c.streamingHTTPClient
+	switch opts.ReadMode {
+	case "", ReadPublic:
+		opts.ReadMode = ReadPublic
+	case ReadRestricted:
+		if err := c.CheckRestrictedSupport(ctx); err != nil {
+			return nil, err
+		}
+		control, stream = withoutRedirects(control), withoutRedirects(stream)
+	default:
+		return nil, errors.New("pdp.UploadPieceStreaming: invalid read mode")
+	}
+
 	// Step 1: create upload session.
 	createURL, err := c.resolve("pdp/piece/uploads")
 	if err != nil {
@@ -94,7 +110,7 @@ func (c *Client) UploadPieceStreaming(
 	if err != nil {
 		return nil, err
 	}
-	createResp, createBody, err := c.do(createReq, http.StatusCreated)
+	createResp, createBody, err := c.doWithClient(control, createReq, http.StatusCreated)
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +141,7 @@ func (c *Client) UploadPieceStreaming(
 	if opts.Size > 0 {
 		putReq.ContentLength = opts.Size
 	}
-	_, _, putErr := c.doWithClient(c.streamingHTTPClient, putReq, http.StatusNoContent)
+	_, _, putErr := c.doWithClient(stream, putReq, http.StatusNoContent)
 	uploaded, progressPanic := counted.finish()
 	if progressPanic != nil {
 		if c.logger != nil {
@@ -161,12 +177,13 @@ func (c *Client) UploadPieceStreaming(
 		return nil, err
 	}
 	finalizeReq, err := buildJSONRequest(ctx, http.MethodPost, finalizeURL.String(), struct {
-		PieceCID string `json:"pieceCid"`
-	}{PieceCID: pieceCID.String()})
+		PieceCID string   `json:"pieceCid"`
+		Read     ReadMode `json:"read"`
+	}{PieceCID: pieceCID.String(), Read: opts.ReadMode})
 	if err != nil {
 		return nil, err
 	}
-	if _, _, err := c.do(finalizeReq, http.StatusOK, http.StatusNoContent); err != nil {
+	if _, _, err := c.doWithClient(control, finalizeReq, http.StatusOK, http.StatusNoContent); err != nil {
 		return nil, fmt.Errorf("pdp.UploadPieceStreaming: finalize: %w", err)
 	}
 

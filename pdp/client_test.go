@@ -244,7 +244,7 @@ func TestPing_ReadFailurePreservesRetryClassification(t *testing.T) {
 //
 //	POST /pdp/piece/uploads         — returns 201 + Location: /pdp/piece/uploads/{uuid}
 //	PUT  /pdp/piece/uploads/{uuid}  — stores the body; returns 204
-//	POST /pdp/piece/uploads/{uuid}  — reads {"pieceCid": "..."} finalize; returns 200
+//	POST /pdp/piece/uploads/{uuid}  — finalizes the PieceCID and read mode
 type streamingUploadHandler struct {
 	t *testing.T
 	// uuid is the identifier minted on the create request.
@@ -257,6 +257,7 @@ type streamingUploadHandler struct {
 	transferEncoding string
 	// finalizePieceCID is the pieceCid value posted in the finalize body.
 	finalizePieceCID string
+	finalizeRead     ReadMode
 	// putStatus and finalizeStatus let tests override per-step responses.
 	putStatus      int
 	finalizeStatus int
@@ -290,12 +291,14 @@ func (h *streamingUploadHandler) ServeHTTP(w http.ResponseWriter, r *http.Reques
 		w.WriteHeader(status)
 	case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/pdp/piece/uploads/"):
 		var body struct {
-			PieceCID string `json:"pieceCid"`
+			PieceCID string   `json:"pieceCid"`
+			Read     ReadMode `json:"read"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			h.t.Fatalf("decode finalize body: %v", err)
 		}
 		h.finalizePieceCID = body.PieceCID
+		h.finalizeRead = body.Read
 		status := h.finalizeStatus
 		if status == 0 {
 			status = http.StatusOK
@@ -332,6 +335,9 @@ func TestUploadPieceStreaming_ComputesPieceCID(t *testing.T) {
 	}
 	if h.finalizePieceCID != want.String() {
 		t.Errorf("finalize pieceCid=%q want %s", h.finalizePieceCID, want)
+	}
+	if h.finalizeRead != ReadPublic {
+		t.Errorf("finalize read=%q want public", h.finalizeRead)
 	}
 }
 
