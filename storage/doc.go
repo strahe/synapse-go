@@ -349,10 +349,8 @@
 //
 // For service termination, persist the [TerminateServiceSubmission] returned by
 // SubmitTerminateService or carried by [TerminateServiceError], along with the
-// required confirmation policy. Rebuild a Service or DataSetContext on the same
-// chain and record keeper, then pass that submission to WaitForTerminateService.
-// The callback can persist a submission before confirmation starts; recovery
-// after a returned error does not require a callback.
+// required confirmation policy. To resume after a restart, rebuild a Service
+// or DataSetContext on the same chain with the same record keeper.
 //
 // Pulls have no status URL. [ProviderContext.SubmitPull] and
 // [DataSetContext.SubmitPull] make one pull request and return the provider's
@@ -390,17 +388,19 @@
 //     Fix the cause and submit again.
 //   - [types.ErrTxFailed] reports failed direct execution after the requested
 //     confirmations. Inspect the data-set state before another attempt.
-//   - A relayed wait error matching [pdp.WaitForTerminateServiceNotFoundError]
-//     or [pdp.WaitForTerminateServiceRejectedError] means the provider holds no
-//     client request for the data set: it never arrived, or it failed and was
-//     discarded. If [warmstorage.Service.GetDataSet] still reports a zero
-//     PDPEndEpoch, submit again or set SkipProvider. The provider reports a
-//     request already in progress as Queued instead of starting another.
-//   - Any other submit or wait error can have an unknown outcome. Resume the
-//     retained Submission with WaitForTerminateService instead of submitting
-//     again. Accepted records that the provider or node took the submission,
-//     not that it executed; Queued records that the provider reported a
-//     termination in progress.
+//   - A missing relay status matches [pdp.WaitForTerminateServiceNotFoundError]
+//     if no hash is known, or [pdp.WaitForTerminateServiceRejectedError] if a
+//     hash was observed. If the provider reported a request already in progress
+//     (Queued), the not-found error also matches [pdp.TerminateServicePendingError].
+//     Check [warmstorage.Service.GetDataSet] for a zero PDPEndEpoch before
+//     submitting again or setting SkipProvider.
+//   - Other submit or wait errors, including timeouts and cancellation, can
+//     leave the outcome unknown. Resume with [Service.WaitForTerminateService]
+//     using a fresh context and the retained Submission.
+//
+// Accepted means the provider or node acknowledged the request. If the last
+// relay status contains either transaction hash, both hash fields in Submission
+// come from that status. Otherwise they keep their initial values.
 //
 // OnSubmitted receives the same submission after provider acceptance or direct
 // broadcast, before waiting; it does not indicate confirmation. When a configured

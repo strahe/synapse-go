@@ -46,8 +46,13 @@ var ErrNothingToFund = errors.New("payments: nothing to fund (already approved a
 // [big.NewInt](0) explicitly so an omitted amount cannot silently broadcast an
 // approval transaction.
 //
-// Pass [WithFundNeedsFwssApproval] to reuse a previously computed approval
-// decision instead of re-reading on-chain state.
+// Fund broadcasts at most one transaction. It checks the configuration,
+// amount, and approval before signing. Use [WithFundNeedsFwssApproval] to
+// supply the approval decision and skip the lookup.
+//
+// For deposits, Fund signs the permit before acquiring the transaction nonce.
+// If nonce acquisition fails, Fund sends no transaction.
+// See [sdktypes.WriteResult] for broadcast and receipt errors.
 func (s *Service) Fund(ctx context.Context, amount *big.Int, opts ...WriteOption) (*sdktypes.WriteResult, error) {
 	if err := s.checkInit(); err != nil {
 		return nil, err

@@ -16,6 +16,14 @@ import (
 // CreateDataSet creates an empty data set for this provider. The receiver
 // remains unbound; use [ProviderContext.ForDataSet] with the returned ref to
 // obtain a DataSetContext.
+//
+// Argument validation and signing happen before the create request is sent.
+// A lost or invalid response (including [pdp.ErrLocationHeader]) can leave
+// the outcome unknown even if OnSubmitted never ran. If you supplied a
+// ClientDataSetID, use [ProviderContext.FindDataSetByClientDataSetID] to
+// check for the data set. A missing record does not make a retry safe.
+// If confirmation times out, resume with [ProviderContext.WaitForDataSetCreated]
+// using the status URL and client data-set ID saved by OnSubmitted.
 func (c *ProviderContext) CreateDataSet(ctx context.Context, opts *CreateDataSetOptions) (*CreateDataSetResult, error) {
 	var clientDataSetID *types.BigInt
 	if opts != nil {

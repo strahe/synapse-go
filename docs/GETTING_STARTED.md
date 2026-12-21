@@ -189,7 +189,7 @@ selection, err := client.Storage().SelectUploadContexts(ctx,
         DataSetMetadata: map[string]string{"app": "my-app"},
     },
 )
-if err != nil && !errors.Is(err, storage.ErrInsufficientUploadContexts) {
+if err != nil {
     return err
 }
 
@@ -201,23 +201,111 @@ if err != nil {
     return err
 }
 if prep.Transaction != nil {
-    if _, err := prep.Transaction.Execute(ctx, payments.WithWait(10*time.Minute)); err != nil {
+    tx, err := prep.Transaction.Execute(ctx, payments.WithWait(10*time.Minute))
+    if err != nil {
+        if tx != nil {
+            log.Printf("funding transaction: %s", tx.Hash)
+        } else if send, ok := errors.AsType[*payments.BroadcastError](err); ok {
+            log.Printf("funding transaction: %s", send.Transaction.Hash())
+        }
         return err
     }
 }
 
 result, err := client.Storage().UploadToContexts(ctx, file, selection.Contexts, nil)
+if err != nil {
+    return err
+}
+if !result.Complete {
+    for _, attempt := range result.FailedAttempts {
+        fmt.Println("provider:", attempt.ProviderID, "failed at:", attempt.Stage)
+    }
+}
 ```
 
-When fewer providers are available than requested, selection returns the
-available contexts together with `storage.ErrInsufficientUploadContexts`; you
-can continue with them or stop. `UploadToContexts` never replaces a failed
-provider.
+If you accept fewer targets after `storage.ErrInsufficientUploadContexts`,
+`UploadToContexts` counts only those targets toward `Complete`. It never
+replaces a failed provider. Keep confirmed copies and
+[check failed attempts](#recovering-submissions) before retrying.
+
+If sending fails or the receipt wait times out, save the transaction hash
+when available. Use
+[`WaitForTransaction`](https://pkg.go.dev/github.com/strahe/synapse-go/payments#Service.WaitForTransaction)
+with a fresh context to check the outcome before funding again.
 
 List each piece's raw size in `PieceSizes`. See
 [funding estimates](https://pkg.go.dev/github.com/strahe/synapse-go/costs#hdr-Funding_estimates)
 for how `DepositNeeded` is calculated. For read-only estimates, use
 `CalculateMultiContextCosts` or `GetStorageInfo`.
+
+## Payments And Rails
+
+Check the signing account's USDFC balance and list its payment rails.
+[`AccountSummary`](https://pkg.go.dev/github.com/strahe/synapse-go/payments#AccountSummary)
+includes fixed lockup for terminated rails until final settlement.
+
+```go
+pay := client.Payments()
+token := client.ResolvedAddresses().USDFC
+summary, err := pay.AccountSummary(ctx, pay.Account())
+if err != nil {
+    return err
+}
+fmt.Println("available:", summary.AvailableFunds, "locked:", summary.TotalLockup)
+fmt.Println("lockup per epoch:", summary.LockupRatePerEpoch)
+for rail, err := range pay.IterateAllRailsAsPayer(ctx, pay.Account(), token) {
+    if err != nil {
+        return err
+    }
+    fmt.Println("rail:", rail.RailID, "terminated:", rail.IsTerminated)
+}
+```
+
+Choose a withdrawal `amount` (`*big.Int` in USDFC base units) up to
+`AvailableFunds`. Withdrawing can reduce your runway on active rails.
+By default, `Withdraw` rechecks the available balance before signing.
+
+```go
+withdrawal, err := pay.Withdraw(ctx, token, amount)
+if err != nil {
+    return err
+}
+fmt.Println("withdrawal transaction:", withdrawal.Hash)
+```
+
+Choose a `railID` (`types.BigInt`) from the list to preview settlement.
+Use the same positive cutoff epoch for the preview and the transaction.
+
+```go
+untilEpoch := summary.CurrentEpoch
+preview, err := pay.GetSettlementAmounts(ctx, railID, untilEpoch)
+if err != nil {
+    return err
+}
+fmt.Println("total:", preview.TotalSettledAmount, "net to payee:", preview.TotalNetPayeeAmount)
+```
+
+Review the amounts before calling `Settle`. The final amounts can change
+if the rail's state changes.
+
+```go
+settlement, err := pay.Settle(ctx, railID, untilEpoch)
+if err != nil {
+    return err
+}
+fmt.Println("settlement transaction:", settlement.Hash)
+```
+
+Both writes return after broadcast. See [Funding Preflight](#funding-preflight)
+for tracking a transaction by hash.
+
+[`SettleTerminatedRail`](https://pkg.go.dev/github.com/strahe/synapse-go/payments#Service.SettleTerminatedRail)
+bypasses validation and pays in full, so the preview above does not apply.
+Only the payer can use it, strictly after the rail's end epoch.
+
+[`RevokeService`](https://pkg.go.dev/github.com/strahe/synapse-go/payments#Service.RevokeService)
+clears the operator's approval and allowances. It does not settle existing
+rails or [terminate storage](#terminating-a-service).
 
 ## Contexts And Data Sets
 
@@ -276,9 +364,11 @@ After a restart, open the provider with `NewProviderContext` and call
 status URL, nonce and piece count. Give `ctx` a deadline. Multi-piece
 submissions with `WithCommitNonce` wait for a matching on-chain record.
 
-For a failed upload, check `FailedAttempt.Submission` for the provider handle.
-If the first response was lost, look for `*storage.CommitRecoveryError` in
-`FailedAttempt.Err` or the direct submission error. See
+For partial uploads, check `result.FailedAttempts` even when `err == nil`.
+For a `*storage.CommitError`, check its `FailedAttempts`.
+If the outcome is unknown, resume waiting with `FailedAttempt.Submission`
+when available. For a lost response, look for `*storage.CommitRecoveryError`
+in `FailedAttempt.Err` or the direct submission error. See
 [submission recovery](https://pkg.go.dev/github.com/strahe/synapse-go/storage#hdr-Submission_recovery)
 for how to check the original batch before retrying.
 
@@ -319,17 +409,11 @@ reports:
 
 - `TerminateServiceStagePrepare`: nothing submitted. Fix the cause before retrying.
 - `types.ErrTxFailed`: direct execution failed; inspect data-set state before retrying.
-- `pdp.WaitForTerminateServiceNotFoundError` or
-  `pdp.WaitForTerminateServiceRejectedError` on a relayed termination: the
-  provider no longer holds the request. If `client.WarmStorage().GetDataSet`
-  still reports a zero `PDPEndEpoch`, call `TerminateService` again or set
-  `SkipProvider`.
-- Other errors may have unknown outcomes. Resume `Submission` with
-  `WaitForTerminateService` instead of submitting again.
+- If the outcome is unknown, pass the retained `Submission` to
+  `WaitForTerminateService` with a fresh context before considering a retry.
 
-See
-[service termination](https://pkg.go.dev/github.com/strahe/synapse-go/storage#hdr-Service_termination)
-for details.
+See [service termination](https://pkg.go.dev/github.com/strahe/synapse-go/storage#hdr-Service_termination)
+for timeouts and missing relay status.
 
 ## Services
 
@@ -338,7 +422,7 @@ for details.
 | Service | Use it for |
 |---------|------------|
 | `Storage()` | Upload, download, prepare, contexts, data sets |
-| `Payments()` | USDFC balances, account summary, deposits, withdrawals, approvals, rails |
+| `Payments()` | USDFC balances, account summary, deposits, withdrawals, approvals, rails, settlement |
 | `Costs()` | Upload cost, lockup, and deposit estimates |
 | `WarmStorage()` | FWSS data set metadata, pricing, approved-provider discovery, termination |
 | `SPRegistry()` | Provider discovery and PDP capability lookup |
