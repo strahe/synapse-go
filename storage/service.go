@@ -435,7 +435,11 @@ func (s *Service) Upload(ctx context.Context, r io.Reader, opts *UploadOptions) 
 		opts = s.withSourceMetadata(opts)
 	}
 	opts = s.resolveWithCDN(opts)
-	opts.DataSetMetadata, err = normalizedDataSetMetadata(opts.DataSetMetadata, *opts.WithCDN)
+	opts.DataSetMetadata, err = normalizedDataSetMetadata(opts.DataSetMetadata, *opts.WithCDN, opts.ReadMode)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	opts.ReadMode, err = readModeFromMetadata(opts.DataSetMetadata)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
@@ -450,6 +454,10 @@ func (s *Service) Upload(ctx context.Context, r io.Reader, opts *UploadOptions) 
 		return nil, fmt.Errorf("%s: %w: resolver returned %d contexts for %d copies", op, ErrInvalidArgument, len(contexts), opts.Copies)
 	}
 	if err := validateExcludedStorageContexts(op, contexts, opts.ExcludeProviderIDs); err != nil {
+		return nil, err
+	}
+	contexts = append([]StorageContext(nil), contexts...)
+	if err := resolveUploadTargets(ctx, op, contexts, opts.ReadMode); err != nil {
 		return nil, err
 	}
 	if err := s.validateUploadContextsWritable(ctx, contexts); err != nil {
@@ -482,6 +490,9 @@ func (s *Service) UploadToContexts(ctx context.Context, r io.Reader, contexts []
 	}
 	contexts = append([]StorageContext(nil), contexts...)
 	if err := s.validateStorageContexts(op, contexts); err != nil {
+		return nil, err
+	}
+	if err := resolveUploadTargets(ctx, op, contexts, ""); err != nil {
 		return nil, err
 	}
 	if err := s.validateUploadContextsWritable(ctx, contexts); err != nil {
@@ -640,6 +651,7 @@ func selectUploadContextsOptionsFromUpload(opts *UploadOptions) SelectUploadCont
 	}
 	return SelectUploadContextsOptions{
 		Copies:                 opts.Copies,
+		ReadMode:               opts.ReadMode,
 		ExcludeProviderIDs:     cloneBigIntSlice(opts.ExcludeProviderIDs),
 		DataSetMetadata:        cloneStringMap(opts.DataSetMetadata),
 		AllowUnendorsedPrimary: opts.AllowUnendorsedPrimary,
@@ -651,7 +663,9 @@ func selectProviderContextOptionsForReplacement(opts *UploadOptions, usedProvide
 	excluded := make([]types.BigInt, 0, len(usedProviders))
 	var metadata map[string]string
 	var withCDN *bool
+	var mode ReadMode
 	if opts != nil {
+		mode = opts.ReadMode
 		excluded = dedupeIDs(cloneBigIntSlice(opts.ExcludeProviderIDs))
 		metadata = cloneStringMap(opts.DataSetMetadata)
 		withCDN = copyBoolPtr(opts.WithCDN)
@@ -670,6 +684,7 @@ func selectProviderContextOptionsForReplacement(opts *UploadOptions, usedProvide
 	}
 	return SelectProviderContextOptions{
 		ExcludeProviderIDs: excluded,
+		ReadMode:           mode,
 		DataSetMetadata:    metadata,
 		WithCDN:            withCDN,
 	}

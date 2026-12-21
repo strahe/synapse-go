@@ -947,6 +947,88 @@ func TestGetClientDataSets(t *testing.T) {
 	}
 }
 
+func TestGetDataSetWithMetadataSnapshot(t *testing.T) {
+	s, mc := newTestService(t)
+	s.maxMulticallCalls = 1
+	id := types.NewBigInt(42)
+	mc.setFWSSReply(t, "getDataSetV2", dataSetInfoView(42))
+	// The record and its read mode disappear together in the next block.
+	inSnapshot := false
+	mc.multicallFn = func(data []byte) ([]byte, error) {
+		inSnapshot = true
+		defer func() { inSnapshot = false }()
+		return mc.handleMulticall(data)
+	}
+	mc.handlers["getAllDataSetMetadata"] = func([]byte) ([]byte, error) {
+		if !inSnapshot {
+			return mc.viewABI.Methods["getAllDataSetMetadata"].Outputs.Pack([]string{}, []string{})
+		}
+		return mc.viewABI.Methods["getAllDataSetMetadata"].Outputs.Pack([]string{"read"}, []string{"restricted"})
+	}
+	info, metadata, err := s.GetDataSetWithMetadata(t.Context(), id)
+	if err != nil || info == nil || !info.DataSetID.Equal(id) || metadata["read"] != "restricted" {
+		t.Fatalf("info=%+v metadata=%v err=%v", info, metadata, err)
+	}
+	if !slices.Equal(mc.multicallSizes, []int{2}) {
+		t.Fatalf("multicall sizes=%v, want one atomic pair", mc.multicallSizes)
+	}
+	for method, target := range map[string]common.Address{
+		"getDataSetV2": s.fwssAddr, "getAllDataSetMetadata": s.viewAddr,
+	} {
+		data := mc.lastIn[method]
+		if mc.fwssTargets[method] != target || len(data) != 36 || new(big.Int).SetBytes(data[4:]).Cmp(id.Big()) != 0 {
+			t.Fatalf("%s target=%s data=%x, want target=%s id=%s", method, mc.fwssTargets[method], data, target, id.String())
+		}
+	}
+}
+
+func TestGetDataSetWithMetadataEmptyOrMissing(t *testing.T) {
+	s, mc := newTestService(t)
+	id := types.NewBigInt(42)
+	mc.setViewReply(t, "getAllDataSetMetadata", []string{}, []string{})
+	mc.setFWSSReply(t, "getDataSetV2", dataSetInfoView(42))
+	info, metadata, err := s.GetDataSetWithMetadata(t.Context(), id)
+	if err != nil || info == nil || metadata == nil || len(metadata) != 0 {
+		t.Fatalf("present: info=%+v metadata=%v err=%v", info, metadata, err)
+	}
+	mc.setFWSSReply(t, "getDataSetV2", dataSetInfoView(0))
+	info, metadata, err = s.GetDataSetWithMetadata(t.Context(), id)
+	if !errors.Is(err, ErrNotFound) || info != nil || metadata != nil {
+		t.Fatalf("deleted: info=%+v metadata=%v err=%v", info, metadata, err)
+	}
+}
+
+func TestGetDataSetWithMetadataRejectsIncompleteSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*testing.T, *mockCaller)
+	}{
+		{"wrong data set", func(t *testing.T, m *mockCaller) {
+			m.setFWSSReply(t, "getDataSetV2", dataSetInfoView(43))
+		}},
+		{"failed metadata read", func(_ *testing.T, m *mockCaller) {
+			m.errs["getAllDataSetMetadata"] = errors.New("unavailable")
+		}},
+		{"mismatched metadata", func(t *testing.T, m *mockCaller) {
+			m.setViewReply(t, "getAllDataSetMetadata", []string{"read"}, []string{})
+		}},
+		{"ambiguous metadata", func(t *testing.T, m *mockCaller) {
+			m.setViewReply(t, "getAllDataSetMetadata", []string{"read", "read"}, []string{"restricted", "public"})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, mc := newTestService(t)
+			mc.setFWSSReply(t, "getDataSetV2", dataSetInfoView(42))
+			mc.setViewReply(t, "getAllDataSetMetadata", []string{}, []string{})
+			tc.setup(t, mc)
+			info, metadata, err := s.GetDataSetWithMetadata(t.Context(), types.NewBigInt(42))
+			if err == nil || errors.Is(err, ErrNotFound) || info != nil || metadata != nil {
+				t.Fatalf("info=%+v metadata=%v err=%v", info, metadata, err)
+			}
+		})
+	}
+}
+
 func TestGetAllDataSetMetadata(t *testing.T) {
 	s, mc := newTestService(t)
 	mc.setViewReply(t, "getAllDataSetMetadata", []string{"source", "withCDN"}, []string{"app", ""})

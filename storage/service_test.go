@@ -1203,7 +1203,7 @@ func TestManagerUpload_ReplacementKeepsImmutableClientDataSetID(t *testing.T) {
 	replacementProvider := testProvider()
 	replacementProvider.ServiceURL = "https://secondary-b.example.com"
 	replacement, err := newDataSetContext(replacementProvider, replacementClient, mustTestSigner(t), testDataSetRef(dsID, clientDataSetID),
-		WithFWSSDataSetReader(defaultTermsReader{}),
+		WithFWSSDataSetReader(defaultTermsReader{ref: testDataSetRef(dsID, clientDataSetID)}),
 		WithPayer(testPayer()),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
@@ -1273,7 +1273,7 @@ func TestManagerUpload_ReplacementReaderFailureAdvancesToNextProvider(t *testing
 		t.Fatalf("NewDataSetRef: %v", err)
 	}
 	replacementCtx, err := newDataSetContext(replacementProvider, &fakePDPProviderClient{}, mustTestSigner(t), replacementRef,
-		WithFWSSDataSetReader(defaultTermsReader{}),
+		WithFWSSDataSetReader(defaultTermsReader{ref: replacementRef}),
 		WithPayer(testPayer()),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),

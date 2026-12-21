@@ -41,6 +41,7 @@ func TestUploadOptionsPublicSurface(t *testing.T) {
 				{name: "Copies", typ: reflect.TypeFor[int]()},
 				{name: "PieceMetadata", typ: reflect.TypeFor[map[string]string]()},
 				{name: "DataSetMetadata", typ: reflect.TypeFor[map[string]string]()},
+				{name: "ReadMode", typ: reflect.TypeFor[ReadMode]()},
 				{name: "ExcludeProviderIDs", typ: reflect.TypeFor[[]types.BigInt]()},
 				{name: "AllowUnendorsedPrimary", typ: reflect.TypeFor[bool]()},
 				{name: "WithCDN", typ: reflect.TypeFor[*bool]()},

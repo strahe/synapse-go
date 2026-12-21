@@ -40,6 +40,19 @@
 // capitalization, unknown or duplicate fields, and incomplete objects are
 // rejected. Submission values are runtime results, not persistence schemas.
 //
+// # Data set access
+//
+// [ReadMode] selects the read policy for new data sets. The zero value
+// inherits the "read" metadata, defaulting to public. An explicit public
+// mode adds no metadata key. Conflicting modes and restricted data sets
+// with CDN enabled are invalid.
+//
+// Existing data sets take their policy from the record and metadata at
+// the same chain state. [Service.NewDataSetContext] resolves them on open.
+// [ProviderContext.ForDataSet] is offline. Before a write, a manually bound
+// context requires a [DataSetSnapshotReader] supplied via [WithFWSSDataSetReader].
+// Missing or inconsistent records fail before transferring data.
+//
 // # Upload batching
 //
 // The root synapse Client enables commit batching for high-level Upload calls

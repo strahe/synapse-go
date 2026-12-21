@@ -58,6 +58,10 @@ func checkSharedDataSetConfirmation(t *testing.T, order [3]int) {
 		},
 		addedFn: recordedPieces(42, 8, 9),
 	}
+	reader.snapshotFn = func(ctx context.Context, id types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
+		info, err := reader.findFn(ctx, testPayer(), reader.gotClientDataSetID)
+		return info, map[string]string{}, err
+	}
 	var creates, adds int
 	provider := &fakePDPProviderClient{
 		uploadStreamingFn: streamBatchTestPiece,

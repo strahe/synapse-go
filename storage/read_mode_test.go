@@ -1,0 +1,121 @@
+package storage
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"testing"
+
+	"github.com/strahe/synapse-go/types"
+	"github.com/strahe/synapse-go/warmstorage"
+)
+
+func TestReadModeMetadata(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		mode    ReadMode
+		md      map[string]string
+		cdn     bool
+		want    map[string]string
+		invalid bool
+	}{
+		{"default", "", nil, false, nil, false},
+		{"explicit public", ReadPublic, map[string]string{"source": "app"}, false, map[string]string{"source": "app"}, false},
+		{"explicit restricted", ReadRestricted, map[string]string{"source": "app"}, false, map[string]string{"source": "app", "read": "restricted"}, false},
+		{"inherit restricted", "", map[string]string{"read": " Restricted "}, false, map[string]string{"read": " Restricted "}, false},
+		{"same mode", ReadRestricted, map[string]string{"read": " RESTRICTED "}, false, map[string]string{"read": " RESTRICTED "}, false},
+		{"empty value", ReadPublic, map[string]string{"read": ""}, false, map[string]string{"read": ""}, false},
+		{"public conflict", ReadPublic, map[string]string{"read": "restricted"}, false, nil, true},
+		{"restricted conflict", ReadRestricted, map[string]string{"read": ""}, false, nil, true},
+		{"invalid mode", "other", nil, false, nil, true},
+		{"invalid metadata", "", map[string]string{"read": "other"}, false, nil, true},
+		{"CDN", ReadRestricted, nil, true, nil, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			original := maps.Clone(tt.md)
+			got, err := normalizedDataSetMetadata(tt.md, tt.cdn, tt.mode)
+			if (err != nil) != tt.invalid || tt.invalid && !errors.Is(err, ErrInvalidArgument) || !maps.Equal(got, tt.want) {
+				t.Fatalf("metadata=%v err=%v", got, err)
+			}
+			if got != nil {
+				got["test"] = "changed"
+			}
+			if !maps.Equal(original, tt.md) {
+				t.Fatal("mutated caller metadata")
+			}
+		})
+	}
+}
+
+func TestManualBindingRequiresMatchingSnapshot(t *testing.T) {
+	ref := testDataSetRef(testID(42), testID(7))
+	fail := errors.New("snapshot unavailable")
+	for _, tt := range []struct {
+		name   string
+		reader FWSSDataSetReader
+		want   error
+	}{
+		{"unknown", nil, ErrUninitialized},
+		{"not found", &fakeFWSSDataSetReader{infoErr: warmstorage.ErrNotFound}, warmstorage.ErrNotFound},
+		{"read failure", &fakeFWSSDataSetReader{infoErr: fail}, fail},
+		{"other owner", &fakeFWSSDataSetReader{info: &warmstorage.DataSetInfo{DataSetID: ref.DataSetID(), ProviderID: testID(1), ClientDataSetID: testID(7)}}, ErrInvalidArgument},
+		{"other target", defaultTermsReader{ref: testDataSetRef(testID(42), testID(8))}, ErrInvalidArgument},
+		{"explicit conflict", &restrictedCommitReader{defaultTermsReader: defaultTermsReader{ref: ref}}, ErrInvalidArgument},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			target, err := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(tt.reader), WithReadMode(ReadPublic)).ForDataSet(ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data := new(readCountingReader)
+			ctx := t.Context()
+			if _, err := target.Store(ctx, data, nil); !errors.Is(err, tt.want) {
+				t.Fatalf("Store: %v", err)
+			}
+			if _, err := target.Upload(ctx, data, nil); !errors.Is(err, tt.want) {
+				t.Fatalf("Upload: %v", err)
+			}
+			if _, err := newTestService().UploadToContexts(ctx, data, []StorageContext{target}, nil); !errors.Is(err, tt.want) {
+				t.Fatalf("UploadToContexts: %v", err)
+			}
+			if data.reads != 0 {
+				t.Fatalf("read input %d times", data.reads)
+			}
+		})
+	}
+}
+
+func TestForDataSetUsesIndependentChainModes(t *testing.T) {
+	reader := &fakeFWSSDataSetReader{snapshotFn: func(_ context.Context, id types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
+		metadata := map[string]string{}
+		if id.Equal(testID(43)) {
+			metadata["read"] = "restricted"
+		}
+		return activePrepareDataSetInfo(id), metadata, nil
+	}}
+	provider := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(reader))
+	for _, id := range []uint64{43, 42} {
+		bound, err := provider.ForDataSet(testDataSetRef(testID(id), types.BigInt{}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := bound.resolveReadMode(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (got.core.readMode == ReadRestricted) != (id == 43) || !got.core.readConfirmed || bound.core.readConfirmed || provider.core.readMode != ReadPublic {
+			t.Fatalf("data set %d resolved to %q or changed the source", id, got.core.readMode)
+		}
+	}
+}
+
+func TestSharedDataSetRequiresExactReadMetadata(t *testing.T) {
+	ref := testCommitDataSetRef(1, 42)
+	reader := &fakeFWSSDataSetReader{snapshotFn: func(_ context.Context, id types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
+		return activePrepareDataSetInfo(id), map[string]string{"read": "public"}, nil
+	}}
+	provider := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(reader))
+	if _, err := resolveSharedTarget(t.Context(), provider, ref); !errors.Is(err, ErrDataSetCorrelationConflict) {
+		t.Fatalf("shared metadata mismatch: %v", err)
+	}
+}

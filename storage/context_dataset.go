@@ -171,6 +171,9 @@ func sameRecoveryCorrelation(left, right *warmstorage.DataSetInfo) bool {
 
 func (c *ProviderContext) submitCreateDataSet(ctx context.Context, requestedClientDataSetID *types.BigInt) (CreateDataSetSubmission, error) {
 	const op = "storage.ProviderContext.CreateDataSet"
+	if err := ensurePublic(c.core.readMode); err != nil {
+		return CreateDataSetSubmission{}, err
+	}
 	extraData, clientDataSetID, err := c.signCreateDataSet(ctx, op, requestedClientDataSetID)
 	if err != nil {
 		return CreateDataSetSubmission{}, err

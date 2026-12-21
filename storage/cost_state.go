@@ -67,7 +67,7 @@ func (s *Service) loadDataSetCost(ctx context.Context, payer common.Address, blo
 	if err := validateUploadRecord(id, info); err != nil && (!target.shared || !ended) {
 		return err
 	}
-	if err := validateCostIdentity(info, payer, ref.Provider.ID, target.clientID); err != nil {
+	if err := validateDataSetIdentity(info, payer, ref.Provider.ID, target.clientID); err != nil {
 		return err
 	}
 	if ended {
@@ -111,7 +111,7 @@ func (s *Service) loadDataSetCost(ctx context.Context, payer common.Address, blo
 	return nil
 }
 
-func validateCostIdentity(info *warmstorage.DataSetInfo, payer common.Address, providerID types.BigInt, clientID *types.BigInt) error {
+func validateDataSetIdentity(info *warmstorage.DataSetInfo, payer common.Address, providerID types.BigInt, clientID *types.BigInt) error {
 	switch {
 	case info.Payer != payer:
 		return fmt.Errorf("%w: data set is not owned by payer %s", ErrInvalidArgument, payer)

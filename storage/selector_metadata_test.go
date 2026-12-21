@@ -149,6 +149,98 @@ func TestServiceResolverSelectUploadContexts_ExactMetadata(t *testing.T) {
 	}
 }
 
+func TestServiceResolverOpensWithChainMetadata(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		metadata map[string]string
+		withCDN  bool
+		wantErr  bool
+	}{
+		{"restricted", map[string]string{"read": " Restricted "}, false, false},
+		{"public CDN disabled for reading", map[string]string{"withCDN": ""}, false, false},
+		{"restricted with CDN requested", map[string]string{"read": "restricted"}, true, true},
+		{"restricted with CDN marker", map[string]string{"read": "restricted", "withCDN": ""}, false, true},
+		{"unknown mode", map[string]string{"read": "other"}, false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resolver := newTestServiceResolver(t, serviceResolverFixture{
+				activeProviders: []spregistry.PDPProvider{testPDPProvider(testID(1), "https://sp.example.com")},
+				dataSetsByID: map[string]*warmstorage.DataSetInfo{
+					testIDKey(11): {DataSetID: testID(11), ProviderID: testID(1), Payer: testPayer()},
+				},
+				dataSetMetadata: map[string]map[string]string{testIDKey(11): tt.metadata},
+			})
+			got, err := resolver.ResolveDataSetContext(t.Context(), testID(11), NewDataSetContextOptions{WithCDN: &tt.withCDN})
+			if tt.wantErr {
+				if !errors.Is(err, ErrInvalidArgument) || got != nil {
+					t.Fatalf("target=%v error=%v, want invalid argument", got, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !got.core.readConfirmed || got.CDNEnabled() || !maps.Equal(got.DataSetMetadata(), tt.metadata) {
+				t.Fatalf("confirmed=%v CDN=%v metadata=%v", got.core.readConfirmed, got.CDNEnabled(), got.DataSetMetadata())
+			}
+		})
+	}
+}
+
+func TestServiceResolverRequiresCombinedSnapshot(t *testing.T) {
+	resolver := newTestServiceResolver(t, serviceResolverFixture{
+		activeProviders: []spregistry.PDPProvider{testPDPProvider(testID(1), "https://sp.example.com")},
+		dataSetsByID: map[string]*warmstorage.DataSetInfo{
+			testIDKey(11): {DataSetID: testID(11), ProviderID: testID(1), Payer: testPayer()},
+		},
+	})
+	resolver.warmStorage = struct{ DataSetCatalog }{resolver.warmStorage}
+	got, err := resolver.ResolveDataSetContext(t.Context(), testID(11), NewDataSetContextOptions{})
+	if !errors.Is(err, ErrUninitialized) || got != nil {
+		t.Fatalf("opened data set without snapshot: %v, %v", got, err)
+	}
+}
+
+func TestServiceResolverRejectsStaleDiscovery(t *testing.T) {
+	info := warmstorage.DataSetInfo{
+		Payer: testPayer(), DataSetID: testID(11), ProviderID: testID(1),
+		ClientDataSetID: testID(101), StorageTermsID: new(common.Hash),
+	}
+	for _, change := range []string{"metadata", "payer", "provider", "client ID", "record ID", "terminated"} {
+		t.Run(change, func(t *testing.T) {
+			current := info
+			metadata := map[string]string{}
+			switch change {
+			case "metadata":
+				metadata["read"] = "restricted"
+			case "payer":
+				current.Payer = common.HexToAddress("0x9999")
+			case "provider":
+				current.ProviderID = testID(2)
+			case "client ID":
+				current.ClientDataSetID = testID(102)
+			case "record ID":
+				current.DataSetID = testID(12)
+			case "terminated":
+				current.PDPEndEpoch = 23
+			}
+			resolver := newTestServiceResolver(t, serviceResolverFixture{
+				approvedProviderIDs: []types.BigInt{info.ProviderID},
+				activeProviders:     []spregistry.PDPProvider{testPDPProvider(info.ProviderID, "https://sp.example.com")},
+				detailedDataSets: []*warmstorage.EnhancedDataSetInfo{{
+					DataSetInfo: info, IsLive: true, IsManaged: true,
+				}},
+				dataSetsByID:    map[string]*warmstorage.DataSetInfo{testIDKey(11): &current},
+				dataSetMetadata: map[string]map[string]string{testIDKey(11): metadata},
+			})
+			selection, err := resolver.SelectUploadContexts(t.Context(), SelectUploadContextsOptions{Copies: 1})
+			if err == nil || selection != nil {
+				t.Fatalf("accepted stale target: %v", selection)
+			}
+		})
+	}
+}
+
 func TestServiceResolver_MetadataFetchStopsAtFirstWritableMatch(t *testing.T) {
 	providerID := testID(1)
 	fixture := serviceResolverFixture{

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -1522,6 +1523,35 @@ func (f *fakeDataSetCatalog) GetDataSet(_ context.Context, dataSetID types.BigIn
 	return &cloned, nil
 }
 
+func (f *fakeDataSetCatalog) GetDataSetWithMetadata(ctx context.Context, id types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
+	metadata, err := f.GetAllDataSetMetadata(ctx, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	found := func(info warmstorage.DataSetInfo, md map[string]string) (*warmstorage.DataSetInfo, map[string]string, error) {
+		if info.Payer == (common.Address{}) {
+			info.Payer = testPayer()
+		}
+		snapshot := make(map[string]string, len(md))
+		maps.Copy(snapshot, md)
+		return &info, snapshot, nil
+	}
+	if info := f.fixture.dataSetsByID[idconv.Key(id)]; info != nil {
+		return found(*info, metadata)
+	}
+	for _, detailed := range f.fixture.detailedDataSets {
+		if detailed != nil && detailed.DataSetID.Equal(id) {
+			return found(detailed.DataSetInfo, detailed.Metadata)
+		}
+	}
+	for _, info := range f.fixture.clientDataSets {
+		if info != nil && info.DataSetID.Equal(id) {
+			return found(*info, metadata)
+		}
+	}
+	return nil, nil, warmstorage.ErrNotFound
+}
+
 func (f *fakeDataSetCatalog) GetAllDataSetMetadata(_ context.Context, dataSetID types.BigInt) (map[string]string, error) {
 	if f.fixture.dataSetMetadata == nil {
 		return map[string]string{}, nil
@@ -1606,6 +1636,7 @@ func newResolvedTestContext(provider Provider, opts ContextFactoryOptions) (*Pro
 		&fakePDPProviderClient{},
 		nil,
 		WithDataSetMetadata(opts.DataSetMetadata),
+		WithReadMode(opts.ReadMode),
 		WithCDN(opts.WithCDN),
 		WithLegacyPieceStorageIDLimit(opts.LegacyPieceStorageIDLimit),
 	)

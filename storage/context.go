@@ -131,6 +131,9 @@ type contextCore struct {
 	uploadBatcher                *UploadBatcher
 
 	dataSetMetadata map[string]string
+	readMode        ReadMode
+	readExplicit    bool
+	readConfirmed   bool
 
 	// Optional read/write collaborators used by lifecycle methods that read
 	// PDP/FWSS state (GetScheduledRemovals, PieceStatus, DeletePiece by CID,
@@ -191,11 +194,14 @@ func newProviderContext(provider Provider, client pdpProviderClient, storageSign
 			opt(core)
 		}
 	}
-	metadata, err := normalizedDataSetMetadata(core.dataSetMetadata, core.withCDN)
+	_, present := core.dataSetMetadata[readMetadataKey]
+	core.readExplicit = core.readMode != "" || present
+	metadata, err := normalizedDataSetMetadata(core.dataSetMetadata, core.withCDN, core.readMode)
 	if err != nil {
 		return nil, fmt.Errorf("storage.NewProviderContext: %w", err)
 	}
 	core.dataSetMetadata = metadata
+	core.readMode, _ = readModeFromMetadata(metadata)
 	if !core.legacyPieceStorageIDLimitSet {
 		if network, err := chain.FromID(int64(core.chainID)); err == nil {
 			core.legacyPieceStorageIDLimit = network.LegacyPieceStorageIDLimit()
@@ -334,7 +340,8 @@ func WithFWSSTerminator(t FWSSTerminator) ContextOption {
 // to existing data sets. It also enables creation recovery and on-chain
 // confirmation of SDK-signed commits. Use a deadline when waiting for those
 // commits: provider status errors alone do not stop confirmation. The reader
-// must use the context's chain and record keeper.
+// must use the context's chain and record keeper. For manually bound targets it
+// must also implement [DataSetSnapshotReader] to resolve read access before writing.
 func WithFWSSDataSetReader(r FWSSDataSetReader) ContextOption {
 	return func(c *contextCore) { c.dataSetReader = normalizeOptional(r) }
 }
@@ -362,7 +369,11 @@ func (c *ProviderContext) Store(ctx context.Context, r io.Reader, opts *StoreOpt
 
 // Store streams data to the provider and waits for it to be parked.
 func (c *DataSetContext) Store(ctx context.Context, r io.Reader, opts *StoreOptions) (*StoreResult, error) {
-	return c.core.store(ctx, "storage.DataSetContext.Store", r, opts)
+	target, err := c.resolveReadMode(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return target.core.store(ctx, "storage.DataSetContext.Store", r, opts)
 }
 
 // store streams data to the provider and waits for it to be parked.
@@ -380,6 +391,9 @@ func (c *contextCore) store(ctx context.Context, op string, r io.Reader, opts *S
 		if _, err := piece.ParseV2(opts.PieceCID); err != nil {
 			return nil, fmt.Errorf("%s: invalid PieceCID: %w", op, err)
 		}
+	}
+	if err := ensurePublic(c.readMode); err != nil {
+		return nil, err
 	}
 	size := detectSize(r, opts.PieceCID)
 	res, err := c.client.UploadPieceStreaming(ctx, r, pdp.UploadPieceStreamingOptions{
@@ -661,7 +675,11 @@ func (c *DataSetContext) Pull(ctx context.Context, req PullRequest) (*PullResult
 }
 
 func (c *DataSetContext) pull(ctx context.Context, req PullRequest, failWhenQueueFull bool) (*PullResult, error) {
-	return c.core.pull(ctx, "storage.DataSetContext.Pull", &c.ref, req, failWhenQueueFull)
+	target, err := c.resolveReadMode(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return target.core.pull(ctx, "storage.DataSetContext.Pull", &c.ref, req, failWhenQueueFull)
 }
 
 // SubmitPull makes one pull request for the bound data set and returns the
@@ -679,7 +697,11 @@ func (c *DataSetContext) SubmitPull(ctx context.Context, req PullRequest) (*Pull
 	if c == nil || c.core == nil {
 		return nil, fmt.Errorf("storage.DataSetContext.SubmitPull: %w: nil context", ErrInvalidArgument)
 	}
-	return c.core.submitPull(ctx, "storage.DataSetContext.SubmitPull", &c.ref, req)
+	target, err := c.resolveReadMode(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return target.core.submitPull(ctx, "storage.DataSetContext.SubmitPull", &c.ref, req)
 }
 
 // pull waits for req to end. With failWhenQueueFull, a provider whose pull
@@ -741,6 +763,9 @@ func (c *contextCore) submitPull(ctx context.Context, op string, ref *DataSetRef
 
 // buildPullRequest validates req and resolves its source URLs.
 func (c *contextCore) buildPullRequest(op string, ref *DataSetRef, req PullRequest) (pdp.PullRequest, error) {
+	if err := ensurePublic(c.readMode); err != nil {
+		return pdp.PullRequest{}, err
+	}
 	if len(req.Pieces) == 0 {
 		return pdp.PullRequest{}, fmt.Errorf("%s: %w: no pieces provided", op, ErrInvalidArgument)
 	}
@@ -772,7 +797,7 @@ func (c *contextCore) buildPullRequest(op string, ref *DataSetRef, req PullReque
 	if ref != nil {
 		id := copyBigInt(ref.dataSetID)
 		pdpReq.DataSetID = &id
-	} else if _, err := decodeCreateAndAddAuthorization(op, pdpReq.ExtraData, c.withCDN); err != nil {
+	} else if _, err := decodeCreateAndAddAuthorization(op, pdpReq.ExtraData, c.withCDN, c.readMode); err != nil {
 		return pdp.PullRequest{}, err
 	}
 
@@ -873,6 +898,10 @@ func (c *contextCore) validateWritableDataSet(ctx context.Context, op string, re
 	if err := checkUploadDataSet(ctx, c.dataSetReader, ref.dataSetID); err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
+	return c.validateDataSet(ctx, op, ref)
+}
+
+func (c *contextCore) validateDataSet(ctx context.Context, op string, ref *DataSetRef) error {
 	if c.dataSetValidator != nil {
 		if err := c.dataSetValidator.ValidateDataSet(ctx, ref.dataSetID); err != nil {
 			return fmt.Errorf("%s: validate data set %s: %w", op, ref.dataSetID.String(), err)
@@ -1018,20 +1047,6 @@ func (c *contextCore) signHashFunc() func([]byte) ([]byte, error) {
 	return func(hash []byte) ([]byte, error) {
 		return c.signer.SignHash(hash)
 	}
-}
-
-func normalizedDataSetMetadata(metadata map[string]string, withCDN bool) (map[string]string, error) {
-	if _, exists := metadata[cdnMetadataKey]; exists && !withCDN {
-		return nil, fmt.Errorf("%w: withCDN metadata requires CDN to be enabled", ErrInvalidArgument)
-	}
-	out := cloneStringMap(metadata)
-	if withCDN {
-		if out == nil {
-			out = make(map[string]string, 1)
-		}
-		out[cdnMetadataKey] = ""
-	}
-	return out, nil
 }
 
 func pieceMetadataEntries(metadata map[string]string) ([]ityped.MetadataEntry, error) {

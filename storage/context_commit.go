@@ -257,6 +257,24 @@ func (c *DataSetContext) waitForSubmission(ctx context.Context, submission Commi
 	)
 }
 
+func (c *contextCore) resolveCommitTarget(ctx context.Context, op string, ref *DataSetRef) (*contextCore, error) {
+	if ref == nil || c.readConfirmed {
+		return c, c.validateWritableDataSet(ctx, op, ref)
+	}
+	info, metadata, err := readDataSetSnapshot(ctx, c.dataSetReader, ref.dataSetID)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	if err := validateUploadRecord(ref.dataSetID, info); err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	target, err := (&DataSetContext{core: c, ref: *ref}).bindReadMode(info, metadata)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	return target.core, target.core.validateDataSet(ctx, op, ref)
+}
+
 func (c *contextCore) submitCommit(
 	ctx context.Context,
 	op string,
@@ -273,7 +291,11 @@ func (c *contextCore) submitCommit(
 	if err != nil {
 		return nil, err
 	}
-	if err := c.validateWritableDataSet(ctx, op, ref); err != nil {
+	c, err = c.resolveCommitTarget(ctx, op, ref)
+	if err != nil {
+		return nil, err
+	}
+	if err := ensurePublic(c.readMode); err != nil {
 		return nil, err
 	}
 
@@ -288,7 +310,7 @@ func (c *contextCore) submitCommit(
 		if !identityComplete(c.identity()) {
 			return nil, fmt.Errorf("%s: %w: create-and-add requires a complete context identity", op, ErrInvalidArgument)
 		}
-		clientDataSetID, err = decodeCreateAndAddIdentity(op, extraData, c.payer, c.withCDN)
+		clientDataSetID, err = decodeCreateAndAddIdentity(op, extraData, c.payer, c.withCDN, c.readMode)
 		if err != nil {
 			return nil, err
 		}
@@ -419,7 +441,7 @@ func validateCommitPieceCIDs(op string, pieceCIDs []cid.Cid) error {
 	return nil
 }
 
-func decodeCreateAndAddAuthorization(op string, extraData []byte, withCDN bool) ([]any, error) {
+func decodeCreateAndAddAuthorization(op string, extraData []byte, withCDN bool, mode ReadMode) ([]any, error) {
 	outer, err := createAndAddArgs.Unpack(extraData)
 	if err != nil || len(outer) != 2 {
 		return nil, fmt.Errorf("%s: %w: invalid create-and-add extraData", op, ErrInvalidArgument)
@@ -450,18 +472,32 @@ func decodeCreateAndAddAuthorization(op string, extraData []byte, withCDN bool) 
 	if !keysOK || !valuesOK || len(keys) != len(values) {
 		return nil, fmt.Errorf("%s: %w: invalid create-dataset metadata", op, ErrInvalidArgument)
 	}
-	hasCDN := false
+	var hasCDN, hasRead bool
+	var read string
 	for i, key := range keys {
-		if key != cdnMetadataKey {
-			continue
+		switch key {
+		case cdnMetadataKey:
+			if hasCDN || values[i] != "" {
+				return nil, fmt.Errorf("%s: %w: invalid withCDN marker in extraData", op, ErrInvalidArgument)
+			}
+			hasCDN = true
+		case readMetadataKey:
+			if hasRead {
+				return nil, fmt.Errorf("%s: %w: duplicate read key in extraData", op, ErrInvalidArgument)
+			}
+			hasRead = true
+			read = values[i]
 		}
-		if hasCDN || values[i] != "" {
-			return nil, fmt.Errorf("%s: %w: invalid withCDN marker in extraData", op, ErrInvalidArgument)
-		}
-		hasCDN = true
 	}
 	if hasCDN != withCDN {
 		return nil, fmt.Errorf("%s: %w: create-and-add CDN setting does not match context", op, ErrInvalidArgument)
+	}
+	signedMode, err := parseReadMode(read)
+	if err != nil {
+		return nil, fmt.Errorf("%s: read mode in extraData: %w", op, err)
+	}
+	if signedMode != mode {
+		return nil, fmt.Errorf("%s: %w: create-and-add read mode does not match context", op, ErrInvalidArgument)
 	}
 	if _, err := addPiecesArgs.Unpack(addPayload); err != nil {
 		return nil, fmt.Errorf("%s: %w: invalid add-pieces extraData", op, ErrInvalidArgument)
@@ -469,8 +505,8 @@ func decodeCreateAndAddAuthorization(op string, extraData []byte, withCDN bool) 
 	return createValues, nil
 }
 
-func decodeCreateAndAddIdentity(op string, extraData []byte, payer common.Address, withCDN bool) (*types.BigInt, error) {
-	createValues, err := decodeCreateAndAddAuthorization(op, extraData, withCDN)
+func decodeCreateAndAddIdentity(op string, extraData []byte, payer common.Address, withCDN bool, mode ReadMode) (*types.BigInt, error) {
+	createValues, err := decodeCreateAndAddAuthorization(op, extraData, withCDN, mode)
 	if err != nil {
 		return nil, err
 	}

@@ -195,10 +195,17 @@ func (p *uploadPipeline) selectReplacement() (uploadReplacement, error) {
 		return uploadReplacement{}, uploadBatchContextError(p.ctx, err)
 	}
 	var excluded []types.BigInt
+	var mode ReadMode
 	if p.opts != nil {
+		mode = p.opts.ReadMode
 		excluded = p.opts.ExcludeProviderIDs
 	}
 	validationErr := p.service.validateUploadReplacement(p.op, target, p.usedProviders, excluded)
+	if validationErr == nil {
+		targets := []StorageContext{target}
+		validationErr = resolveUploadTargets(p.ctx, p.op, targets, mode)
+		target = targets[0]
+	}
 	if !isNilStorageContext(target) {
 		id := target.ProviderID()
 		if !id.IsZero() {

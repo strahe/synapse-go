@@ -172,8 +172,9 @@ type CreateAndAddRequest struct {
 	Pieces []PieceInput
 	// ExtraData is an EIP-712 signed create-and-add payload. Leave it nil to
 	// let the ProviderContext sign the request. The payload must use default
-	// storage terms and include exactly one empty "withCDN" marker when CDN
-	// is enabled, or none when disabled. Payloads whose encoded add-pieces
+	// storage terms and match the context's read mode. Include one empty
+	// "withCDN" marker when CDN is enabled, or none when disabled.
+	// Payloads whose encoded add-pieces
 	// calldata exceeds pdp.MaxAddPiecesMessageSize are rejected.
 	ExtraData []byte
 	// ClientDataSetID is the caller-owned uint256 used when creating the data
@@ -412,6 +413,8 @@ type UploadOptions struct {
 	PieceMetadata map[string]string
 	// DataSetMetadata is stored with the data set on first creation.
 	DataSetMetadata map[string]string
+	// ReadMode selects public or restricted data sets.
+	ReadMode ReadMode
 	// ExcludeProviderIDs skips these providers during automatic selection and
 	// replacement.
 	ExcludeProviderIDs []types.BigInt

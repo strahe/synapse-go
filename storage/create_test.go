@@ -113,7 +113,11 @@ func TestServiceNewDataSetContextValidatesReturnedTarget(t *testing.T) {
 	svc := newTestService()
 	providerID := testProvider().ID
 	dataSetID := types.NewBigInt(42)
-	want := mustWritableDataSetContext(t, &fakePDPProviderClient{}, testDataSetRef(dataSetID, types.BigInt{}))
+	provider := mustWritableProviderContext(t, &fakePDPProviderClient{})
+	want, err := provider.bindSnapshot(testDataSetRef(dataSetID, types.BigInt{}), map[string]string{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	svc.contextResolver = &fakeContextResolver{dataSetFn: func(_ context.Context, id types.BigInt, opts NewDataSetContextOptions) (*DataSetContext, error) {
 		if !id.Equal(dataSetID) || opts.ProviderID == nil || !opts.ProviderID.Equal(providerID) {
 			t.Fatalf("id/options mismatch: %s %+v", id.String(), opts)
@@ -127,6 +131,34 @@ func TestServiceNewDataSetContextValidatesReturnedTarget(t *testing.T) {
 	}
 	if got != want {
 		t.Fatalf("got=%p want=%p", got, want)
+	}
+}
+
+func TestServiceRejectsReadModeDowngrade(t *testing.T) {
+	svc := newTestService()
+	public := mustWritableProviderContext(t, &fakePDPProviderClient{})
+	svc.contextResolver = &fakeContextResolver{providerFn: func(_ context.Context, _ types.BigInt, opts NewProviderContextOptions) (*ProviderContext, error) {
+		if opts.DataSetMetadata["read"] != "restricted" {
+			t.Fatalf("read metadata missing: %v", opts.DataSetMetadata)
+		}
+		delete(opts.DataSetMetadata, "read")
+		return public, nil
+	}}
+	if target, err := svc.NewProviderContext(t.Context(), public.ProviderID(), NewProviderContextOptions{ReadMode: ReadRestricted}); target != nil || !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("accepted public provider: %v, %v", target, err)
+	}
+
+	svc.contextSelector = &fakeContextSelector{uploadFn: func(_ context.Context, opts SelectUploadContextsOptions) (*UploadContextSelection, error) {
+		if opts.ReadMode != ReadRestricted || opts.DataSetMetadata["read"] != " Restricted " {
+			t.Fatalf("mode=%q metadata=%v", opts.ReadMode, opts.DataSetMetadata)
+		}
+		return &UploadContextSelection{Contexts: []StorageContext{public}, RequestedCopies: 1, Complete: true}, nil
+	}}
+	selected, err := svc.SelectUploadContexts(t.Context(), SelectUploadContextsOptions{
+		Copies: 1, DataSetMetadata: map[string]string{"read": " Restricted "},
+	})
+	if selected != nil || !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("accepted public provider for restricted metadata: %v, %v", selected, err)
 	}
 }
 

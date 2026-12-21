@@ -16,6 +16,7 @@ import (
 // context. WithCDN nil inherits the Service default.
 type NewProviderContextOptions struct {
 	DataSetMetadata map[string]string
+	ReadMode        ReadMode
 	WithCDN         *bool
 }
 
@@ -30,6 +31,7 @@ type NewDataSetContextOptions struct {
 type SelectProviderContextOptions struct {
 	ExcludeProviderIDs []types.BigInt
 	DataSetMetadata    map[string]string
+	ReadMode           ReadMode
 	WithCDN            *bool
 }
 
@@ -38,6 +40,7 @@ type SelectUploadContextsOptions struct {
 	Copies             int
 	ExcludeProviderIDs []types.BigInt
 	DataSetMetadata    map[string]string
+	ReadMode           ReadMode
 	// AllowUnendorsedPrimary selects the primary from the full approved-provider
 	// pool without an endorsement read. The zero value requires endorsement.
 	AllowUnendorsedPrimary bool
@@ -79,6 +82,9 @@ func (s *Service) NewProviderContext(ctx context.Context, providerID types.BigIn
 	if err := s.validateProviderContext(op, storageCtx, providerID); err != nil {
 		return nil, err
 	}
+	if err := validateTargetReadMode(op, storageCtx, resolved.ReadMode); err != nil {
+		return nil, err
+	}
 	return storageCtx, nil
 }
 
@@ -109,7 +115,7 @@ func (s *Service) NewDataSetContext(ctx context.Context, dataSetID types.BigInt,
 	if err := s.validateDataSetContext(op, storageCtx, dataSetID, resolved.ProviderID); err != nil {
 		return nil, err
 	}
-	return storageCtx, nil
+	return storageCtx.resolveReadMode(ctx)
 }
 
 // SelectProviderContext selects one approved, active, healthy provider without
@@ -134,6 +140,9 @@ func (s *Service) SelectProviderContext(ctx context.Context, opts SelectProvider
 		return nil, err
 	}
 	if err := validateExcludedStorageContexts(op, []StorageContext{storageCtx}, resolved.ExcludeProviderIDs); err != nil {
+		return nil, err
+	}
+	if err := validateTargetReadMode(op, storageCtx, resolved.ReadMode); err != nil {
 		return nil, err
 	}
 	return storageCtx, nil
@@ -163,28 +172,54 @@ func (s *Service) SelectUploadContexts(ctx context.Context, opts SelectUploadCon
 	if err := validateExcludedStorageContexts(op, selection.Contexts, resolved.ExcludeProviderIDs); err != nil {
 		return nil, err
 	}
-	if selectErr != nil {
-		return selection, fmt.Errorf("%s: %w", op, selectErr)
+	result := *selection
+	result.Contexts = make([]StorageContext, len(selection.Contexts))
+	for i, target := range selection.Contexts {
+		resolvedTarget, err := resolveTarget(ctx, target)
+		if err != nil {
+			return nil, fmt.Errorf("%s: contexts[%d]: %w", op, i, err)
+		}
+		if err := validateTargetReadMode(op, resolvedTarget, resolved.ReadMode); err != nil {
+			return nil, err
+		}
+		result.Contexts[i] = resolvedTarget
 	}
-	return selection, nil
+	if selectErr != nil {
+		return &result, fmt.Errorf("%s: %w", op, selectErr)
+	}
+	return &result, nil
+}
+
+func validateTargetReadMode(op string, target StorageContext, want ReadMode) error {
+	got, err := readModeFromMetadata(target.DataSetMetadata())
+	if err != nil {
+		return fmt.Errorf("%s: %w", op, err)
+	}
+	if want == "" {
+		want = ReadPublic
+	}
+	if got != want || (got == ReadRestricted && target.CDNEnabled()) {
+		return fmt.Errorf("%s: %w: target does not match requested read mode", op, ErrInvalidArgument)
+	}
+	return nil
 }
 
 func (s *Service) resolveNewProviderContextOptions(opts NewProviderContextOptions) (NewProviderContextOptions, error) {
 	withCDN := resolveBoolDefault(opts.WithCDN, s.defaultWithCDN)
-	metadata, err := normalizedDataSetMetadata(opts.DataSetMetadata, withCDN)
+	metadata := opts.DataSetMetadata
+	if s.source != "" {
+		metadata = s.withSourceMetadata(&UploadOptions{DataSetMetadata: metadata}).DataSetMetadata
+	}
+	metadata, err := normalizedDataSetMetadata(metadata, withCDN, opts.ReadMode)
 	if err != nil {
 		return NewProviderContextOptions{}, err
 	}
-	if s.source != "" {
-		if metadata == nil {
-			metadata = make(map[string]string, 1)
-		}
-		if _, exists := metadata["source"]; !exists {
-			metadata["source"] = s.source
-		}
+	if _, ok := metadata[readMetadataKey]; ok {
+		opts.ReadMode, _ = readModeFromMetadata(metadata)
 	}
 	return NewProviderContextOptions{
 		DataSetMetadata: metadata,
+		ReadMode:        opts.ReadMode,
 		WithCDN:         &withCDN,
 	}, nil
 }
@@ -195,6 +230,7 @@ func (s *Service) resolveSelectProviderContextOptions(opts SelectProviderContext
 	}
 	providerOpts, err := s.resolveNewProviderContextOptions(NewProviderContextOptions{
 		DataSetMetadata: opts.DataSetMetadata,
+		ReadMode:        opts.ReadMode,
 		WithCDN:         opts.WithCDN,
 	})
 	if err != nil {
@@ -203,6 +239,7 @@ func (s *Service) resolveSelectProviderContextOptions(opts SelectProviderContext
 	return SelectProviderContextOptions{
 		ExcludeProviderIDs: cloneBigIntSlice(opts.ExcludeProviderIDs),
 		DataSetMetadata:    providerOpts.DataSetMetadata,
+		ReadMode:           providerOpts.ReadMode,
 		WithCDN:            providerOpts.WithCDN,
 	}, nil
 }
@@ -214,6 +251,7 @@ func (s *Service) resolveSelectUploadContextsOptions(opts SelectUploadContextsOp
 	providerOpts, err := s.resolveSelectProviderContextOptions(SelectProviderContextOptions{
 		ExcludeProviderIDs: opts.ExcludeProviderIDs,
 		DataSetMetadata:    opts.DataSetMetadata,
+		ReadMode:           opts.ReadMode,
 		WithCDN:            opts.WithCDN,
 	})
 	if err != nil {
@@ -223,6 +261,7 @@ func (s *Service) resolveSelectUploadContextsOptions(opts SelectUploadContextsOp
 		Copies:                 opts.Copies,
 		ExcludeProviderIDs:     providerOpts.ExcludeProviderIDs,
 		DataSetMetadata:        providerOpts.DataSetMetadata,
+		ReadMode:               providerOpts.ReadMode,
 		AllowUnendorsedPrimary: opts.AllowUnendorsedPrimary,
 		WithCDN:                providerOpts.WithCDN,
 	}, nil

@@ -10,7 +10,15 @@ import (
 	"github.com/strahe/synapse-go/warmstorage"
 )
 
-type defaultTermsReader struct{}
+type defaultTermsReader struct{ ref DataSetRef }
+
+func (r defaultTermsReader) GetDataSetWithMetadata(ctx context.Context, id types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
+	info, err := r.GetDataSet(ctx, id)
+	info.Payer = testPayer()
+	info.ProviderID = r.ref.ProviderID()
+	info.ClientDataSetID = r.ref.ClientDataSetID()
+	return info, map[string]string{}, err
+}
 
 func (defaultTermsReader) GetDataSet(_ context.Context, id types.BigInt) (*warmstorage.DataSetInfo, error) {
 	return &warmstorage.DataSetInfo{DataSetID: id, StorageTermsID: new(common.Hash)}, nil
@@ -25,6 +33,7 @@ func (defaultTermsReader) FindAddedPiecesByNonce(context.Context, common.Address
 }
 
 type fakeFWSSDataSetReader struct {
+	snapshotFn         func(context.Context, types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error)
 	calls              int
 	gotID              types.BigInt
 	info               *warmstorage.DataSetInfo
@@ -40,6 +49,14 @@ type fakeFWSSDataSetReader struct {
 	addedFn func(context.Context, common.Address, types.BigInt, int) (*warmstorage.AddedPieces, error)
 	// infoFn answers GetDataSet in place of info and infoErr when set.
 	infoFn func(context.Context, types.BigInt) (*warmstorage.DataSetInfo, error)
+}
+
+func (f *fakeFWSSDataSetReader) GetDataSetWithMetadata(ctx context.Context, id types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
+	if f.snapshotFn != nil {
+		return f.snapshotFn(ctx, id)
+	}
+	info, err := f.GetDataSet(ctx, id)
+	return info, map[string]string{}, err
 }
 
 func (f *fakeFWSSDataSetReader) GetDataSet(ctx context.Context, id types.BigInt) (*warmstorage.DataSetInfo, error) {

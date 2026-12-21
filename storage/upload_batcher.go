@@ -587,10 +587,19 @@ func (b *UploadBatcher) checkSharedUpload(ctx context.Context, target StorageCon
 		// Failed creates can retry with their original client ID without a reader.
 		return nil
 	}
-	if err != nil || ref == nil {
+	if err != nil {
 		return err
 	}
+	if ref == nil {
+		if snapshot.ref != nil {
+			return ErrUploadTargetPending
+		}
+		return nil
+	}
 	err = checkUploadDataSet(ctx, target.dataSetReader(), ref.dataSetID)
+	if err == nil {
+		_, err = resolveSharedTarget(ctx, unbound, *ref)
+	}
 	if _, ended := errors.AsType[*DataSetPDPPaymentTerminatedError](err); ended {
 		return nil
 	}
@@ -1091,7 +1100,7 @@ func (b *UploadBatcher) resolveSharedDataSet(ctx context.Context, key string, un
 		case idle && state.ref != nil && (state.refVisible || !canLookup):
 			ref := copyDataSetRef(*state.ref)
 			b.mu.Unlock()
-			target, err := unbound.forDataSet(ref)
+			target, err := resolveSharedTarget(ctx, unbound, ref)
 			if err != nil {
 				return uploadBatchSharedPlan{}, err
 			}

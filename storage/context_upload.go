@@ -21,7 +21,11 @@ func (c *ProviderContext) Upload(ctx context.Context, r io.Reader, opts *Context
 // nil. When batching is configured, successful admission transfers ownership
 // to the batcher; later caller cancellation stops waiting but not the commit.
 func (c *DataSetContext) Upload(ctx context.Context, r io.Reader, opts *ContextUploadOptions) (*UploadResult, error) {
-	return c.core.upload(ctx, "storage.DataSetContext.Upload", c, &c.ref, r, opts)
+	target, err := c.resolveReadMode(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return target.core.upload(ctx, "storage.DataSetContext.Upload", target, &target.ref, r, opts)
 }
 
 // upload stores a single copy of data on this context's provider and
