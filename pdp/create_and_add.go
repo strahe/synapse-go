@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/strahe/synapse-go/internal/uploadcheck"
 )
 
 type createAndAddPiecesRequest struct {
@@ -41,6 +43,10 @@ func (c *Client) CreateDataSetAndAddPieces(
 		return nil, errors.New("pdp.CreateDataSetAndAddPieces: empty extraData")
 	}
 	if err := validateAddPiecesMessageSize("pdp.CreateDataSetAndAddPieces", pieces, extraData); err != nil {
+		return nil, err
+	}
+	ctx, check := uploadcheck.Split(ctx)
+	if _, err := c.checkCreateSupport(ctx, check, extraData); err != nil {
 		return nil, err
 	}
 

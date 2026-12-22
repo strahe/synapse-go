@@ -1,4 +1,4 @@
-.PHONY: build test test-cover test-cover-public test-race bench lint vet generate generate-contracts check-generated clean fmt tidy check test-integration test-integration-readonly test-integration-fast test-integration-cross
+.PHONY: build test test-cover test-cover-public test-race bench lint vet generate generate-contracts check-generated clean fmt tidy check test-integration test-integration-readonly test-integration-fast test-integration-cross test-integration-one-byte
 
 INTEGRATION_PKGS := ./costs ./payments ./sessionkey ./spregistry ./storage ./tests/integration ./warmstorage
 INTEGRATION_READONLY_PKGS := ./costs ./spregistry ./warmstorage
@@ -50,7 +50,7 @@ test-cover-public:
 		exit failed \
 	}' coverage.public.out
 
-# Run the full integration suite (requires env vars).
+# Run the standard integration suite (requires env vars).
 # -tags adds integration-only files to the build.
 # -run restricts execution to integration entry points so unit tests do not also run.
 # -p 1 is required when using a single shared wallet, otherwise package-level
@@ -68,9 +68,12 @@ test-integration-readonly:
 test-integration-fast: test-integration-readonly
 	go test -tags=integration -run '$(INTEGRATION_FAST_RUN)' -p 1 -count=1 -v -timeout 30m ./tests/integration
 
-# Run only the cross-package integration flows under tests/integration.
+# Run the standard cross-package flows under tests/integration.
 test-integration-cross:
 	go test -tags=integration -run '^TestIntegration' -count=1 -v -timeout 90m ./tests/integration
+
+test-integration-one-byte:
+	go test -tags=integration -run '^TestCalibrationOneByteUpload$$' -p 1 -count=1 -v -timeout 20m ./tests/integration
 
 # Run linter
 lint:
@@ -108,3 +111,13 @@ check: build vet lint test
 clean:
 	rm -f coverage.out coverage.html coverage.public.out coverage.public.html
 	go clean ./...
+
+.PHONY: test-interop test-integration-restricted
+
+# Restricted storage over local TLS with go-keysmith and go-fee.
+test-interop:
+	cd interop && GOWORK=off go test -race -mod=readonly -count=1 ./...
+
+# Opt in with INTEGRATION_RESTRICTED=1 and a funded Calibration test wallet.
+test-integration-restricted:
+	cd interop && GOWORK=off go test -mod=readonly -tags=integration -run '^TestIntegrationRestrictedCopies$$' -p 1 -count=1 -v -timeout 40m .

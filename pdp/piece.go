@@ -16,11 +16,16 @@ import (
 	"github.com/ipfs/go-cid"
 
 	"github.com/strahe/synapse-go/chain"
+	"github.com/strahe/synapse-go/internal/uploadcheck"
+	"github.com/strahe/synapse-go/internal/uploadsize"
 	"github.com/strahe/synapse-go/piece"
 )
 
 // UploadPieceStreamingOptions configures a single streaming upload.
 type UploadPieceStreamingOptions struct {
+	// ReadMode defaults to ReadPublic. ReadRestricted requires a provider
+	// that passes CheckRestrictedSupport before the reader is consumed.
+	ReadMode ReadMode
 	// Size is the payload byte count. When > 0 it is used to set the
 	// Content-Length request header. When 0 the request is sent with
 	// Transfer-Encoding: chunked.
@@ -72,13 +77,30 @@ func (c *Client) UploadPieceStreaming(
 	if data == nil {
 		return nil, errors.New("pdp.UploadPieceStreaming: nil data reader")
 	}
-	if opts.Size > 0 && opts.Size > chain.MaxUploadSize {
+	if opts.Size > chain.MaxUploadSize {
 		return nil, fmt.Errorf("pdp.UploadPieceStreaming: payload size %d exceeds maximum %d bytes", opts.Size, uint64(chain.MaxUploadSize))
 	}
+	if _, err := uploadsize.Remaining(data); err != nil {
+		return nil, fmt.Errorf("pdp.UploadPieceStreaming: %w", err)
+	}
 	if opts.PieceCID.Defined() {
-		if err := validatePieceCIDV2("pdp.UploadPieceStreaming", opts.PieceCID); err != nil {
+		if err := validateUploadPieceCID("pdp.UploadPieceStreaming", 0, opts.PieceCID); err != nil {
 			return nil, err
 		}
+	}
+
+	ctx, check := uploadcheck.Split(ctx)
+	control, stream := c.httpClient, c.streamingHTTPClient
+	switch opts.ReadMode {
+	case "", ReadPublic:
+		opts.ReadMode = ReadPublic
+	case ReadRestricted:
+		if err := c.requireRestrictedSupport(ctx, check); err != nil {
+			return nil, err
+		}
+		control, stream = withoutRedirects(control), withoutRedirects(stream)
+	default:
+		return nil, errors.New("pdp.UploadPieceStreaming: invalid read mode")
 	}
 
 	// Step 1: create upload session.
@@ -90,7 +112,7 @@ func (c *Client) UploadPieceStreaming(
 	if err != nil {
 		return nil, err
 	}
-	createResp, createBody, err := c.do(createReq, http.StatusCreated)
+	createResp, createBody, err := c.doWithClient(control, createReq, http.StatusCreated)
 	if err != nil {
 		return nil, err
 	}
@@ -121,7 +143,7 @@ func (c *Client) UploadPieceStreaming(
 	if opts.Size > 0 {
 		putReq.ContentLength = opts.Size
 	}
-	_, _, putErr := c.doWithClient(c.streamingHTTPClient, putReq, http.StatusNoContent)
+	_, _, putErr := c.doWithClient(stream, putReq, http.StatusNoContent)
 	uploaded, progressPanic := counted.finish()
 	if progressPanic != nil {
 		if c.logger != nil {
@@ -132,6 +154,9 @@ func (c *Client) UploadPieceStreaming(
 	}
 	if putErr != nil {
 		return nil, fmt.Errorf("pdp.UploadPieceStreaming: PUT: %w", putErr)
+	}
+	if uploaded == 0 {
+		return nil, fmt.Errorf("pdp.UploadPieceStreaming: %w", piece.ErrEmptyInput)
 	}
 	// Note: if the PUT fails, the upload session is left on the server.
 	// The provider has no HTTP DELETE endpoint for sessions; orphaned sessions are
@@ -146,9 +171,6 @@ func (c *Client) UploadPieceStreaming(
 		if err != nil {
 			return nil, fmt.Errorf("pdp.UploadPieceStreaming: compute piece: %w", err)
 		}
-		if !info.CIDv2.Defined() {
-			return nil, fmt.Errorf("pdp.UploadPieceStreaming: payload too small for PieceCIDv2 (%d bytes)", info.RawSize)
-		}
 		pieceCID = info.CIDv2
 	}
 
@@ -157,12 +179,13 @@ func (c *Client) UploadPieceStreaming(
 		return nil, err
 	}
 	finalizeReq, err := buildJSONRequest(ctx, http.MethodPost, finalizeURL.String(), struct {
-		PieceCID string `json:"pieceCid"`
-	}{PieceCID: pieceCID.String()})
+		PieceCID string   `json:"pieceCid"`
+		Read     ReadMode `json:"read"`
+	}{PieceCID: pieceCID.String(), Read: opts.ReadMode})
 	if err != nil {
 		return nil, err
 	}
-	if _, _, err := c.do(finalizeReq, http.StatusOK, http.StatusNoContent); err != nil {
+	if _, _, err := c.doWithClient(control, finalizeReq, http.StatusOK, http.StatusNoContent); err != nil {
 		return nil, fmt.Errorf("pdp.UploadPieceStreaming: finalize: %w", err)
 	}
 

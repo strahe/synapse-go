@@ -72,8 +72,10 @@ func TestServiceResolverSelectUploadContexts_ExactMetadata(t *testing.T) {
 	for _, tt := range []struct {
 		name               string
 		includeMatchingSet bool
+		mode               ReadMode
 	}{
 		{name: "reuses exact match over active mismatched set", includeMatchingSet: true},
+		{name: "explicit public reuses an unmarked set", includeMatchingSet: true, mode: ReadPublic},
 		{name: "returns unbound context without an exact match"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -116,8 +118,9 @@ func TestServiceResolverSelectUploadContexts_ExactMetadata(t *testing.T) {
 
 			withCDN := true
 			selection, err := resolver.SelectUploadContexts(t.Context(), SelectUploadContextsOptions{
-				Copies:  1,
-				WithCDN: &withCDN,
+				Copies:   1,
+				ReadMode: tt.mode,
+				WithCDN:  &withCDN,
 			})
 			if err != nil {
 				t.Fatalf("SelectUploadContexts: %v", err)
@@ -144,6 +147,163 @@ func TestServiceResolverSelectUploadContexts_ExactMetadata(t *testing.T) {
 			}
 			if metadata := selected.DataSetMetadata(); !maps.Equal(metadata, map[string]string{"withCDN": ""}) {
 				t.Fatalf("metadata=%v want exactly withCDN with an empty value", metadata)
+			}
+		})
+	}
+}
+
+func TestExistingDataSetCDNPreference(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		restricted       bool
+		preference       *bool
+		wantCDN, wantErr bool
+	}{
+		{"restricted inherits", true, nil, false, false},
+		{"restricted disabled", true, new(false), false, false},
+		{"restricted enabled", true, new(true), false, true},
+		{"public inherits", false, nil, true, false},
+		{"public disabled", false, new(false), false, false},
+		{"public enabled", false, new(true), true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			metadata := map[string]string{"withCDN": ""}
+			if tc.restricted {
+				metadata = map[string]string{"read": "restricted"}
+			}
+			info := activePrepareDataSetInfo(testID(11))
+			resolver := newTestServiceResolver(t, serviceResolverFixture{
+				activeProviders: []spregistry.PDPProvider{testPDPProvider(info.ProviderID, "https://sp.example.com")},
+				dataSetsByID:    map[string]*warmstorage.DataSetInfo{testIDKey(11): info},
+				dataSetMetadata: map[string]map[string]string{testIDKey(11): metadata},
+			})
+			reader := &fakeFWSSDataSetReader{snapshotFn: func(context.Context, types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
+				return info, metadata, nil
+			}}
+			resolver.newContext = func(p Provider, opts ContextFactoryOptions) (*ProviderContext, error) {
+				return newTestContextForSelection(t, p, opts, &fakePDPProviderClient{},
+					WithPayer(testPayer()), WithRecordKeeper(testRecordKeeper()), WithChainID(serviceTestIdentity().ChainID),
+					WithFWSSDataSetReader(reader))
+			}
+			svc := newTestService()
+			svc.defaultWithCDN = true
+			svc.contextResolver = resolver
+			check := func(target *DataSetContext, err error) {
+				t.Helper()
+				if tc.wantErr {
+					if !errors.Is(err, ErrInvalidArgument) || target != nil {
+						t.Fatalf("target=%v err=%v", target, err)
+					}
+					return
+				}
+				if err != nil || target.CDNEnabled() != tc.wantCDN || !maps.Equal(target.DataSetMetadata(), metadata) {
+					t.Fatalf("target=%v err=%v, want CDN=%t and original metadata", target, err, tc.wantCDN)
+				}
+			}
+			check(svc.NewDataSetContext(t.Context(), info.DataSetID, NewDataSetContextOptions{WithCDN: tc.preference}))
+			provider, err := svc.NewProviderContext(t.Context(), info.ProviderID, NewProviderContextOptions{WithCDN: tc.preference})
+			if err != nil {
+				t.Fatal(err)
+			}
+			bound, err := provider.ForDataSet(testDataSetRef(info.DataSetID, info.ClientDataSetID))
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(bound.resolveReadMode(t.Context()))
+			if provider.CDNEnabled() != resolveBoolDefault(tc.preference, true) {
+				t.Fatal("binding changed the parent provider")
+			}
+		})
+	}
+}
+
+func TestServiceResolverOpensWithChainMetadata(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		metadata map[string]string
+		withCDN  bool
+		wantErr  bool
+	}{
+		{"restricted", map[string]string{"read": " Restricted "}, false, false},
+		{"public CDN disabled for reading", map[string]string{"withCDN": ""}, false, false},
+		{"restricted with CDN requested", map[string]string{"read": "restricted"}, true, true},
+		{"restricted with CDN marker", map[string]string{"read": "restricted", "withCDN": ""}, false, true},
+		{"unknown mode", map[string]string{"read": "other"}, false, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resolver := newTestServiceResolver(t, serviceResolverFixture{
+				activeProviders: []spregistry.PDPProvider{testPDPProvider(testID(1), "https://sp.example.com")},
+				dataSetsByID: map[string]*warmstorage.DataSetInfo{
+					testIDKey(11): {DataSetID: testID(11), ProviderID: testID(1), Payer: testPayer()},
+				},
+				dataSetMetadata: map[string]map[string]string{testIDKey(11): tt.metadata},
+			})
+			got, err := resolver.ResolveDataSetContext(t.Context(), testID(11), NewDataSetContextOptions{WithCDN: &tt.withCDN})
+			if tt.wantErr {
+				if !errors.Is(err, ErrInvalidArgument) || got != nil {
+					t.Fatalf("target=%v error=%v, want invalid argument", got, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.core.binding == nil || got.CDNEnabled() || !maps.Equal(got.DataSetMetadata(), tt.metadata) {
+				t.Fatalf("confirmed=%v CDN=%v metadata=%v", got.core.binding != nil, got.CDNEnabled(), got.DataSetMetadata())
+			}
+		})
+	}
+}
+
+func TestServiceResolverRequiresCombinedSnapshot(t *testing.T) {
+	resolver := newTestServiceResolver(t, serviceResolverFixture{
+		activeProviders: []spregistry.PDPProvider{testPDPProvider(testID(1), "https://sp.example.com")},
+		dataSetsByID: map[string]*warmstorage.DataSetInfo{
+			testIDKey(11): {DataSetID: testID(11), ProviderID: testID(1), Payer: testPayer()},
+		},
+	})
+	resolver.warmStorage = struct{ DataSetCatalog }{resolver.warmStorage}
+	got, err := resolver.ResolveDataSetContext(t.Context(), testID(11), NewDataSetContextOptions{})
+	if !errors.Is(err, ErrUninitialized) || got != nil {
+		t.Fatalf("opened data set without snapshot: %v, %v", got, err)
+	}
+}
+
+func TestServiceResolverRejectsStaleDiscovery(t *testing.T) {
+	info := warmstorage.DataSetInfo{
+		Payer: testPayer(), DataSetID: testID(11), ProviderID: testID(1),
+		ClientDataSetID: testID(101), StorageTermsID: new(common.Hash),
+	}
+	for _, change := range []string{"metadata", "payer", "provider", "client ID", "record ID", "terminated"} {
+		t.Run(change, func(t *testing.T) {
+			current := info
+			metadata := map[string]string{}
+			switch change {
+			case "metadata":
+				metadata["read"] = "restricted"
+			case "payer":
+				current.Payer = common.HexToAddress("0x9999")
+			case "provider":
+				current.ProviderID = testID(2)
+			case "client ID":
+				current.ClientDataSetID = testID(102)
+			case "record ID":
+				current.DataSetID = testID(12)
+			case "terminated":
+				current.PDPEndEpoch = 23
+			}
+			resolver := newTestServiceResolver(t, serviceResolverFixture{
+				approvedProviderIDs: []types.BigInt{info.ProviderID},
+				activeProviders:     []spregistry.PDPProvider{testPDPProvider(info.ProviderID, "https://sp.example.com")},
+				detailedDataSets: []*warmstorage.EnhancedDataSetInfo{{
+					DataSetInfo: info, IsLive: true, IsManaged: true,
+				}},
+				dataSetsByID:    map[string]*warmstorage.DataSetInfo{testIDKey(11): &current},
+				dataSetMetadata: map[string]map[string]string{testIDKey(11): metadata},
+			})
+			selection, err := resolver.SelectUploadContexts(t.Context(), SelectUploadContextsOptions{Copies: 1})
+			if err == nil || selection != nil {
+				t.Fatalf("accepted stale target: %v", selection)
 			}
 		})
 	}
@@ -266,5 +426,40 @@ func TestServiceResolver_MetadataFetchErrorRejectsReuse(t *testing.T) {
 	})
 	if !errors.Is(err, want) {
 		t.Fatalf("ResolveUploadContexts err=%v want %v", err, want)
+	}
+}
+
+func TestResolverKeepsInheritedCDNOnSharedContext(t *testing.T) {
+	ref := testDataSetRef(testID(42), testID(7))
+	src := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithCDN(true),
+		WithFWSSDataSetReader(restrictedSnapshot{defaultTermsReader{ref: ref}}))
+	svc := newTestService()
+	svc.defaultWithCDN = true
+	svc.contextResolver = &fakeContextResolver{providerFn: func(context.Context, types.BigInt, NewProviderContextOptions) (*ProviderContext, error) {
+		return src, nil
+	}}
+	cached, err := svc.NewProviderContext(t.Context(), ref.ProviderID(), NewProviderContextOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newTestServiceResolver(t, serviceResolverFixture{activeProviders: []spregistry.PDPProvider{testPDPProvider(ref.ProviderID(), src.ServiceURL())}})
+	r.newContext = func(Provider, ContextFactoryOptions) (*ProviderContext, error) { return cached, nil }
+	for _, cdn := range []*bool{nil, new(true), nil} {
+		provider, err := r.ResolveProviderContext(t.Context(), ref.ProviderID(), NewProviderContextOptions{WithCDN: cdn})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bound, err := provider.ForDataSet(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target, err := bound.resolveReadMode(t.Context())
+		if cdn == nil {
+			if err != nil || target.CDNEnabled() {
+				t.Fatalf("inherited CDN: target=%v error=%v", target, err)
+			}
+		} else if !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("explicit CDN: %v", err)
+		}
 	}
 }

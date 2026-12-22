@@ -141,13 +141,16 @@ func (p *uploadPipeline) pullSecondary(index int) {
 	slot := &p.copies[index]
 	attemptsUsed := 1
 	for p.ctx.Err() == nil {
-		if p.pullAttempt(index) || !p.allowReplacement || p.ctx.Err() != nil {
+		if p.pullAttempt(index, attemptsUsed > 1) || !p.allowReplacement || p.ctx.Err() != nil {
 			return
 		}
 		found := false
 		for attemptsUsed < p.service.maxSecondaryAttempts && p.ctx.Err() == nil {
 			selection, err := p.selectReplacement()
 			if err != nil {
+				if check, ok := errors.AsType[*targetCheckError](err); ok {
+					p.recordPullFailure(slot, check.providerID, CopyStagePresign, err)
+				}
 				return
 			}
 			attemptsUsed++
@@ -160,6 +163,9 @@ func (p *uploadPipeline) pullSecondary(index int) {
 					providerID = selection.target.ProviderID()
 				}
 				p.recordPullFailure(slot, providerID, CopyStagePresign, selection.err)
+				if isTargetCheckError(selection.err) {
+					return
+				}
 				continue
 			}
 			slot.target = selection.target
@@ -187,18 +193,31 @@ func (p *uploadPipeline) selectReplacement() (uploadReplacement, error) {
 	if err := p.ctx.Err(); err != nil {
 		return uploadReplacement{}, uploadBatchContextError(p.ctx, err)
 	}
-	target, err := p.service.resolver.SelectReplacement(p.ctx, selectProviderContextOptionsForReplacement(p.opts, p.usedProviders))
+	target, err := resolverForUpload(p.service.resolver).SelectReplacement(p.ctx, selectProviderContextOptionsForReplacement(p.opts, p.usedProviders))
 	if err != nil {
+		if check, ok := errors.AsType[*targetCheckError](err); ok && !check.providerID.IsZero() {
+			p.usedProviders[idconv.Key(check.providerID)] = check.providerID
+		}
 		return uploadReplacement{}, err
 	}
 	if err := p.ctx.Err(); err != nil {
 		return uploadReplacement{}, uploadBatchContextError(p.ctx, err)
 	}
 	var excluded []types.BigInt
+	var mode ReadMode
 	if p.opts != nil {
+		mode = p.opts.ReadMode
 		excluded = p.opts.ExcludeProviderIDs
 	}
 	validationErr := p.service.validateUploadReplacement(p.op, target, p.usedProviders, excluded)
+	if validationErr == nil {
+		targets := []StorageContext{target}
+		_, validationErr = p.service.resolveUploadTargets(p.ctx, p.op, targets, mode)
+		if validationErr == nil {
+			target = uploadTarget(targets[0])
+			validationErr = target.checkUploadSupport(p.ctx)
+		}
+	}
 	if !isNilStorageContext(target) {
 		id := target.ProviderID()
 		if !id.IsZero() {
@@ -208,31 +227,46 @@ func (p *uploadPipeline) selectReplacement() (uploadReplacement, error) {
 	return uploadReplacement{target: target, err: validationErr}, nil
 }
 
-func (p *uploadPipeline) pullAttempt(index int) bool {
+// A replacement was just checked by selectReplacement. Initial copies may
+// have waited through a store or earlier pulls before signing.
+func (p *uploadPipeline) pullAttempt(index int, replacement bool) bool {
 	slot := &p.copies[index]
 	target := slot.target
 	pullTarget := target
 	var transfer *uploadBatchTransfer
 	var extraData []byte
 	var err error
-	if p.service.uploadBatcher != nil {
+	if b := p.service.uploadBatcher; b != nil {
 		transfer, err = p.reservation.beginTransfer(target)
 		if err == nil {
-			pullTarget, extraData, err = p.service.uploadBatcher.authorizePull(p.ctx, target, p.pieces)
+			if replacement {
+				pullTarget, extraData, err = b.authorizeResolvedPull(p.ctx, target, p.pieces)
+			} else {
+				pullTarget, extraData, err = b.authorizePull(p.ctx, target, p.pieces)
+			}
 		}
 	} else {
-		extraData, err = target.presignForCommit(p.ctx, p.pieces)
+		if !replacement {
+			pullTarget, err = resolveUploadTarget(p.ctx, target, p.service.payerAddr)
+		}
+		if err == nil {
+			extraData, err = pullTarget.presignForCommit(p.ctx, p.pieces)
+		}
 	}
 	defer transfer.end()
 	if err != nil {
 		p.recordPullFailure(slot, target.ProviderID(), CopyStagePresign, err)
-		return false
+		return isTargetCheckError(err)
 	}
 	if err := p.ctx.Err(); err != nil {
 		p.recordPullFailure(slot, target.ProviderID(), CopyStagePull, err)
 		return false
 	}
+	var authorize AuthorizeFunc
 	var onProgress func(cid.Cid, PullStatus)
+	if p.opts != nil {
+		authorize = p.opts.PullAuthorization
+	}
 	if p.opts != nil && p.opts.OnPullProgress != nil {
 		onProgress = func(pieceCID cid.Cid, status PullStatus) {
 			p.opts.OnPullProgress(target.ProviderID(), pieceCID, status)
@@ -242,7 +276,7 @@ func (p *uploadPipeline) pullAttempt(index int) bool {
 	// queue than waiting for this one.
 	result, err := pullTarget.pull(p.ctx, PullRequest{
 		Pieces: []cid.Cid{p.storeResult.PieceCID}, From: p.copies[0].target.PieceURL,
-		ExtraData: extraData, OnProgress: onProgress,
+		ExtraData: extraData, OnProgress: onProgress, PullAuthorization: authorize,
 	}, p.allowReplacement)
 	if err == nil {
 		switch {
@@ -257,7 +291,8 @@ func (p *uploadPipeline) pullAttempt(index int) bool {
 			p.opts.OnCopyFailed(target.ProviderID(), p.storeResult.PieceCID, err)
 		}
 		p.recordPullFailure(slot, target.ProviderID(), CopyStagePull, err)
-		return false
+		// A local refusal must not turn into a request to another provider.
+		return errors.Is(err, ErrAuthorization)
 	}
 	if p.ctx.Err() == nil && p.opts != nil && p.opts.OnCopyComplete != nil {
 		p.opts.OnCopyComplete(target.ProviderID(), p.storeResult.PieceCID)

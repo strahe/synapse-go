@@ -20,10 +20,7 @@
 // consumers can rely on PieceInfo directly without maintaining separate v1 /
 // rawSize fields.
 //
-// CIDv2 requires a minimum raw payload of 127 bytes (the unpadded capacity of
-// the smallest valid Filecoin piece, 128 padded bytes). For inputs smaller than
-// 127 bytes CIDv2 is left as [cid.Undef] while CIDv1 and RawSize are still
-// populated.
+// The smallest piece holds 1 to 127 raw bytes in 128 padded bytes.
 //
 // # Other utilities
 //

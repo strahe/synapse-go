@@ -103,11 +103,11 @@ func TestLoadEnvRejectsLegacyPrivateKey(t *testing.T) {
 }
 
 func TestValidateUploadSize(t *testing.T) {
-	if err := ValidateUploadSize("payload", MinUploadBytes); err != nil {
+	if err := ValidateUploadSize("payload", 1); err != nil {
 		t.Fatalf("ValidateUploadSize: %v", err)
 	}
-	if err := ValidateUploadSize("payload", MinUploadBytes-1); err == nil {
-		t.Fatal("ValidateUploadSize returned nil error for small payload")
+	if err := ValidateUploadSize("payload", chain.MaxUploadSize+1); err == nil {
+		t.Fatal("ValidateUploadSize returned nil error for oversized payload")
 	}
 	if err := ValidateUploadSize("payload", 0); err == nil {
 		t.Fatal("ValidateUploadSize returned nil error for empty payload")

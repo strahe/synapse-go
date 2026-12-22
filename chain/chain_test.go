@@ -330,8 +330,8 @@ func TestSizes(t *testing.T) {
 	if got, want := uint64(MaxUploadSize), uint64(68_182_605_824); got != want {
 		t.Errorf("MaxUploadSize = %d, want %d", got, want)
 	}
-	if MinUploadSize != 127 {
-		t.Errorf("MinUploadSize = %d, want 127", MinUploadSize)
+	if MinUploadSize != 1 {
+		t.Errorf("MinUploadSize = %d, want 1", MinUploadSize)
 	}
 	if BytesPerLeaf != 32 {
 		t.Errorf("BytesPerLeaf = %d, want 32", BytesPerLeaf)

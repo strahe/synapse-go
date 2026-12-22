@@ -10,10 +10,18 @@ import (
 	"github.com/strahe/synapse-go/warmstorage"
 )
 
-type defaultTermsReader struct{}
+type defaultTermsReader struct{ ref DataSetRef }
 
-func (defaultTermsReader) GetDataSet(_ context.Context, id types.BigInt) (*warmstorage.DataSetInfo, error) {
-	return &warmstorage.DataSetInfo{DataSetID: id, StorageTermsID: new(common.Hash)}, nil
+func (r defaultTermsReader) GetDataSetWithMetadata(ctx context.Context, id types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
+	info, err := r.GetDataSet(ctx, id)
+	return info, map[string]string{}, err
+}
+
+func (r defaultTermsReader) GetDataSet(_ context.Context, id types.BigInt) (*warmstorage.DataSetInfo, error) {
+	return &warmstorage.DataSetInfo{
+		DataSetID: id, Payer: testPayer(), ProviderID: r.ref.ProviderID(),
+		ClientDataSetID: r.ref.ClientDataSetID(), StorageTermsID: new(common.Hash),
+	}, nil
 }
 
 func (defaultTermsReader) FindDataSetByClientDataSetID(context.Context, common.Address, types.BigInt) (*warmstorage.DataSetInfo, error) {
@@ -25,6 +33,7 @@ func (defaultTermsReader) FindAddedPiecesByNonce(context.Context, common.Address
 }
 
 type fakeFWSSDataSetReader struct {
+	snapshotFn         func(context.Context, types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error)
 	calls              int
 	gotID              types.BigInt
 	info               *warmstorage.DataSetInfo
@@ -40,6 +49,14 @@ type fakeFWSSDataSetReader struct {
 	addedFn func(context.Context, common.Address, types.BigInt, int) (*warmstorage.AddedPieces, error)
 	// infoFn answers GetDataSet in place of info and infoErr when set.
 	infoFn func(context.Context, types.BigInt) (*warmstorage.DataSetInfo, error)
+}
+
+func (f *fakeFWSSDataSetReader) GetDataSetWithMetadata(ctx context.Context, id types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
+	if f.snapshotFn != nil {
+		return f.snapshotFn(ctx, id)
+	}
+	info, err := f.GetDataSet(ctx, id)
+	return info, map[string]string{}, err
 }
 
 func (f *fakeFWSSDataSetReader) GetDataSet(ctx context.Context, id types.BigInt) (*warmstorage.DataSetInfo, error) {
@@ -84,6 +101,7 @@ func TestValidateUploadContextsWritable_DoesNotMutateImmutableTarget(t *testing.
 	reader := &fakeFWSSDataSetReader{
 		info: &warmstorage.DataSetInfo{
 			DataSetID:       dataSetID,
+			Payer:           testPayer(),
 			StorageTermsID:  new(common.Hash),
 			ProviderID:      testProvider().ID,
 			ClientDataSetID: clientDataSetID,
@@ -101,7 +119,7 @@ func TestValidateUploadContextsWritable_DoesNotMutateImmutableTarget(t *testing.
 
 	svc := newTestService()
 	svc.dsReader = reader
-	if err := svc.validateUploadContextsWritable(context.Background(), []StorageContext{dataSetCtx}); err != nil {
+	if _, err := svc.resolveUploadTargets(context.Background(), "test", []StorageContext{dataSetCtx}, ""); err != nil {
 		t.Fatalf("validateUploadContextsWritable: %v", err)
 	}
 	if reader.calls != 1 || !reader.gotID.Equal(dataSetID) {

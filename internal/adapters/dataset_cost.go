@@ -24,6 +24,10 @@ func (a *dataSetCostReader) GetDataSetAt(ctx context.Context, id types.BigInt, b
 	return a.ws.GetDataSetAt(ctx, id, block)
 }
 
+func (a *dataSetCostReader) GetDataSetWithMetadataAt(ctx context.Context, id types.BigInt, block uint64) (*warmstorage.DataSetInfo, map[string]string, error) {
+	return a.ws.GetDataSetWithMetadataAt(ctx, id, block)
+}
+
 func (a *dataSetCostReader) GetRailAt(ctx context.Context, id types.BigInt, block uint64) (*payments.RailView, error) {
 	return a.pay.GetRailAt(ctx, id, block)
 }

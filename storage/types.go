@@ -141,6 +141,10 @@ type PullRequest struct {
 	// chain.MinUploadSize and chain.MaxUploadSize.
 	Pieces []cid.Cid
 	From   func(cid.Cid) string // returns the HTTPS URL for a given piece CID
+	// PullAuthorization approves the receiving provider and every source.
+	// Leave nil for public sources, including copies into restricted data sets.
+	// Authorized sources require a restricted destination.
+	PullAuthorization AuthorizeFunc
 	// ExtraData is the required EIP-712 signed payload authorising the pull,
 	// usually from PresignForCommit. Oversized payloads are rejected before
 	// submission.
@@ -172,9 +176,9 @@ type CreateAndAddRequest struct {
 	Pieces []PieceInput
 	// ExtraData is an EIP-712 signed create-and-add payload. Leave it nil to
 	// let the ProviderContext sign the request. The payload must use default
-	// storage terms and include exactly one empty "withCDN" marker when CDN
-	// is enabled, or none when disabled. Payloads whose encoded add-pieces
-	// calldata exceeds pdp.MaxAddPiecesMessageSize are rejected.
+	// storage terms and match the context's read mode. Include one empty
+	// "withCDN" marker when CDN is enabled, or none when disabled.
+	// The encoded add-pieces calldata must fit pdp.MaxAddPiecesMessageSize.
 	ExtraData []byte
 	// ClientDataSetID is the caller-owned uint256 used when creating the data
 	// set. Nil generates a random ID. When ExtraData is set, the value must
@@ -402,9 +406,13 @@ func (r *UploadResult) PartialSuccess() bool {
 // Handlers that share mutable state must be concurrency-safe. A callback panic
 // stops the upload as if ctx were canceled and suppresses later callbacks; once
 // the upload has unwound, Upload re-panics with the same value on the calling
-// goroutine. When a logger is configured, the original stack is logged at Error
-// level first. Work already handed to a batcher may still commit.
+// goroutine. A configured logger records the original stack at Error level
+// except for PullAuthorization. Work already handed to a batcher may still commit.
 type UploadOptions struct {
+	// PullAuthorization is required for multiple restricted copies. Leave
+	// nil for public uploads. It may run concurrently for different providers,
+	// including replacements.
+	PullAuthorization AuthorizeFunc
 	// Copies is the number of provider copies to store. It must be positive.
 	Copies int
 	// PieceMetadata is validated, signed, and emitted in the FWSS PieceAdded
@@ -412,6 +420,8 @@ type UploadOptions struct {
 	PieceMetadata map[string]string
 	// DataSetMetadata is stored with the data set on first creation.
 	DataSetMetadata map[string]string
+	// ReadMode selects public or restricted data sets.
+	ReadMode ReadMode
 	// ExcludeProviderIDs skips these providers during automatic selection and
 	// replacement.
 	ExcludeProviderIDs []types.BigInt
@@ -469,6 +479,8 @@ type UploadOptions struct {
 // Handlers that share mutable state must be concurrency-safe. Callback panics
 // are handled as described for [UploadOptions].
 type UploadToContextsOptions struct {
+	// PullAuthorization has the same requirements as [UploadOptions.PullAuthorization].
+	PullAuthorization AuthorizeFunc
 	// PieceMetadata is validated, signed, and emitted in the FWSS PieceAdded
 	// event. FWSS does not persist it in contract state.
 	PieceMetadata map[string]string

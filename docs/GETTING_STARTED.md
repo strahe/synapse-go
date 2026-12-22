@@ -54,9 +54,9 @@ and do not expose its signing endpoint as a general signing service.
 ## Upload And Download
 
 `Storage().Upload` selects providers, stores the primary copy, has secondary
-providers pull it, and commits each copy on-chain. Payloads must be between 127
-bytes and `chain.MaxUploadSize` (63.5 GiB raw, 64 GiB padded).
-Providers may impose a smaller size limit. Use a streaming reader and allow
+providers pull it, and commits each copy on-chain. Payloads must be between 1
+byte and `chain.MaxUploadSize` (63.5 GiB raw, 64 GiB padded).
+Providers may impose stricter size limits. Use a streaming reader and allow
 enough time in the context for large transfers.
 
 ```go
@@ -136,6 +136,43 @@ reader, err := client.Storage().Download(ctx, result.PieceCID, &storage.Download
     DataSetID: &dataSetID,
 })
 ```
+
+### Restricted Access
+
+New data sets default to public access. For restricted uploads, set
+`ReadMode: storage.ReadRestricted` and disable CDN. The SDK checks for
+Curio 1.29.5 or later on each restricted upload target. When opening an
+existing data set, it reads the access policy from the chain. Opening a
+restricted data set ignores the client's CDN default. Explicitly enabling
+CDN for it returns an error.
+
+Prepare the encrypted CAR before uploading it. With go-keysmith, use the
+group key's `DataSetMetadata()` and set `metadata["foc/enc"] = "1"` for
+the encrypted CAR. Pass the resulting map as `DataSetMetadata`.
+
+For multiple copies, set `PullAuthorization` on the upload options. For
+restricted downloads by URL, data set ID, or context, set
+`AuthorizationRequired` when creating the options and pass an
+[AuthorizeFunc](https://pkg.go.dev/github.com/strahe/synapse-go/storage#AuthorizeFunc)
+to `DownloadWithAuthorization`.
+
+```go
+opts := &storage.DownloadOptions{
+    URL: result.Copies[0].RetrievalURL,
+    AuthorizationRequired: true,
+}
+reader, err := client.Storage().DownloadWithAuthorization(ctx, result.PieceCID, opts, authorize)
+```
+
+Check the operation, destination, every source URL and PieceCID before
+returning the full authorization header. Read to EOF to verify the stored
+bytes before decrypting them. The [go-keysmith example](../interop/transfer_test.go)
+uses a grant for a single PieceCID.
+
+For a manual [Pull](https://pkg.go.dev/github.com/strahe/synapse-go/storage#PullRequest),
+provide a grant only when the source requires one. A public HTTPS source
+can supply encrypted bytes to a restricted destination. An authorized
+source requires a restricted destination.
 
 ### Commit Batching
 
@@ -329,8 +366,15 @@ result, err := dataSetCtx.Upload(ctx, file, &storage.ContextUploadOptions{
 
 `NewDataSetContext` opens only data sets owned by your account. Use
 `NewProviderContext` to open a provider by ID, or `SelectProviderContext` to
-pick a healthy approved one. Contexts never change target; use
-`providerCtx.ForDataSet(ref)` to get a `DataSetContext` for a created data set.
+pick a healthy approved one.
+
+After creation, `providerCtx.ForDataSet(ref)` binds the IDs offline.
+To use the data set as a copy source, open it with `NewDataSetContext`
+and set `NewDataSetContextOptions.ProviderID` to the expected provider ID.
+Check the returned reference with `DataSetRef.Equal` before calling
+[PieceURL](https://pkg.go.dev/github.com/strahe/synapse-go/storage#DataSetContext.PieceURL).
+If the data set is not yet visible, retry opening it. A completed upload
+also provides a `RetrievalURL` for each successful copy.
 
 Low-level `CreateAndAdd`, `Commit`, and `Pull` requests are sent as one
 request and are not split. A request must fit 65,248 bytes of encoded

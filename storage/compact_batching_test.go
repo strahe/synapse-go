@@ -85,7 +85,7 @@ func TestContextBatchLimitsBeforeSideEffects(t *testing.T) {
 			}
 			tracking := &trackingStorageSigner{inner: mustTestSigner(t)}
 			bound, err := newDataSetContext(testProvider(), client, tracking, ref,
-				WithFWSSDataSetReader(defaultTermsReader{}),
+				WithFWSSDataSetReader(defaultTermsReader{ref: ref}),
 				WithChainID(314159), WithPayer(testPayer()), WithRecordKeeper(testRecordKeeper()), WithLegacyPieceStorageIDLimit(test.limit))
 			if err != nil {
 				t.Fatal(err)
@@ -229,7 +229,7 @@ func TestUploadBatcherReplacementKeepsCreationBudget(t *testing.T) {
 	commits.submitHook = func(commit sharedBatchCommit) error {
 		if !commit.create && !terminated {
 			terminated = true
-			return &DataSetPDPPaymentTerminatedError{DataSetID: types.NewBigInt(101), PDPEndEpoch: 10}
+			return commits.lastDataSet().checkWriteTerms(10, true)
 		}
 		return nil
 	}

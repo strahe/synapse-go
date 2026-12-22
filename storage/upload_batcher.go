@@ -203,7 +203,11 @@ func (c *ProviderContext) forDataSet(ref DataSetRef) (StorageContext, error) {
 }
 
 func (c *ProviderContext) findDataSetByClientDataSetID(ctx context.Context, clientDataSetID types.BigInt) (DataSetRef, bool, error) {
-	return c.FindDataSetByClientDataSetID(ctx, clientDataSetID)
+	ref, info, err := c.lookupDataSetByClientDataSetID(ctx, clientDataSetID)
+	if err != nil || info == nil {
+		return DataSetRef{}, false, err
+	}
+	return ref, true, ref.checkWriteTerms(info.PDPEndEpoch, info.HasDefaultStorageTerms())
 }
 
 type uploadBatchSharedPlan struct {
@@ -561,40 +565,48 @@ func (b *UploadBatcher) validateTarget(target StorageContext) error {
 	return nil
 }
 
-// Check a known shared target before transferring bytes. The commit path
-// waits for newly created data sets to become visible and replaces ended ones.
+// Check a known shared target before transferring bytes.
 func (b *UploadBatcher) checkSharedUpload(ctx context.Context, target StorageContext) error {
 	key, _, err := uploadBatchTargetKey(target)
 	if err != nil {
 		return err
 	}
-	var snapshot batchTargetSnapshot
-	b.mu.Lock()
-	state := b.newTargets[key]
-	if state == nil || (state.ref == nil && !state.needsLookup) {
-		b.mu.Unlock()
-		return nil
-	}
-	snapshot.captureLocked(state)
-	b.mu.Unlock()
-
 	unbound, ok := target.(uploadBatchUnboundTarget)
 	if !ok {
 		return fmt.Errorf("%w: unbound context cannot join a shared data set", ErrInvalidArgument)
 	}
-	ref, err := snapshot.resolve(ctx, unbound)
-	if snapshot.ref == nil && errors.Is(err, ErrUninitialized) {
-		// Failed creates can retry with their original client ID without a reader.
+	for {
+		var snapshot batchTargetSnapshot
+		b.mu.Lock()
+		state := b.newTargets[key]
+		if state == nil || (state.ref == nil && !state.needsLookup) {
+			b.mu.Unlock()
+			return nil
+		}
+		snapshot.captureLocked(state)
+		b.mu.Unlock()
+
+		ref, err := snapshot.resolve(ctx, unbound)
+		if snapshot.ref == nil && errors.Is(err, ErrUninitialized) {
+			// Failed creates can retry with their original client ID without a reader.
+			return nil
+		}
+		if err == nil && ref != nil {
+			_, err = resolveSharedTarget(ctx, unbound, *ref)
+		}
+		if err != nil && (ref == nil || !b.forgetTerminatedSharedDataSet(state, *ref, err)) {
+			return err
+		}
+		select {
+		case <-snapshot.changed:
+			continue
+		default:
+		}
+		if err != nil || (ref == nil && snapshot.ref != nil) {
+			return ErrUploadTargetPending
+		}
 		return nil
 	}
-	if err != nil || ref == nil {
-		return err
-	}
-	err = checkUploadDataSet(ctx, target.dataSetReader(), ref.dataSetID)
-	if _, ended := errors.AsType[*DataSetPDPPaymentTerminatedError](err); ended {
-		return nil
-	}
-	return err
 }
 
 func (b *UploadBatcher) newTargetLocked(key string) (*uploadBatchNewTarget, error) {
@@ -654,6 +666,16 @@ func (b *UploadBatcher) enqueue(ctx context.Context, reservation uint64, target 
 	}
 	window := b.windows[key]
 	if window != nil {
+		if ref != nil {
+			mode, err := readModeFromMetadata(window.target.DataSetMetadata())
+			if err == nil {
+				err = validateTargetReadMode(op, target, mode)
+			}
+			if err != nil {
+				b.mu.Unlock()
+				return nil, err
+			}
+		}
 		pieces := append(windowPieces(window), clonePieceInput(piece))
 		_, duplicate := window.pieceCIDs[canonicalCommitPieceCIDKey(piece.PieceCID)]
 		if duplicate || window.target.legacyPieceStorageLimit() != target.legacyPieceStorageLimit() || b.validateCandidate(window.target, window.ref, sizeClientDataSetID, pieces) != nil {
@@ -978,17 +1000,6 @@ func (b *UploadBatcher) commitFlight(flight *uploadBatchFlight, pieces []PieceIn
 		id := copyBigInt(create.clientDataSetID)
 		clientDataSetID = &id
 	}
-	extraData, _, err := presignCommitAuthorization(b.ctx, "storage.UploadBatcher", commitAuthorization{
-		identity:                  b.identity,
-		provider:                  target.GetProviderInfo(),
-		signer:                    b.signer,
-		dataSetMetadata:           target.DataSetMetadata(),
-		legacyPieceStorageIDLimit: target.legacyPieceStorageLimit(),
-	}, ref, pieces, clientDataSetID)
-	if err == nil {
-		err = b.ctx.Err()
-	}
-	var submission *CommitSubmission
 	var registeredSubmission *CommitSubmission
 	var registrationErr error
 	registerSubmission := func(submitted CommitSubmission) {
@@ -1000,23 +1011,21 @@ func (b *UploadBatcher) commitFlight(flight *uploadBatchFlight, pieces []PieceIn
 			}
 		}
 	}
-	if err == nil {
-		submission, err = target.submitCommit(b.ctx, commitRequest{
-			CommitRequest: CommitRequest{
-				Pieces:      pieces,
-				ExtraData:   extraData,
-				OnSubmitted: registerSubmission,
-			},
-			clientDataSetID: copyBigIntPtr(clientDataSetID),
-			onSubmitting: func(attempt CommitSubmission) {
-				b.mu.Lock()
-				defer b.mu.Unlock()
-				if !b.closed {
-					flight.submitting = &attempt
-				}
-			},
-		})
-	}
+	submission, err := target.submitCommit(b.ctx, commitRequest{
+		CommitRequest: CommitRequest{
+			Pieces:      pieces,
+			OnSubmitted: registerSubmission,
+		},
+		batchSigner:     b.signer,
+		clientDataSetID: clientDataSetID,
+		onSubmitting: func(attempt CommitSubmission) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if !b.closed {
+				flight.submitting = &attempt
+			}
+		},
+	})
 	if submission != nil {
 		registerSubmission(*submission)
 	}
@@ -1090,24 +1099,27 @@ func (b *UploadBatcher) resolveSharedDataSet(ctx context.Context, key string, un
 		switch {
 		case idle && state.ref != nil && (state.refVisible || !canLookup):
 			ref := copyDataSetRef(*state.ref)
+			changed := state.changed
 			b.mu.Unlock()
-			target, err := unbound.forDataSet(ref)
+			target, err := resolveSharedTarget(ctx, unbound, ref)
+			if b.forgetTerminatedSharedDataSet(state, ref, err) {
+				continue
+			}
 			if err != nil {
 				return uploadBatchSharedPlan{}, err
 			}
-			return uploadBatchSharedPlan{state: state, target: target, ref: &ref}, nil
-		case idle && state.ref != nil:
-			state.phase = uploadBatchNewTargetLookingUp
-			ref := copyDataSetRef(*state.ref)
-			b.mu.Unlock()
-			if err := b.waitSharedDataSetVisible(ctx, state, unbound, ref); err != nil {
-				return uploadBatchSharedPlan{}, err
+			select {
+			case <-changed:
+				continue
+			default:
+				return uploadBatchSharedPlan{state: state, target: target, ref: &ref}, nil
 			}
-		case idle && state.needsLookup && canLookup:
+		case idle && canLookup && (state.ref != nil || state.needsLookup):
 			state.phase = uploadBatchNewTargetLookingUp
-			clientDataSetID := copyBigInt(state.clientDataSetID)
+			var snapshot batchTargetSnapshot
+			snapshot.captureLocked(state)
 			b.mu.Unlock()
-			if err := b.lookupSharedDataSet(ctx, state, unbound, clientDataSetID); err != nil {
+			if err := b.lookupSharedDataSet(ctx, state, unbound, snapshot); err != nil {
 				return uploadBatchSharedPlan{}, err
 			}
 		case idle && create:
@@ -1133,85 +1145,65 @@ func (b *UploadBatcher) resolveSharedDataSet(ctx context.Context, key string, un
 	}
 }
 
-// waitSharedDataSetVisible waits for chain reads to see a newly created data
-// set, because add-pieces validates the data set before submitting.
-func (b *UploadBatcher) waitSharedDataSetVisible(ctx context.Context, state *uploadBatchNewTarget, unbound uploadBatchUnboundTarget, ref DataSetRef) error {
+// lookupSharedDataSet recovers failed creates once and waits for successful
+// creates to become visible before appending.
+func (b *UploadBatcher) lookupSharedDataSet(ctx context.Context, state *uploadBatchNewTarget, unbound uploadBatchUnboundTarget, snapshot batchTargetSnapshot) error {
+	ref, replace, err := b.waitSharedDataSetVisible(ctx, unbound, snapshot)
+	if ref != nil && terminatedSharedDataSet(*ref, err) {
+		replace = true
+		ref = nil
+	}
+	var replacementID types.BigInt
+	if replace {
+		replacementID, err = randomClientDataSetID()
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err == nil {
+		state.ref = ref
+		state.refVisible = ref != nil
+		state.needsLookup = false
+		if replace {
+			state.clientDataSetID = replacementID
+		}
+	}
+	state.phase = uploadBatchNewTargetIdle
+	state.notifyLocked()
+	return err
+}
+
+func (b *UploadBatcher) waitSharedDataSetVisible(ctx context.Context, unbound uploadBatchUnboundTarget, snapshot batchTargetSnapshot) (*DataSetRef, bool, error) {
 	deadline := time.Now().Add(b.config.dataSetVisibleTimeout)
 	var lastErr error
 	for {
-		found, ok, err := unbound.findDataSetByClientDataSetID(ctx, ref.ClientDataSetID())
-		switch {
-		case err == nil && ok:
-			b.finishSharedLookup(state, func() {
-				state.ref = &found
-				state.refVisible = true
-			})
-			return nil
-		case err != nil && ctx.Err() != nil:
-			b.finishSharedLookup(state, func() {})
-			return err
-		case err != nil:
+		ref, consumed, err := snapshot.lookup(ctx, unbound)
+		if snapshot.ref == nil || ref != nil || errors.Is(err, ErrDataSetCorrelationConflict) {
+			return ref, consumed, err
+		}
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		if err != nil {
 			lastErr = err
 		}
 		if !time.Now().Before(deadline) {
-			b.finishSharedLookup(state, func() {})
+			id := snapshot.ref.DataSetID()
 			if lastErr != nil {
-				return fmt.Errorf("storage.UploadBatcher: data set %s is not visible: %w: %w", ref.DataSetID().String(), ErrDataSetUnavailable, lastErr)
+				return nil, false, fmt.Errorf("storage.UploadBatcher: data set %s is not visible: %w: %w", id, ErrDataSetUnavailable, lastErr)
 			}
-			return fmt.Errorf("storage.UploadBatcher: data set %s is not visible: %w", ref.DataSetID().String(), ErrDataSetUnavailable)
+			return nil, false, fmt.Errorf("storage.UploadBatcher: data set %s is not visible: %w", id, ErrDataSetUnavailable)
 		}
 		timer := time.NewTimer(b.config.dataSetPollInterval)
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
-			b.finishSharedLookup(state, func() {})
-			return ctx.Err()
+			return nil, false, ctx.Err()
 		case <-b.ctx.Done():
 			timer.Stop()
-			b.finishSharedLookup(state, func() {})
-			return ErrClosed
+			return nil, false, ErrClosed
 		}
 	}
-}
-
-// lookupSharedDataSet recovers a data set that a failed create may have made.
-func (b *UploadBatcher) lookupSharedDataSet(ctx context.Context, state *uploadBatchNewTarget, unbound uploadBatchUnboundTarget, clientDataSetID types.BigInt) error {
-	ref, found, err := unbound.findDataSetByClientDataSetID(ctx, clientDataSetID)
-	var replacementID types.BigInt
-	if errors.Is(err, ErrDataSetCorrelationConflict) {
-		var idErr error
-		replacementID, idErr = randomClientDataSetID()
-		if idErr != nil {
-			b.finishSharedLookup(state, func() {})
-			return idErr
-		}
-	}
-	var out error
-	b.finishSharedLookup(state, func() {
-		switch {
-		case err == nil && found:
-			state.ref = &ref
-			state.refVisible = true
-			state.needsLookup = false
-		case err == nil:
-			state.needsLookup = false
-		case errors.Is(err, ErrDataSetCorrelationConflict):
-			state.clientDataSetID = replacementID
-			state.needsLookup = false
-		default:
-			out = fmt.Errorf("storage.UploadBatcher: recover shared data set: %w", err)
-		}
-	})
-	return out
-}
-
-func (b *UploadBatcher) finishSharedLookup(state *uploadBatchNewTarget, update func()) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	update()
-	state.phase = uploadBatchNewTargetIdle
-	state.notifyLocked()
 }
 
 func (b *UploadBatcher) markSharedCreateSubmitted(state *uploadBatchNewTarget) {
@@ -1246,10 +1238,15 @@ func (b *UploadBatcher) finishSharedCreate(state *uploadBatchNewTarget, clientDa
 	return err
 }
 
+func terminatedSharedDataSet(ref DataSetRef, err error) bool {
+	ended, ok := errors.AsType[*verifiedTerminationError](err)
+	return ok && ended.ref.Equal(ref)
+}
+
 // forgetTerminatedSharedDataSet reports whether a batch should retry with a
 // replacement for a terminated shared data set.
 func (b *UploadBatcher) forgetTerminatedSharedDataSet(state *uploadBatchNewTarget, ref DataSetRef, err error) bool {
-	if _, ok := errors.AsType[*DataSetPDPPaymentTerminatedError](err); !ok {
+	if !terminatedSharedDataSet(ref, err) {
 		return false
 	}
 	clientDataSetID, idErr := randomClientDataSetID()
@@ -1261,16 +1258,20 @@ func (b *UploadBatcher) forgetTerminatedSharedDataSet(state *uploadBatchNewTarge
 	if b.closed {
 		return false
 	}
-	if state.ref != nil && state.ref.Equal(ref) {
-		if state.phase != uploadBatchNewTargetIdle {
-			return true
-		}
-		state.ref = nil
-		state.refVisible = false
-		state.needsLookup = false
-		state.clientDataSetID = clientDataSetID
-		state.notifyLocked()
+	if state.phase != uploadBatchNewTargetIdle {
+		return true
 	}
+	if !state.clientDataSetID.Equal(ref.clientDataSetID) {
+		return state.ref == nil || !state.ref.Equal(ref)
+	}
+	if state.refVisible && (state.ref == nil || !state.ref.Equal(ref)) {
+		return false
+	}
+	state.ref = nil
+	state.refVisible = false
+	state.needsLookup = false
+	state.clientDataSetID = clientDataSetID
+	state.notifyLocked()
 	return true
 }
 
@@ -1477,6 +1478,17 @@ func (task *uploadBatchTask) wait(ctx context.Context, onSubmitted func(string))
 // authorizePull returns the pull target and authorization for a secondary,
 // using the shared data set for unbound targets.
 func (b *UploadBatcher) authorizePull(ctx context.Context, target StorageContext, pieces []PieceInput) (StorageContext, []byte, error) {
+	if err := b.validateTarget(target); err != nil {
+		return nil, nil, err
+	}
+	resolved, err := resolveUploadTarget(ctx, target, b.identity.Payer)
+	if err != nil {
+		return nil, nil, err
+	}
+	return b.authorizeResolvedPull(ctx, resolved, pieces)
+}
+
+func (b *UploadBatcher) authorizeResolvedPull(ctx context.Context, target StorageContext, pieces []PieceInput) (StorageContext, []byte, error) {
 	const op = "storage.UploadBatcher.authorizePull"
 	if err := b.validateTarget(target); err != nil {
 		return nil, nil, err
@@ -1499,30 +1511,22 @@ func (b *UploadBatcher) authorizePull(ctx context.Context, target StorageContext
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", op, err)
 	}
-	for {
-		plan, err := b.resolveSharedDataSet(ctx, key, target.(uploadBatchUnboundTarget), false)
-		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", op, err)
-		}
-		if plan.ref == nil {
-			extraData, _, err := presignCommitAuthorization(ctx, op, auth, nil, pieces, &plan.clientDataSetID)
-			if err != nil {
-				return nil, nil, err
-			}
-			return target, extraData, nil
-		}
-		if err := checkUploadDataSet(ctx, plan.target.dataSetReader(), plan.ref.dataSetID); err != nil {
-			if b.forgetTerminatedSharedDataSet(plan.state, *plan.ref, err) {
-				continue
-			}
-			return nil, nil, fmt.Errorf("%s: %w", op, err)
-		}
-		extraData, _, err := presignCommitAuthorization(ctx, op, auth, plan.ref, pieces, nil)
+	plan, err := b.resolveSharedDataSet(ctx, key, target.(uploadBatchUnboundTarget), false)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", op, err)
+	}
+	if plan.ref == nil {
+		extraData, _, err := presignCommitAuthorization(ctx, op, auth, nil, pieces, &plan.clientDataSetID)
 		if err != nil {
 			return nil, nil, err
 		}
-		return plan.target, extraData, nil
+		return target, extraData, nil
 	}
+	extraData, _, err := presignCommitAuthorization(ctx, op, auth, plan.ref, pieces, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return plan.target, extraData, nil
 }
 
 // Flush waits for uploads started before this call to reach the batcher,

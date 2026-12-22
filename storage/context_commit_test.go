@@ -82,7 +82,7 @@ func TestAddCommitLifecycleCanResumeFromStatusURL(t *testing.T) {
 		},
 	}
 
-	ctx, err := newDataSetContext(testProvider(), client, nil, ref, WithFWSSDataSetReader(defaultTermsReader{}))
+	ctx, err := newDataSetContext(testProvider(), client, nil, ref, WithFWSSDataSetReader(defaultTermsReader{ref: ref}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +194,7 @@ func TestSynchronousCommitRejectsConfirmedPieceCountMismatch(t *testing.T) {
 				}, nil
 			},
 		}
-		ctx, err := newDataSetContext(testProvider(), client, nil, ref, WithFWSSDataSetReader(defaultTermsReader{}))
+		ctx, err := newDataSetContext(testProvider(), client, nil, ref, WithFWSSDataSetReader(defaultTermsReader{ref: ref}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -278,7 +278,8 @@ func TestContextRejectsOversizedExternalPayloadBeforeProviderCall(t *testing.T) 
 			return nil, errors.New("unexpected WaitForPullComplete")
 		},
 	}
-	ctx := mustDataSetContext(t, client, testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)), WithFWSSDataSetReader(defaultTermsReader{}))
+	ref := testDataSetRef(types.NewBigInt(42), types.NewBigInt(7))
+	ctx := mustDataSetContext(t, client, ref, WithFWSSDataSetReader(defaultTermsReader{ref: ref}))
 	extraData := make([]byte, pdp.MaxAddPiecesMessageSize)
 
 	_, err := ctx.SubmitCommit(context.Background(), CommitRequest{
@@ -361,6 +362,51 @@ func TestSubmitCommitRejectsDuplicatePieceCIDBeforeDependencies(t *testing.T) {
 	}
 	if addCalls != 0 || createCalls != 0 {
 		t.Fatalf("addCalls=%d createCalls=%d", addCalls, createCalls)
+	}
+}
+
+type restrictedCommitReader struct {
+	defaultTermsReader
+	snapshots int
+}
+
+func (*restrictedCommitReader) GetDataSet(context.Context, types.BigInt) (*warmstorage.DataSetInfo, error) {
+	return nil, errors.New("unexpected separate data set lookup")
+}
+
+func (r *restrictedCommitReader) GetDataSetWithMetadata(ctx context.Context, id types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
+	r.snapshots++
+	info, md, err := r.defaultTermsReader.GetDataSetWithMetadata(ctx, id)
+	md["read"] = "restricted"
+	return info, md, err
+}
+
+func TestSubmitCommitRejectsSnapshotModeConflictBeforeSigning(t *testing.T) {
+	ref := testDataSetRef(types.NewBigInt(42), types.NewBigInt(7))
+	reader := &restrictedCommitReader{defaultTermsReader: defaultTermsReader{ref: ref}}
+	signer := &trackingStorageSigner{inner: mustTestSigner(t)}
+	client := &fakePDPProviderClient{
+		addPiecesFn: func(context.Context, types.BigInt, []pdp.AddPieceInput, []byte) (*pdp.AddPiecesResult, error) {
+			t.Fatal("submitted a conflicting commit")
+			return nil, nil
+		},
+	}
+	target, err := newDataSetContext(testProvider(), client, signer, ref,
+		WithPayer(testPayer()), WithRecordKeeper(testRecordKeeper()), WithChainID(types.ChainID(314159)),
+		WithFWSSDataSetReader(reader), WithReadMode(ReadPublic))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pieces := []PieceInput{{PieceCID: mustPieceInfo(t).CIDv2}}
+	signed, err := target.PresignForCommit(t.Context(), pieces)
+	if err != nil || reader.snapshots != 0 || signer.calls != 1 {
+		t.Fatalf("offline presign: error=%v snapshots=%d signatures=%d", err, reader.snapshots, signer.calls)
+	}
+	for i, extra := range [][]byte{nil, signed} {
+		result, err := target.SubmitCommit(t.Context(), CommitRequest{Pieces: pieces, ExtraData: extra})
+		if result != nil || !errors.Is(err, ErrInvalidArgument) || reader.snapshots != i+1 || signer.calls != 1 {
+			t.Fatalf("commit %d: result=%v error=%v snapshots=%d signatures=%d", i, result, err, reader.snapshots, signer.calls)
+		}
 	}
 }
 
@@ -458,7 +504,7 @@ func TestCreateAndAddExternalExtraDataExtractsIdentityBeforeNetwork(t *testing.T
 	}
 }
 
-func TestCreateAndAddExternalStorageTermsAndCDN(t *testing.T) {
+func TestCreateAndAddExternalStorageTermsAndMetadata(t *testing.T) {
 	pieces := []PieceInput{{PieceCID: mustPieceInfo(t).CIDv2}}
 	addPayload, err := encodeAddPiecesExtraData(big.NewInt(1), nil, make([]byte, 65))
 	if err != nil {
@@ -482,6 +528,12 @@ func TestCreateAndAddExternalStorageTermsAndCDN(t *testing.T) {
 		{"non-empty marker", true, []string{"withCDN"}, []string{"false"}, nil, ErrInvalidArgument},
 		{"duplicate marker", true, []string{"withCDN", "withCDN"}, []string{"", ""}, &defaultTerms, ErrInvalidArgument},
 		{"mismatched metadata", true, []string{"withCDN"}, nil, nil, ErrInvalidArgument},
+		{"public CDN", true, []string{"read", "withCDN"}, []string{" Public ", ""}, &defaultTerms, nil},
+		{"empty read", false, []string{"read"}, []string{""}, nil, nil},
+		{"invalid read", false, []string{"read"}, []string{"private"}, nil, ErrInvalidArgument},
+		{"duplicate read", false, []string{"read", "read"}, []string{"", "public"}, &defaultTerms, ErrInvalidArgument},
+		{"restricted on public", false, []string{"read"}, []string{"restricted"}, nil, ErrInvalidArgument},
+		{"restricted with CDN", true, []string{"withCDN", "read"}, []string{"", "restricted"}, &defaultTerms, ErrInvalidArgument},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := createDataSetArgs
@@ -523,6 +575,39 @@ func TestCreateAndAddExternalStorageTermsAndCDN(t *testing.T) {
 	}
 }
 
+func TestRestrictedCreateAndAddRequiresMatchingSignedMode(t *testing.T) {
+	add, err := encodeAddPiecesExtraData(big.NewInt(1), nil, make([]byte, 65))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		keys    []string
+		values  []string
+		wantErr error
+	}{
+		{"restricted", []string{"read"}, []string{" Restricted "}, nil},
+		{"public", []string{"read"}, []string{"public"}, ErrInvalidArgument},
+		{"missing", nil, nil, ErrInvalidArgument},
+		{"conflicting", []string{"read", "read"}, []string{"public", "restricted"}, ErrInvalidArgument},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			create, err := createDataSetArgs.Pack(testPayer(), big.NewInt(17), tc.keys, tc.values, make([]byte, 65))
+			if err != nil {
+				t.Fatal(err)
+			}
+			extra, err := encodeCreateAndAddExtraData(create, add)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = decodeCreateAndAddIdentity("test", extra, testPayer(), false, ReadRestricted)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("error=%v want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestCreateAndAddRejectsUnknownABIHead(t *testing.T) {
 	createPayload, err := mustABIArguments("address", "uint256", "string[]", "string[]", "bytes", "bytes32", "bytes32").Pack(
 		testPayer(), big.NewInt(17), []string{}, []string{}, make([]byte, 65), common.Hash{}, common.Hash{},
@@ -538,7 +623,7 @@ func TestCreateAndAddRejectsUnknownABIHead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := decodeCreateAndAddIdentity("test", extraData, testPayer(), false); !errors.Is(err, ErrInvalidArgument) {
+	if _, err := decodeCreateAndAddIdentity("test", extraData, testPayer(), false, ReadPublic); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("error=%v want ErrInvalidArgument", err)
 	}
 	checkProviderPullAuthorization(t, mustPieceInfo(t).CIDv2, extraData, false, ErrInvalidArgument)
@@ -656,7 +741,7 @@ func TestWaitForCommitReturnsTypedRejectionWithDefensiveSnapshots(t *testing.T) 
 			}, pdp.ErrTxRejected
 		},
 	}
-	ctx, err := newDataSetContext(testProvider(), client, nil, ref, WithFWSSDataSetReader(defaultTermsReader{}))
+	ctx, err := newDataSetContext(testProvider(), client, nil, ref, WithFWSSDataSetReader(defaultTermsReader{ref: ref}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -834,7 +919,7 @@ func TestWaitForCommitCanResumeAfterCancellationWithoutResubmitting(t *testing.T
 			return status, nil
 		},
 	}
-	ctx, err := newDataSetContext(testProvider(), client, nil, ref, WithFWSSDataSetReader(defaultTermsReader{}))
+	ctx, err := newDataSetContext(testProvider(), client, nil, ref, WithFWSSDataSetReader(defaultTermsReader{ref: ref}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -892,7 +977,7 @@ func TestCommitStatusSeparatesCallerAndProviderValidationErrors(t *testing.T) {
 			}, nil
 		},
 	}
-	ctx, err := newDataSetContext(testProvider(), client, nil, ref, WithFWSSDataSetReader(defaultTermsReader{}))
+	ctx, err := newDataSetContext(testProvider(), client, nil, ref, WithFWSSDataSetReader(defaultTermsReader{ref: ref}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -994,7 +1079,7 @@ func TestSubmitCommitDoesNotInvokeCallbackWithoutValidProviderHandle(t *testing.
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
 			callbackCalls := 0
-			ctx, err := newDataSetContext(testProvider(), &fakePDPProviderClient{addPiecesFn: test.addPieces}, nil, ref, WithFWSSDataSetReader(defaultTermsReader{}))
+			ctx, err := newDataSetContext(testProvider(), &fakePDPProviderClient{addPiecesFn: test.addPieces}, nil, ref, WithFWSSDataSetReader(defaultTermsReader{ref: ref}))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1394,7 +1479,10 @@ func chainCheckDataSetContext(t *testing.T, client *fakePDPProviderClient, reade
 	t.Helper()
 	ref := testDataSetRef(types.NewBigInt(42), types.NewBigInt(7))
 	if reader.info == nil {
-		reader.info = &warmstorage.DataSetInfo{DataSetID: ref.DataSetID(), StorageTermsID: new(common.Hash)}
+		reader.info = &warmstorage.DataSetInfo{
+			DataSetID: ref.DataSetID(), ProviderID: ref.ProviderID(), ClientDataSetID: ref.ClientDataSetID(),
+			Payer: testPayer(), StorageTermsID: new(common.Hash),
+		}
 	}
 	target := mustWritableDataSetContext(t, client, ref, WithFWSSDataSetReader(reader))
 	target.core.commitStatusRound = 50 * time.Millisecond

@@ -32,16 +32,16 @@ func providerErrorText(value string) string {
 	return text
 }
 
-type boundedDecodeError struct {
+type displayError struct {
 	cause   error
 	message string
 }
 
-func (e *boundedDecodeError) Error() string {
+func (e *displayError) Error() string {
 	return e.message
 }
 
-func (e *boundedDecodeError) Unwrap() error {
+func (e *displayError) Unwrap() error {
 	return e.cause
 }
 
@@ -52,12 +52,22 @@ func boundedJSONError(err error) error {
 		if isNumber && len(number) > maxJSONNumberErrorBytes {
 			display := *typeErr
 			display.Value = fmt.Sprintf("number %s... (%d bytes omitted)", number[:maxJSONNumberErrorBytes], len(number)-maxJSONNumberErrorBytes)
-			return &boundedDecodeError{cause: err, message: display.Error()}
+			return &displayError{cause: err, message: display.Error()}
 		}
 	}
 	message := err.Error()
 	if len(message) > maxErrorDetailBytes {
-		return &boundedDecodeError{cause: err, message: providerErrorText(message)}
+		return &displayError{cause: err, message: providerErrorText(message)}
+	}
+	return err
+}
+
+// A transport error can include a provider response or the request headers.
+// Preserve retry classifications without displaying those details.
+func requestError(req *http.Request, err error) error {
+	err = redact.URLError(err)
+	if req.Header.Get("Authorization") != "" {
+		return &displayError{cause: err, message: "authorized request failed"}
 	}
 	return err
 }
@@ -65,7 +75,8 @@ func boundedJSONError(err error) error {
 // HTTPError wraps a non-success response from the PDP provider API.
 // Use errors.AsType[*pdp.HTTPError] to read StatusCode, Body, and RetryAfter
 // from wrapped errors.
-// Body retains the response text with surrounding whitespace removed.
+// Body contains trimmed response text when available. Authorized requests
+// and version checks omit it.
 // Error displays at most its first 4 KiB, with control characters escaped.
 //
 // The URL field is always pre-redacted: userinfo is stripped and the values
@@ -87,6 +98,9 @@ type HTTPError struct {
 }
 
 func newHTTPError(req *http.Request, resp *http.Response, body []byte) *HTTPError {
+	if req.Header.Get("Authorization") != "" {
+		body = nil
+	}
 	e := &HTTPError{
 		Method:     req.Method,
 		URL:        redact.URL(req.URL),

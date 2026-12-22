@@ -36,8 +36,8 @@ var ErrClosed = lifecycle.ErrClosed
 // only matches genuine caller-supplied validation failures.
 var ErrInvalidArgument = errors.New("storage: invalid argument")
 
-// ErrNoHealthyProviders is returned when every eligible automatically selected
-// provider fails its PDP health check.
+// ErrNoHealthyProviders indicates no eligible provider passed the required
+// provider checks, including version checks for restricted uploads.
 var ErrNoHealthyProviders = errors.New("storage: no healthy providers")
 
 // ErrEndorsementsNotConfigured is returned when endorsed-primary selection is
@@ -49,8 +49,9 @@ var ErrEndorsementsNotConfigured = spregistry.ErrEndorsementsNotConfigured
 // active, and healthy for the requested automatic upload selection.
 var ErrNoEndorsedProvider = errors.New("storage: no eligible endorsed provider")
 
-// ErrUploadTargetPending indicates a shared target is being created, is
-// not yet visible or changed during pricing. Retry [Service.Prepare].
+// ErrUploadTargetPending indicates that a shared target is being created,
+// is not yet visible, or changed during pricing. Wait for it to become
+// visible and retry the original preparation or upload preflight.
 var ErrUploadTargetPending = errors.New("storage: shared upload target is pending")
 
 // ErrUnsupportedStorageTerms matches data sets with unknown or non-default storage terms.
@@ -97,8 +98,8 @@ func (e *InsufficientUploadContextsError) Is(target error) bool {
 // SDK callers from being used as SSRF egress against internal networks.
 var ErrPrivateNetwork = safehttp.ErrPrivateNetwork
 
-// ErrUnsupportedScheme is returned when the URL passed to Service.Download
-// uses a scheme other than http or https.
+// ErrUnsupportedScheme indicates a URL passed to [Service.Download] with
+// a scheme other than HTTP or HTTPS.
 var ErrUnsupportedScheme = errors.New("storage: unsupported URL scheme")
 
 // ErrMaxBytesExceeded is returned when a download exceeds its byte limit.
@@ -284,10 +285,11 @@ func (e *CommitError) Unwrap() error {
 	return e.Cause
 }
 
-// DownloadError is returned when an HTTP download request fails, either due to
-// a network error or a non-2xx HTTP status code. Use errors.AsType to access the
-// URL and status code. URL, and the URL in any wrapped *url.Error, is redacted
-// in the same way as [StoreError.Endpoint]; the path is kept as-is.
+// DownloadError reports direct URL failures from [Service.Download], including
+// HTTP 401 and 403. URL and the URL in any wrapped *url.Error are redacted like
+// [StoreError.Endpoint], preserving the path.
+// [Service.DownloadWithAuthorization] reports [pdp.ErrPieceNotFound] for HTTP
+// 404 and [pdp.HTTPError] for other non-success responses from a direct URL.
 type DownloadError struct {
 	URL        string
 	StatusCode int   // zero when the failure occurred before receiving a response

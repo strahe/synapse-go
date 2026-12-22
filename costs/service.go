@@ -172,7 +172,7 @@ func (s *Service) GetUploadCosts(
 	if opts.ExtraRunwayEpochs < 0 {
 		return nil, fmt.Errorf("costs.GetUploadCosts: %w: ExtraRunwayEpochs must be non-negative", ErrInvalidArgument)
 	}
-	bufferEpochs, err := resolveBufferEpochs(opts.BufferEpochs)
+	bufferEpochs, err := resolveBufferEpochs(opts.BufferEpochs, 1)
 	if err != nil {
 		return nil, fmt.Errorf("costs.GetUploadCosts: %w", err)
 	}
@@ -415,8 +415,11 @@ func (s *Service) currentEpoch(ctx context.Context) (*big.Int, error) {
 	return new(big.Int).SetUint64(block), nil
 }
 
-func resolveBufferEpochs(bufferEpochs *int64) (int64, error) {
+func resolveBufferEpochs(bufferEpochs *int64, targetCount int) (int64, error) {
 	if bufferEpochs == nil {
+		if targetCount > 1 {
+			return DefaultMultiContextBufferEpochs, nil
+		}
 		return DefaultBufferEpochs, nil
 	}
 	if *bufferEpochs < 0 {

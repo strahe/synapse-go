@@ -44,13 +44,6 @@ var zeroPieceCidFixtures = []struct {
 	{1024, 2048, "baga6ea4seaqpy7usqklokfx2vxuynmupslkeutzexe2uqurdg5vhtebhxqmpqmy"},
 }
 
-// --------------------------------------------------------------------------
-// PieceInfo (v2 boundary) tests — TDD: these tests define the NEW contract.
-// --------------------------------------------------------------------------
-
-// TestCalculate_ReturnsPieceInfo verifies that Calculate returns a fully-populated
-// PieceInfo with CIDv1, CIDv2, and RawSize all set for inputs >= minPayloadSizeForV2.
-// For inputs below the minimum piece size, CIDv1 and RawSize are set but CIDv2 is Undef.
 func TestCalculate_ReturnsPieceInfo(t *testing.T) {
 	for _, tc := range zeroPieceCidFixtures {
 		t.Run(formatSize(tc.RawSize), func(t *testing.T) {
@@ -80,14 +73,8 @@ func TestCalculate_ReturnsPieceInfo(t *testing.T) {
 				t.Errorf("derived PaddedSize mismatch: got %d, want %d", padded, tc.PaddedSize)
 			}
 
-			// CIDv2 is only expected when the input meets the minimum piece size.
-			if tc.RawSize >= minPayloadSizeForV2 {
-				if !info.CIDv2.Defined() {
-					t.Error("CIDv2 is undefined for input >= minPayloadSizeForV2")
-				}
-				if info.CIDv1.Equals(info.CIDv2) {
-					t.Error("CIDv1 and CIDv2 must differ")
-				}
+			if !info.CIDv2.Defined() || info.CIDv1 == info.CIDv2 {
+				t.Errorf("invalid CIDv2: %s", info.CIDv2)
 			}
 		})
 	}
@@ -214,7 +201,7 @@ func TestParseV2_TreeHeightBounds(t *testing.T) {
 		{0, 1, false},
 		{0, 2, true},
 		{0, 52, true},
-		{0, 53, false}, // go-fil-commcid's size arithmetic overflows from here
+		{0, 53, false},
 		{256, 52, true},
 		{256, 53, false}, // two-byte padding varint
 	} {
@@ -290,37 +277,36 @@ func TestPieceInfoFromV1_ZeroSizeError(t *testing.T) {
 	}
 }
 
-// TestPieceInfoFromV1_SubMinimum is a regression test for the round-trip invariant:
-// Calculate returns CIDv2=Undef for rawSize in [1,126]; PieceInfoFromV1 must mirror
-// that behaviour rather than propagating the library error from PieceCidV2FromV1.
-func TestPieceInfoFromV1_SubMinimum(t *testing.T) {
-	subMinSizes := []int{1, 50, 96, 126}
-	for _, size := range subMinSizes {
-		t.Run(formatSize(size), func(t *testing.T) {
-			original, err := Calculate(bytes.NewReader(make([]byte, size)))
-			if err != nil {
-				t.Fatalf("Calculate(%d): %v", size, err)
+func TestSmallPieceCIDv2(t *testing.T) {
+	for _, tc := range []struct {
+		size int
+		want string
+	}{
+		{1, "bafkzcibcpyba3vw24qoc65kvaeuvst5witskqqwpv6zrniwvsmq6hch6qsq6yly"},
+		{64, "bafkzcibch4beda6pru25m2g5kbvsnsj3za7le45vcauwicz2wsmjs43q3dajkpy"},
+		{65, "bafkzcibchybkmpf2ifpzvzxjq4hxunlb6hsgyy4tladusdjlvykymhwpdifkkny"},
+	} {
+		t.Run(formatSize(tc.size), func(t *testing.T) {
+			info, err := CalculateFromBytes(bytes.Repeat([]byte{1}, tc.size))
+			if err != nil || info.RawSize != uint64(tc.size) || info.CIDv2.String() != tc.want {
+				t.Fatalf("CalculateFromBytes = %+v, %v, want %s", info, err, tc.want)
 			}
-			// Sanity-check that Calculate itself leaves CIDv2 undefined for sub-minimum sizes.
-			if original.CIDv2.Defined() {
-				t.Fatalf("expected CIDv2=Undef from Calculate(%d), got %s", size, original.CIDv2)
+			decoded, err := ParseV2(info.CIDv2)
+			if err != nil || decoded != info {
+				t.Fatalf("ParseV2 = %+v, %v, want %+v", decoded, err, info)
 			}
-
-			// PieceInfoFromV1 must succeed and mirror Calculate semantics.
-			reconstructed, err := PieceInfoFromV1(original.CIDv1, original.RawSize)
-			if err != nil {
-				t.Fatalf("PieceInfoFromV1(%d): unexpected error: %v", size, err)
-			}
-			if !reconstructed.CIDv1.Equals(original.CIDv1) {
-				t.Errorf("CIDv1 mismatch: got %s, want %s", reconstructed.CIDv1, original.CIDv1)
-			}
-			if reconstructed.CIDv2.Defined() {
-				t.Errorf("CIDv2 should be Undef for rawSize=%d, got %s", size, reconstructed.CIDv2)
-			}
-			if reconstructed.RawSize != original.RawSize {
-				t.Errorf("RawSize mismatch: got %d, want %d", reconstructed.RawSize, original.RawSize)
+			reconstructed, err := PieceInfoFromV1(info.CIDv1, info.RawSize)
+			if err != nil || reconstructed != info {
+				t.Fatalf("PieceInfoFromV1 = %+v, %v, want %+v", reconstructed, err, info)
 			}
 		})
+	}
+}
+
+func TestParseV2_RejectsEmptyPiece(t *testing.T) {
+	empty := v2CIDFromDigest(t, v2Digest(127, 2))
+	if _, err := ParseV2(empty); !errors.Is(err, ErrZeroRawSize) {
+		t.Fatalf("ParseV2 error = %v, want ErrZeroRawSize", err)
 	}
 }
 
@@ -357,7 +343,6 @@ func TestCalculate_DifferentInputsDifferentCIDs(t *testing.T) {
 
 // TestCalculate_Deterministic ensures the same input always produces the same PieceInfo.
 func TestCalculate_Deterministic(t *testing.T) {
-	// Use >= minPayloadSizeForV2 to also verify deterministic v2.
 	data := make([]byte, 256)
 	copy(data, []byte("hello filecoin piece commitment"))
 

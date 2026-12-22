@@ -215,16 +215,16 @@ func testQuickstartCopies(t *testing.T, selected, committed int, wantComplete st
 	}
 }
 
-func TestRunQuickstartRejectsSmallPayloadBeforePreparing(t *testing.T) {
+func TestRunQuickstartRejectsEmptyPayloadBeforePreparing(t *testing.T) {
 	fake := &fakeQuickstartStorage{
 		prepareFn: func(context.Context, *storage.PrepareOptions) (*storage.PrepareResult, error) {
 			t.Fatal("Prepare should not be called")
 			return nil, nil
 		},
 	}
-	err := runQuickstart(context.Background(), quickstartConfig{Payload: []byte("small")}, fake, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "too small") {
-		t.Fatalf("err=%v want too small", err)
+	err := runQuickstart(context.Background(), quickstartConfig{}, fake, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("err=%v want empty", err)
 	}
 }
 

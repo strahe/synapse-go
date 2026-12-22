@@ -35,6 +35,7 @@ const defaultDownloadTimeout = 24 * time.Hour
 
 // storageContextOps seals StorageContext and defines its internal orchestration.
 type storageContextOps interface {
+	checkUploadSupport(context.Context) error
 	dataSetReader() FWSSDataSetReader
 	legacyPieceStorageLimit() uint64
 	presignForCommit(context.Context, []PieceInput) ([]byte, error)
@@ -169,9 +170,9 @@ type Options struct {
 	// use a 24-hour timeout for large transfers, while PDP control requests use
 	// [pdp.DefaultHTTPTimeout]. The default transport disables environment-variable
 	// proxies to avoid proxy-assisted SSRF bypass. When set, the SDK's built-in
-	// SSRF protection is bypassed entirely: the provided client is used unchanged
-	// and is responsible for equivalent safeguards, redirect policy, and timeouts.
-	// AllowPrivateNetworks has no effect in this case.
+	// SSRF protection is bypassed. The caller supplies equivalent safeguards
+	// and timeouts. Authorized URL downloads disable redirects on a copy of
+	// the client. AllowPrivateNetworks has no effect with a custom client.
 	HTTPClient *http.Client
 
 	// Source is the application identifier for dataset namespace isolation.
@@ -181,7 +182,7 @@ type Options struct {
 
 	// DefaultWithCDN is the Client-level CDN default applied when an
 	// UploadOptions.WithCDN or context-selection WithCDN field is nil.
-	// Ignored when the per-operation field is non-nil.
+	// Ignored for existing restricted data sets or an explicit override.
 	DefaultWithCDN bool
 
 	// MaxSecondaryAttempts caps the number of provider candidates tried for
@@ -435,11 +436,14 @@ func (s *Service) Upload(ctx context.Context, r io.Reader, opts *UploadOptions) 
 		opts = s.withSourceMetadata(opts)
 	}
 	opts = s.resolveWithCDN(opts)
-	opts.DataSetMetadata, err = normalizedDataSetMetadata(opts.DataSetMetadata, *opts.WithCDN)
+	opts.DataSetMetadata, opts.ReadMode, err = normalizedDataSetMetadata(opts.DataSetMetadata, *opts.WithCDN, opts.ReadMode)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
-	contexts, err := s.resolver.ResolveUploadContexts(ctx, selectUploadContextsOptionsFromUpload(opts))
+	if err := validatePullAuthorization(opts.ReadMode, opts.Copies, opts.PullAuthorization); err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	contexts, err := resolverForUpload(s.resolver).ResolveUploadContexts(ctx, selectUploadContextsOptionsFromUpload(opts))
 	if err != nil {
 		return nil, fmt.Errorf("%s: resolve contexts: %w", op, uploadBatchContextError(ctx, err))
 	}
@@ -452,6 +456,10 @@ func (s *Service) Upload(ctx context.Context, r io.Reader, opts *UploadOptions) 
 	if err := validateExcludedStorageContexts(op, contexts, opts.ExcludeProviderIDs); err != nil {
 		return nil, err
 	}
+	contexts = append([]StorageContext(nil), contexts...)
+	if _, err := s.resolveUploadTargets(ctx, op, contexts, opts.ReadMode); err != nil {
+		return nil, uploadBatchContextError(ctx, err)
+	}
 	if err := s.validateUploadContextsWritable(ctx, contexts); err != nil {
 		return nil, fmt.Errorf("%s: %w", op, uploadBatchContextError(ctx, err))
 	}
@@ -463,6 +471,7 @@ func (s *Service) Upload(ctx context.Context, r io.Reader, opts *UploadOptions) 
 
 // UploadToContexts uploads to the exact contexts supplied by the caller. The
 // first context is primary; later contexts receive provider-to-provider pulls.
+// Multiple restricted targets require opts.PullAuthorization. Otherwise
 // opts may be nil. When batching is configured, cancellation follows the
 // ownership-transfer contract documented by [Service.Upload].
 func (s *Service) UploadToContexts(ctx context.Context, r io.Reader, contexts []StorageContext, opts *UploadToContextsOptions) (*UploadResult, error) {
@@ -484,6 +493,17 @@ func (s *Service) UploadToContexts(ctx context.Context, r io.Reader, contexts []
 	if err := s.validateStorageContexts(op, contexts); err != nil {
 		return nil, err
 	}
+	mode, err := s.resolveUploadTargets(ctx, op, contexts, "")
+	if err != nil {
+		return nil, uploadBatchContextError(ctx, err)
+	}
+	var authorize AuthorizeFunc
+	if opts != nil {
+		authorize = opts.PullAuthorization
+	}
+	if err := validatePullAuthorization(mode, len(contexts), authorize); err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
 	if err := s.validateUploadContextsWritable(ctx, contexts); err != nil {
 		return nil, fmt.Errorf("%s: %w", op, uploadBatchContextError(ctx, err))
 	}
@@ -494,52 +514,89 @@ func (s *Service) UploadToContexts(ctx context.Context, r io.Reader, contexts []
 }
 
 func (s *Service) validateUploadContextsWritable(ctx context.Context, contexts []StorageContext) error {
-	for _, target := range contexts {
-		ref, bound := target.DataSetRef()
-		if !bound {
-			if s.uploadBatcher != nil {
-				if err := s.uploadBatcher.checkSharedUpload(ctx, target); err != nil {
-					return err
-				}
+	for i, target := range contexts {
+		target = uploadTarget(target)
+		contexts[i] = target
+		if err := target.checkUploadSupport(ctx); err != nil {
+			return fmt.Errorf("target %d: %w", i, err)
+		}
+		if _, bound := target.DataSetRef(); !bound && s.uploadBatcher != nil {
+			if err := s.uploadBatcher.checkSharedUpload(ctx, target); err != nil {
+				return err
 			}
-			continue
-		}
-		reader := target.dataSetReader()
-		if err := checkUploadDataSet(ctx, reader, ref.dataSetID); err != nil {
-			return err
-		}
-		if s.dsReader == nil || (reflect.ValueOf(reader).Comparable() && s.dsReader == reader) {
-			continue
-		}
-		if err := checkUploadDataSet(ctx, s.dsReader, ref.dataSetID); err != nil {
-			return err
 		}
 	}
 	return nil
 }
 
-func checkUploadDataSet(ctx context.Context, reader FWSSDataSetReader, id types.BigInt) error {
+// A fresh snapshot already includes this reader's writable record.
+func resolveUploadTarget(ctx context.Context, target StorageContext, payer common.Address) (StorageContext, error) {
+	ref, bound := target.DataSetRef()
+	if !bound {
+		return target, nil
+	}
+	if ds, ok := target.(*DataSetContext); ok {
+		resolved, err := ds.resolveTransfer(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if ds.core.binding == nil {
+			return resolved, nil
+		}
+	}
+	if err := checkUploadDataSet(ctx, target.dataSetReader(), payer, ref); err != nil {
+		return nil, err
+	}
+	return target, nil
+}
+
+// resolveUploadTargets works on the operation's copy of the target slice.
+func (s *Service) resolveUploadTargets(ctx context.Context, op string, contexts []StorageContext, want ReadMode) (ReadMode, error) {
+	for i, target := range contexts {
+		resolved, err := resolveUploadTarget(ctx, target, s.payerAddr)
+		if err != nil {
+			return "", fmt.Errorf("%s: target %d: %w", op, i, err)
+		}
+		contexts[i] = resolved
+		ref, bound := resolved.DataSetRef()
+		if !bound || s.dsReader == nil || sameDataSetReader(resolved.dataSetReader(), s.dsReader) {
+			continue
+		}
+		if err := checkUploadDataSet(ctx, s.dsReader, s.payerAddr, ref); err != nil {
+			return "", fmt.Errorf("%s: target %d: %w", op, i, err)
+		}
+	}
+	return resolveTargetModes(ctx, op, contexts, want)
+}
+
+func sameDataSetReader(a, b FWSSDataSetReader) bool {
+	return a != nil && reflect.ValueOf(a).Comparable() && a == b
+}
+
+func checkUploadDataSet(ctx context.Context, reader FWSSDataSetReader, payer common.Address, ref DataSetRef) error {
+	id := ref.dataSetID
 	if reader == nil {
 		return fmt.Errorf("%w: no FWSSDataSetReader for data set %s", ErrUninitialized, id)
 	}
 	info, err := reader.GetDataSet(ctx, id)
 	if err != nil {
-		if ctx.Err() != nil {
-			err = ctx.Err()
-		}
-		return fmt.Errorf("validate data set %s: %w", id, err)
+		return fmt.Errorf("validate data set %s: %w", id, ref.uploadReadError(ctx, err))
 	}
-	return validateUploadRecord(id, info)
+	return ref.verifyUploadRecord(info, payer)
 }
 
 func validateUploadRecord(id types.BigInt, info *warmstorage.DataSetInfo) error {
 	if info == nil || !info.DataSetID.Equal(id) {
 		return fmt.Errorf("FWSS reader returned no matching record for data set %s", id)
 	}
-	if err := validateDataSetAcceptsUploads(id, info.PDPEndEpoch); err != nil {
+	return validateUploadTerms(id, info.PDPEndEpoch, info.HasDefaultStorageTerms())
+}
+
+func validateUploadTerms(id types.BigInt, end types.Epoch, defaultTerms bool) error {
+	if err := validateDataSetAcceptsUploads(id, end); err != nil {
 		return err
 	}
-	if !info.HasDefaultStorageTerms() {
+	if !defaultTerms {
 		return fmt.Errorf("data set %s: %w", id, ErrUnsupportedStorageTerms)
 	}
 	return nil
@@ -614,6 +671,7 @@ func uploadOptionsFromUploadToContexts(opts *UploadToContextsOptions) *UploadOpt
 		OnStored:          opts.OnStored,
 		OnPiecesAdded:     opts.OnPiecesAdded,
 		OnPiecesConfirmed: opts.OnPiecesConfirmed,
+		PullAuthorization: opts.PullAuthorization,
 		OnCopyComplete:    opts.OnCopyComplete,
 		OnCopyFailed:      opts.OnCopyFailed,
 		OnPullProgress:    opts.OnPullProgress,
@@ -640,6 +698,7 @@ func selectUploadContextsOptionsFromUpload(opts *UploadOptions) SelectUploadCont
 	}
 	return SelectUploadContextsOptions{
 		Copies:                 opts.Copies,
+		ReadMode:               opts.ReadMode,
 		ExcludeProviderIDs:     cloneBigIntSlice(opts.ExcludeProviderIDs),
 		DataSetMetadata:        cloneStringMap(opts.DataSetMetadata),
 		AllowUnendorsedPrimary: opts.AllowUnendorsedPrimary,
@@ -651,7 +710,9 @@ func selectProviderContextOptionsForReplacement(opts *UploadOptions, usedProvide
 	excluded := make([]types.BigInt, 0, len(usedProviders))
 	var metadata map[string]string
 	var withCDN *bool
+	var mode ReadMode
 	if opts != nil {
+		mode = opts.ReadMode
 		excluded = dedupeIDs(cloneBigIntSlice(opts.ExcludeProviderIDs))
 		metadata = cloneStringMap(opts.DataSetMetadata)
 		withCDN = copyBoolPtr(opts.WithCDN)
@@ -670,6 +731,7 @@ func selectProviderContextOptionsForReplacement(opts *UploadOptions, usedProvide
 	}
 	return SelectProviderContextOptions{
 		ExcludeProviderIDs: excluded,
+		ReadMode:           mode,
 		DataSetMetadata:    metadata,
 		WithCDN:            withCDN,
 	}

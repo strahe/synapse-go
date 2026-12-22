@@ -10,9 +10,9 @@
 // Neither type changes target after construction.
 //
 // Both types expose provider-scoped operations such as Store and Download.
-// Download therefore behaves the same on both: it retrieves the requested
-// piece from the configured provider or CDN. Data-set inspection, single or
-// batch deletion, and termination methods are available only on DataSetContext,
+// Restricted downloads require an authorization for the selected provider.
+// Data-set inspection, single or batch deletion, and termination methods
+// are available only on DataSetContext,
 // while standalone data-set creation and recovery are available only on
 // ProviderContext.
 //
@@ -39,6 +39,33 @@
 // result values use strict lowerCamel JSON field names. Alternate
 // capitalization, unknown or duplicate fields, and incomplete objects are
 // rejected. Submission values are runtime results, not persistence schemas.
+//
+// # Data set access
+//
+// [ReadMode] selects the read policy for new data sets. The zero value
+// inherits the "read" metadata, defaulting to public. An explicit public
+// mode adds no metadata key. Conflicting modes and restricted data sets
+// with CDN enabled are invalid.
+//
+// Existing data sets take their policy from the record and metadata at
+// the same chain state. [Service.NewDataSetContext] resolves them on open.
+// [ProviderContext.ForDataSet] is offline. Before a transfer, a manually bound
+// context requires a [DataSetSnapshotReader] supplied via [WithFWSSDataSetReader].
+// Missing or inconsistent records fail before transferring data.
+//
+// Restricted writes require HTTPS and Curio 1.29.5 or later. All copies
+// must use the same mode. For multiple restricted copies, supply
+// PullAuthorization on [UploadOptions] or [UploadToContextsOptions]. Each
+// secondary pulls one piece. Attempts before acceptance and replacement
+// providers request fresh authorization. Polls within the same accepted
+// pull reuse its header. A callback refusal stops replacement for that copy.
+//
+// A direct [PullRequest] checks Curio's version only for a restricted
+// destination. Public sources need no header, even for such a destination.
+// Restricted sources require a restricted destination. Supply
+// [PullRequest.PullAuthorization] to return one header covering every piece.
+// Only the application can grant access to a wider scope. Downloads return
+// the stored bytes for the caller to verify and decrypt.
 //
 // # Upload batching
 //
@@ -353,23 +380,22 @@
 // or DataSetContext on the same chain with the same record keeper.
 //
 // Pulls have no status URL. [ProviderContext.SubmitPull] and
-// [DataSetContext.SubmitPull] make one pull request and return the provider's
-// current status without waiting for the pull to finish; the provider
-// identifies the pull by its ExtraData. When the provider's pull queue is
-// full, SubmitPull returns an error matching [pdp.ErrPullQueueFull] without
-// waiting; resend the same request after the RetryAfter of the wrapped
-// [pdp.HTTPError]. Pull waits for that delay itself. To resume after a
-// restart, persist the piece CIDs, their source URLs, and ExtraData, then
-// resend the original request unchanged: SubmitPull reports progress, and
-// Pull waits. SubmitPull returns a valid failed status without an error.
-// Pull requires every requested piece to complete. For terminal responses
-// missing pieces, both methods follow [pdp.Client.PullPieces].
-// New ExtraData starts a separate pull, and a failed pull stays
-// failed until retried with new ExtraData. Providers keep pull records for a
-// limited time, so commit soon after every piece completes; the same ExtraData
-// authorizes the commit. A pull through ProviderContext does not create a data
-// set: pass its ExtraData to SubmitCreateAndAdd, which creates one data set per
-// authorization.
+// [DataSetContext.SubmitPull] return the current status, including a valid
+// failed status, without waiting. A full queue returns an error matching
+// [pdp.ErrPullQueueFull]. Retry after the wrapped [pdp.HTTPError]'s RetryAfter.
+// Pull waits for that delay itself and requires every piece to complete.
+// For terminal responses missing pieces, see [pdp.Client.PullPieces].
+//
+// To resume, send the original piece CIDs and ExtraData to the same
+// provider. Set [PullRequest.From] to return the original source URLs and
+// supply [PullRequest.PullAuthorization] again for restricted sources.
+// Curio returns the status of an existing pull and keeps the grant it
+// accepted. If that grant expires and the pull fails, starting a new pull
+// requires new ExtraData.
+//
+// Providers retain pull records for a limited time. Commit promptly after all
+// pieces complete using the same ExtraData. For a ProviderContext, pass it to
+// SubmitCreateAndAdd to create one data set per authorization.
 //
 // # Service termination
 //

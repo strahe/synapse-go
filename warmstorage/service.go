@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"math/big"
 
-	gethabi "github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
@@ -377,6 +376,10 @@ func (s *Service) getDataSet(ctx context.Context, op string, dataSetID types.Big
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
+	return checkedDataSetInfo(op, v)
+}
+
+func checkedDataSetInfo(op string, v fwss.DataSetInfoViewV2) (*DataSetInfo, error) {
 	if v.PdpRailId == nil || v.PdpRailId.Sign() == 0 {
 		return nil, fmt.Errorf("%s: %w", op, ErrNotFound)
 	}
@@ -385,6 +388,47 @@ func (s *Service) getDataSet(ctx context.Context, op string, dataSetID types.Big
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
 	return info, nil
+}
+
+// GetDataSetWithMetadata reads the data set and its metadata in one Multicall3
+// request. A missing data set returns [ErrNotFound]. A present data set with
+// no metadata returns a non-nil empty map.
+func (s *Service) GetDataSetWithMetadata(ctx context.Context, dataSetID types.BigInt) (*DataSetInfo, map[string]string, error) {
+	return s.getDataSetWithMetadata(ctx, "warmstorage.GetDataSetWithMetadata", dataSetID, nil)
+}
+
+// GetDataSetWithMetadataAt is [Service.GetDataSetWithMetadata] at a specific block number, including block zero.
+func (s *Service) GetDataSetWithMetadataAt(ctx context.Context, dataSetID types.BigInt, block uint64) (*DataSetInfo, map[string]string, error) {
+	return s.getDataSetWithMetadata(ctx, "warmstorage.GetDataSetWithMetadataAt", dataSetID, new(big.Int).SetUint64(block))
+}
+
+func (s *Service) getDataSetWithMetadata(ctx context.Context, op string, dataSetID types.BigInt, block *big.Int) (*DataSetInfo, map[string]string, error) {
+	if err := s.checkInit(); err != nil {
+		return nil, nil, err
+	}
+	if dataSetID.IsZero() {
+		return nil, nil, fmt.Errorf("%s: %w: zero dataSetID", op, ErrInvalidArgument)
+	}
+	var metadata struct{ Keys, Values []string }
+	view, err := s.readDataSetWithView(ctx, dataSetID, block, "getAllDataSetMetadata", &metadata, dataSetID.Big())
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s: %w", op, err)
+	}
+	info, err := checkedDataSetInfo(op, *view)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.DataSetID.Equal(dataSetID) {
+		return nil, nil, fmt.Errorf("%s: %w: unexpected data set ID %s, want %s", op, iabi.ErrInconsistentSnapshot, info.DataSetID.String(), dataSetID.String())
+	}
+	entries, err := dataSetMetadataMap(metadata.Keys, metadata.Values)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%s: %w: %w", op, iabi.ErrInconsistentSnapshot, err)
+	}
+	if len(entries) != len(metadata.Keys) {
+		return nil, nil, fmt.Errorf("%s: %w: duplicate metadata key", op, iabi.ErrInconsistentSnapshot)
+	}
+	return info, entries, nil
 }
 
 // FindDataSetByClientDataSetID resolves a caller-owned client data-set ID to
@@ -505,6 +549,51 @@ func (s *Service) clientNonceValue(
 	return dataSetIDFromClientNonce(raw)
 }
 
+func (s *Service) readDataSetWithView(
+	ctx context.Context, dataSetID types.BigInt, block *big.Int, method string, out any, args ...any,
+) (*fwss.DataSetInfoViewV2, error) {
+	viewABI, err := fwssview.FWSSViewMetaData.GetAbi()
+	if err != nil {
+		return nil, fmt.Errorf("parse FWSSView ABI: %w", err)
+	}
+	viewCall, err := viewABI.Pack(method, args...)
+	if err != nil {
+		return nil, fmt.Errorf("pack %s: %w", method, err)
+	}
+	fwssABI, err := fwss.FWSSMetaData.GetAbi()
+	if err != nil {
+		return nil, fmt.Errorf("parse FWSS ABI: %w", err)
+	}
+	dataSetCall, err := fwssABI.Pack("getDataSetV2", dataSetID.Big())
+	if err != nil {
+		return nil, fmt.Errorf("pack getDataSetV2: %w", err)
+	}
+	results, err := iabi.BatchCallAt(ctx, s.caller, []iabi.Call3{
+		{Target: s.viewAddr, CallData: viewCall},
+		{Target: s.fwssAddr, CallData: dataSetCall},
+	}, block)
+	if err != nil {
+		return nil, err
+	}
+	if len(results) != 2 {
+		return nil, fmt.Errorf("expected 2 results, got %d", len(results))
+	}
+	if err := validateDataSetResult(results[0]); err != nil {
+		return nil, fmt.Errorf("%s: %w", method, err)
+	}
+	if err := viewABI.UnpackIntoInterface(out, method, results[0].ReturnData); err != nil {
+		return nil, fmt.Errorf("unpack %s: %w", method, err)
+	}
+	if err := validateDataSetResult(results[1]); err != nil {
+		return nil, fmt.Errorf("getDataSetV2: %w", err)
+	}
+	var record struct{ Info fwss.DataSetInfoViewV2 }
+	if err := fwssABI.UnpackIntoInterface(&record, "getDataSetV2", results[1].ReturnData); err != nil {
+		return nil, fmt.Errorf("unpack getDataSetV2: %w", err)
+	}
+	return &record.Info, nil
+}
+
 func (s *Service) confirmDataSetCorrelation(
 	ctx context.Context,
 	payer common.Address,
@@ -512,40 +601,10 @@ func (s *Service) confirmDataSetCorrelation(
 	dataSetID types.BigInt,
 ) (*DataSetInfo, error) {
 	const op = "warmstorage.FindDataSetByClientDataSetID"
-	viewABI, err := fwssview.FWSSViewMetaData.GetAbi()
-	if err != nil {
-		return nil, fmt.Errorf("%s: parse FWSSView ABI: %w", op, err)
-	}
-	nonceCall, err := viewABI.Pack("clientNonces", payer, clientDataSetID.Big())
-	if err != nil {
-		return nil, fmt.Errorf("%s: pack client nonce confirmation: %w", op, err)
-	}
-	fwssABI, err := fwss.FWSSMetaData.GetAbi()
-	if err != nil {
-		return nil, fmt.Errorf("%s: parse FWSS ABI: %w", op, err)
-	}
-	dataSetCall, err := fwssABI.Pack("getDataSetV2", dataSetID.Big())
-	if err != nil {
-		return nil, fmt.Errorf("%s: pack data set confirmation: %w", op, err)
-	}
-	results, err := iabi.BatchCall(ctx, s.caller, []iabi.Call3{
-		{Target: s.viewAddr, CallData: nonceCall},
-		{Target: s.fwssAddr, CallData: dataSetCall},
-	})
+	var rawNonce *big.Int
+	view, err := s.readDataSetWithView(ctx, dataSetID, nil, "clientNonces", &rawNonce, payer, clientDataSetID.Big())
 	if err != nil {
 		return nil, fmt.Errorf("%s: confirm correlation: %w", op, err)
-	}
-	if len(results) != 2 {
-		return nil, fmt.Errorf("%s: confirm correlation: expected 2 results, got %d", op, len(results))
-	}
-
-	nonceValues, err := unpackCorrelationResult(results[0], viewABI.Methods["clientNonces"])
-	if err != nil {
-		return nil, fmt.Errorf("%s: confirm client nonce: %w", op, err)
-	}
-	rawNonce, ok := nonceValues[0].(*big.Int)
-	if !ok {
-		return nil, fmt.Errorf("%s: confirm client nonce: unexpected output type %T", op, nonceValues[0])
 	}
 	current, consumed, err := dataSetIDFromClientNonce(rawNonce)
 	if err != nil {
@@ -555,16 +614,6 @@ func (s *Service) confirmDataSetCorrelation(
 		return nil, fmt.Errorf("%s: %w", op, ErrNotFound)
 	}
 
-	if err := validateCorrelationResult(results[1]); err != nil {
-		return nil, fmt.Errorf("%s: confirm data set %s: %w", op, dataSetID.String(), err)
-	}
-	var dataSetOutput struct {
-		Info fwss.DataSetInfoViewV2
-	}
-	if err := fwssABI.UnpackIntoInterface(&dataSetOutput, "getDataSetV2", results[1].ReturnData); err != nil {
-		return nil, fmt.Errorf("%s: confirm data set %s: unpack: %w", op, dataSetID.String(), err)
-	}
-	view := dataSetOutput.Info
 	if view.PdpRailId == nil || view.PdpRailId.Sign() == 0 {
 		return nil, fmt.Errorf(
 			"%s: %w: data set %s is missing",
@@ -573,7 +622,7 @@ func (s *Service) confirmDataSetCorrelation(
 			dataSetID.String(),
 		)
 	}
-	info, err := toDataSetInfo(view)
+	info, err := toDataSetInfo(*view)
 	if err != nil {
 		return nil, fmt.Errorf("%s: confirm data set %s: %w", op, dataSetID.String(), err)
 	}
@@ -602,21 +651,7 @@ func dataSetIDFromClientNonce(raw *big.Int) (types.BigInt, bool, error) {
 	return dataSetID, true, nil
 }
 
-func unpackCorrelationResult(result iabi.Result3, method gethabi.Method) ([]any, error) {
-	if err := validateCorrelationResult(result); err != nil {
-		return nil, err
-	}
-	values, err := method.Outputs.Unpack(result.ReturnData)
-	if err != nil {
-		return nil, fmt.Errorf("unpack: %w", err)
-	}
-	if len(values) != 1 {
-		return nil, fmt.Errorf("expected 1 output, got %d", len(values))
-	}
-	return values, nil
-}
-
-func validateCorrelationResult(result iabi.Result3) error {
+func validateDataSetResult(result iabi.Result3) error {
 	if !result.Success {
 		return errors.New("sub-call failed")
 	}

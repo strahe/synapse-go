@@ -36,10 +36,9 @@ const providerPingConcurrency = 16
 const resolveConcurrency = 10
 
 type autoSelectCandidate struct {
-	provider        *spregistry.PDPProvider
-	dataSetID       *types.BigInt
-	clientDataSetID *types.BigInt
-	metadata        map[string]string
+	resolvedUploadContext
+	probed   bool
+	probeErr error
 }
 
 type providerProbeState uint8
@@ -48,6 +47,7 @@ const (
 	providerProbePending providerProbeState = iota
 	providerProbeHealthy
 	providerProbeUnhealthy
+	providerProbeSelectionError
 )
 
 type providerProbeResult struct {
@@ -55,39 +55,26 @@ type providerProbeResult struct {
 	err   error
 }
 
-type cachedProviderProbe struct {
-	err error
-}
-
-type providerProbeCache struct {
-	ping    func(context.Context, string) error
-	mu      sync.Mutex
-	entries map[string]cachedProviderProbe
-}
-
-func newProviderProbeCache(ping func(context.Context, string) error) *providerProbeCache {
-	return &providerProbeCache{
-		ping:    ping,
-		entries: make(map[string]cachedProviderProbe),
+// Each provider has one candidate per selection. The primary and secondary
+// phases run sequentially, so the second can reuse completed probes.
+func (c *autoSelectCandidate) probe(ctx context.Context, r *ServiceResolver) error {
+	if c.probed {
+		return c.probeErr
 	}
-}
-
-func (c *providerProbeCache) probe(ctx context.Context, providerKey, serviceURL string) error {
-	c.mu.Lock()
-	result, ok := c.entries[providerKey]
-	c.mu.Unlock()
-	if ok {
-		return result.err
+	pingCtx, cancelPing := context.WithTimeout(ctx, providerPingTimeout)
+	err := r.providerPing(pingCtx, c.Provider.ServiceURL)
+	cancelPing()
+	if err == nil && c.checkedContext != nil && c.DataSet != nil {
+		err = r.confirmSelection(ctx, c.resolvedUploadContext)
 	}
-
-	err := c.ping(ctx, serviceURL)
-	// A speculative probe canceled after the stable selection frontier is known
-	// has no reusable result. Completed failures, including the probe timeout,
-	// remain valid for the secondary selection phase.
-	if !errors.Is(ctx.Err(), context.Canceled) {
-		c.mu.Lock()
-		c.entries[providerKey] = cachedProviderProbe{err: err}
-		c.mu.Unlock()
+	if err == nil && c.checkedContext != nil {
+		versionCtx, cancelVersion := context.WithTimeout(ctx, providerPingTimeout)
+		err = c.checkedContext.checkUploadSupport(versionCtx)
+		cancelVersion()
+	}
+	// Discard a speculative result canceled by the primary selection.
+	if ctx.Err() == nil {
+		c.probed, c.probeErr = true, err
 	}
 	return err
 }
@@ -108,8 +95,9 @@ type EndorsedProviderSource interface {
 	GetEndorsedProviderIDs(context.Context) ([]types.BigInt, error)
 }
 
-// DataSetCatalog provides data-set records to ServiceResolver. The root Client
-// supplies warmstorage.Service.
+// DataSetCatalog provides data-set records to ServiceResolver. Opening or
+// reusing an existing data set also requires [DataSetSnapshotReader].
+// The root Client supplies [warmstorage.Service] for both.
 type DataSetCatalog interface {
 	GetApprovedProviderIDs(context.Context, types.ListOptions) ([]types.BigInt, error)
 	GetClientDataSets(context.Context, common.Address, types.ListOptions) ([]*warmstorage.DataSetInfo, error)
@@ -130,6 +118,7 @@ type resolvedUploadContext struct {
 	Provider        Provider
 	DataSet         *DataSetRef       // nil when a new data set will be created
 	DataSetMetadata map[string]string // metadata carried into the new data set if created
+	checkedContext  *ProviderContext
 }
 
 // ContextFactoryOptions configures construction of one provider context.
@@ -137,6 +126,7 @@ type ContextFactoryOptions struct {
 	// LegacyPieceStorageIDLimit is the first compact data set ID; zero is unknown.
 	LegacyPieceStorageIDLimit uint64
 	DataSetMetadata           map[string]string
+	ReadMode                  ReadMode
 	WithCDN                   bool
 }
 
@@ -170,7 +160,9 @@ type ServiceResolverOptions struct {
 	// and honor the context. nil uses [pdp.Client.Ping] with up to two retries for
 	// transient failures.
 	ProviderPing func(context.Context, string) error
-	NewContext   ContextFactory // called per-provider to construct an upload context
+	// NewContext builds contexts for selected providers. Restricted selection
+	// also uses it to check candidate versions through their own PDP clients.
+	NewContext ContextFactory
 }
 
 // ServiceResolver opens explicit targets and selects providers and data sets
@@ -189,6 +181,18 @@ type ServiceResolver struct {
 	dataSetDetails            DataSetDetailsCatalog
 	providerPing              func(context.Context, string) error
 	newContext                ContextFactory
+	uploading                 bool
+}
+
+// Only automatic selection is part of an ongoing upload. Standalone selection
+// returns reusable contexts that must recheck the provider on each upload.
+func resolverForUpload(resolver UploadResolver) UploadResolver {
+	if r, ok := resolver.(*ServiceResolver); ok {
+		copy := *r
+		copy.uploading = true
+		return &copy
+	}
+	return resolver
 }
 
 var (
@@ -285,7 +289,7 @@ func (r *ServiceResolver) ResolveProviderContext(ctx context.Context, providerID
 	const op = "storage.ServiceResolver.ResolveProviderContext"
 	providerID = copyBigInt(providerID)
 	withCDN := resolveBoolDefault(opts.WithCDN, false)
-	metadata, err := normalizedDataSetMetadata(opts.DataSetMetadata, withCDN)
+	metadata, _, err := normalizedDataSetMetadata(opts.DataSetMetadata, withCDN, opts.ReadMode)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
@@ -295,6 +299,7 @@ func (r *ServiceResolver) ResolveProviderContext(ctx context.Context, providerID
 	}
 	return r.buildProviderContext(op, provider, ContextFactoryOptions{
 		DataSetMetadata: metadata,
+		ReadMode:        opts.ReadMode,
 		WithCDN:         withCDN,
 	})
 }
@@ -308,12 +313,9 @@ func (r *ServiceResolver) ResolveDataSetContext(ctx context.Context, dataSetID t
 	if dataSetID.IsZero() {
 		return nil, fmt.Errorf("%s: %w: zero dataSetID", op, ErrInvalidArgument)
 	}
-	dataSet, err := r.warmStorage.GetDataSet(ctx, dataSetID)
+	dataSet, metadata, err := readDataSetSnapshot(ctx, r.warmStorage, dataSetID)
 	if err != nil {
 		return nil, fmt.Errorf("%s: get data set %s: %w", op, dataSetID.String(), err)
-	}
-	if dataSet == nil {
-		return nil, fmt.Errorf("%s: %w: nil data set", op, ErrInvalidArgument)
 	}
 	if dataSet.Payer != r.payer {
 		return nil, fmt.Errorf("%s: %w: data set %s is not owned by payer %s", op, ErrInvalidArgument, dataSetID.String(), r.payer.Hex())
@@ -328,7 +330,8 @@ func (r *ServiceResolver) ResolveDataSetContext(ctx context.Context, dataSetID t
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
-	providerCtx, err := r.buildProviderContext(op, provider, ContextFactoryOptions{WithCDN: resolveBoolDefault(opts.WithCDN, false)})
+	withCDN := resolveBoolDefault(opts.WithCDN, false)
+	providerCtx, err := r.providerContextFromFactory(op, provider, ContextFactoryOptions{WithCDN: withCDN})
 	if err != nil {
 		return nil, err
 	}
@@ -336,7 +339,14 @@ func (r *ServiceResolver) ResolveDataSetContext(ctx context.Context, dataSetID t
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
-	return providerCtx.ForDataSet(ref)
+	target, err := (&DataSetContext{core: providerCtx.core, ref: ref}).bindReadMode(dataSet, metadata)
+	if err != nil {
+		return nil, err
+	}
+	if withCDN && target.core.readMode == ReadRestricted {
+		return nil, fmt.Errorf("%s: %w: restricted data sets cannot use CDN", op, ErrInvalidArgument)
+	}
+	return target, nil
 }
 
 // SelectProviderContext selects one approved, active, healthy provider and
@@ -346,12 +356,14 @@ func (r *ServiceResolver) SelectProviderContext(ctx context.Context, opts Select
 	opts = SelectProviderContextOptions{
 		ExcludeProviderIDs: cloneBigIntSlice(opts.ExcludeProviderIDs),
 		DataSetMetadata:    cloneStringMap(opts.DataSetMetadata),
+		ReadMode:           opts.ReadMode,
 		WithCDN:            copyBoolPtr(opts.WithCDN),
 	}
 	selections, err := r.selectWithRetry(ctx, SelectUploadContextsOptions{
 		Copies:                 1,
 		ExcludeProviderIDs:     cloneBigIntSlice(opts.ExcludeProviderIDs),
 		DataSetMetadata:        cloneStringMap(opts.DataSetMetadata),
+		ReadMode:               opts.ReadMode,
 		AllowUnendorsedPrimary: true,
 		WithCDN:                copyBoolPtr(opts.WithCDN),
 	}, false)
@@ -361,8 +373,12 @@ func (r *ServiceResolver) SelectProviderContext(ctx context.Context, opts Select
 	if len(selections) == 0 {
 		return nil, errors.New(op + ": no provider selected")
 	}
+	if selections[0].checkedContext != nil {
+		return selections[0].checkedContext, nil
+	}
 	return r.buildProviderContext(op, selections[0].Provider, ContextFactoryOptions{
 		DataSetMetadata: cloneStringMap(selections[0].DataSetMetadata),
+		ReadMode:        opts.ReadMode,
 		WithCDN:         resolveBoolDefault(opts.WithCDN, false),
 	})
 }
@@ -375,6 +391,7 @@ func (r *ServiceResolver) SelectUploadContexts(ctx context.Context, opts SelectU
 		Copies:                 opts.Copies,
 		ExcludeProviderIDs:     cloneBigIntSlice(opts.ExcludeProviderIDs),
 		DataSetMetadata:        cloneStringMap(opts.DataSetMetadata),
+		ReadMode:               opts.ReadMode,
 		AllowUnendorsedPrimary: opts.AllowUnendorsedPrimary,
 		WithCDN:                copyBoolPtr(opts.WithCDN),
 	}
@@ -385,7 +402,7 @@ func (r *ServiceResolver) SelectUploadContexts(ctx context.Context, opts SelectU
 	if err != nil {
 		return nil, err
 	}
-	contexts, err := r.buildStorageContexts(op, selections, resolveBoolDefault(opts.WithCDN, false))
+	contexts, err := r.buildStorageContexts(op, selections, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -406,7 +423,7 @@ func (r *ServiceResolver) ResolveUploadContexts(ctx context.Context, opts Select
 		return nil, fmt.Errorf("storage.ServiceResolver.ResolveUploadContexts: %w: Copies must be greater than zero", ErrInvalidArgument)
 	}
 	selection, err := r.SelectUploadContexts(ctx, opts)
-	if err != nil && !errors.Is(err, ErrInsufficientUploadContexts) {
+	if err != nil && (selection == nil || !errors.Is(err, ErrInsufficientUploadContexts)) {
 		return nil, err
 	}
 	return selection.Contexts, nil
@@ -421,6 +438,7 @@ func (r *ServiceResolver) SelectReplacement(ctx context.Context, opts SelectProv
 		Copies:                 1,
 		ExcludeProviderIDs:     cloneBigIntSlice(opts.ExcludeProviderIDs),
 		DataSetMetadata:        cloneStringMap(opts.DataSetMetadata),
+		ReadMode:               opts.ReadMode,
 		AllowUnendorsedPrimary: true,
 		WithCDN:                copyBoolPtr(opts.WithCDN),
 	}
@@ -431,7 +449,7 @@ func (r *ServiceResolver) SelectReplacement(ctx context.Context, opts SelectProv
 	if len(selections) == 0 {
 		return nil, errors.New(op + ": no remaining providers")
 	}
-	contexts, err := r.buildStorageContexts(op, selections[:1], resolveBoolDefault(opts.WithCDN, false))
+	contexts, err := r.buildStorageContexts(op, selections[:1], selectionOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -440,19 +458,64 @@ func (r *ServiceResolver) SelectReplacement(ctx context.Context, opts SelectProv
 
 func (r *ServiceResolver) selectWithRetry(ctx context.Context, opts SelectUploadContextsOptions, reuseDataSets bool) ([]resolvedUploadContext, error) {
 	return retry.Do(ctx, func(ctx context.Context) ([]resolvedUploadContext, error) {
-		return r.autoSelect(ctx, opts, reuseDataSets)
+		selections, err := r.autoSelect(ctx, opts, reuseDataSets)
+		if err != nil {
+			return nil, err
+		}
+		for _, target := range selections {
+			// Restricted candidates already confirmed their snapshot before /version.
+			if target.DataSet == nil || target.checkedContext != nil {
+				continue
+			}
+			if err := r.confirmSelection(ctx, target); err != nil {
+				return nil, fmt.Errorf("storage.ServiceResolver: confirm data set %s: %w", target.DataSet.dataSetID.String(), err)
+			}
+		}
+		return selections, nil
 	},
 		retry.WithMaxRetries(3),
 		retry.WithInitialDelay(selectorRetryInitialDelay),
 		retry.WithMaxDelay(2*time.Second),
-		retry.WithRetryIf(txutil.IsRetryableRPCError),
+		retry.WithRetryIf(func(err error) bool {
+			if check, ok := errors.AsType[*targetCheckError](err); ok {
+				return check.retryable
+			}
+			return txutil.IsRetryableRPCError(err)
+		}),
 	)
 }
 
+// Discovery can span blocks. Confirm the selected record and metadata together.
+func (r *ServiceResolver) confirmSelection(ctx context.Context, target resolvedUploadContext) error {
+	ref := target.DataSet
+	_, metadata, err := ref.readUploadSnapshot(ctx, r.warmStorage, r.payer)
+	if err != nil {
+		return &targetCheckError{
+			providerID: ref.ProviderID(),
+			cause:      err,
+			retryable:  !isTargetCheckError(err) && txutil.IsRetryableRPCError(err),
+		}
+	}
+	if !metadataMatches(metadata, target.DataSetMetadata) {
+		return ref.conflict(fmt.Errorf("%w: data set metadata changed during selection", ErrInvalidArgument))
+	}
+	return nil
+}
+
 func (r *ServiceResolver) buildProviderContext(op string, provider Provider, opts ContextFactoryOptions) (*ProviderContext, error) {
+	providerCtx, err := r.providerContextFromFactory(op, provider, opts)
+	if err != nil {
+		return nil, err
+	}
+	inheritCDN := providerCtx.core.cdnInherited && !opts.WithCDN
+	return providerCtx.withBindingOptions(op, opts.ReadMode, opts.DataSetMetadata, inheritCDN)
+}
+
+func (r *ServiceResolver) providerContextFromFactory(op string, provider Provider, opts ContextFactoryOptions) (*ProviderContext, error) {
 	providerCtx, err := r.newContext(provider, ContextFactoryOptions{
 		LegacyPieceStorageIDLimit: r.legacyPieceStorageIDLimit,
 		DataSetMetadata:           cloneStringMap(opts.DataSetMetadata),
+		ReadMode:                  opts.ReadMode,
 		WithCDN:                   opts.WithCDN,
 	})
 	if err != nil {
@@ -470,23 +533,28 @@ func (r *ServiceResolver) buildProviderContext(op string, provider Provider, opt
 	return providerCtx, nil
 }
 
-func (r *ServiceResolver) buildStorageContexts(op string, selections []resolvedUploadContext, withCDN bool) ([]StorageContext, error) {
+func (r *ServiceResolver) buildStorageContexts(op string, selections []resolvedUploadContext, opts SelectUploadContextsOptions) ([]StorageContext, error) {
 	contexts := make([]StorageContext, 0, len(selections))
 	for _, selection := range selections {
-		providerCtx, err := r.buildProviderContext(op, selection.Provider, ContextFactoryOptions{
-			DataSetMetadata: selection.DataSetMetadata,
-			WithCDN:         withCDN,
-		})
-		if err != nil {
-			return nil, err
+		providerCtx := selection.checkedContext
+		if providerCtx == nil {
+			var err error
+			providerCtx, err = r.buildProviderContext(op, selection.Provider, ContextFactoryOptions{
+				DataSetMetadata: selection.DataSetMetadata,
+				ReadMode:        opts.ReadMode,
+				WithCDN:         resolveBoolDefault(opts.WithCDN, false),
+			})
+			if err != nil {
+				return nil, err
+			}
 		}
 		if selection.DataSet == nil {
 			contexts = append(contexts, providerCtx)
 			continue
 		}
-		dataSetCtx, err := providerCtx.ForDataSet(*selection.DataSet)
+		dataSetCtx, err := providerCtx.bindSnapshot(*selection.DataSet, selection.DataSetMetadata, dataSetBinding{payer: r.payer})
 		if err != nil {
-			return nil, fmt.Errorf("%s: bind data set: %w", op, err)
+			return nil, fmt.Errorf("%s: bind data set: %w", op, selection.DataSet.conflict(err))
 		}
 		contexts = append(contexts, dataSetCtx)
 	}
@@ -498,7 +566,7 @@ func (r *ServiceResolver) autoSelect(ctx context.Context, opts SelectUploadConte
 	if count <= 0 {
 		return nil, fmt.Errorf("storage.ServiceResolver.SelectUploadContexts: %w: Copies must be greater than zero", ErrInvalidArgument)
 	}
-	requestedMetadata, err := normalizedDataSetMetadata(opts.DataSetMetadata, resolveBoolDefault(opts.WithCDN, false))
+	requestedMetadata, mode, err := normalizedDataSetMetadata(opts.DataSetMetadata, resolveBoolDefault(opts.WithCDN, false), opts.ReadMode)
 	if err != nil {
 		return nil, err
 	}
@@ -566,9 +634,9 @@ func (r *ServiceResolver) autoSelect(ctx context.Context, opts SelectUploadConte
 		selectableProviders := selectableProviderSet(providers, approvedSet)
 		providersWithDetails = detailedCandidateProviders(detailedDataSets, selectableProviders)
 	}
-	withDataSet := make([]autoSelectCandidate, 0, min(count, len(providers)))
-	withLegacyDataSet := make([]autoSelectCandidate, 0, min(count, len(providers)))
-	withoutDataSet := make([]autoSelectCandidate, 0, min(count, len(providers)))
+	withDataSet := make([]*autoSelectCandidate, 0, min(count, len(providers)))
+	withLegacyDataSet := make([]*autoSelectCandidate, 0, min(count, len(providers)))
+	withoutDataSet := make([]*autoSelectCandidate, 0, min(count, len(providers)))
 	seenProviderIDs := make(map[string]struct{}, min(count, len(providers)))
 	for i := range providers {
 		provider := &providers[i]
@@ -591,12 +659,14 @@ func (r *ServiceResolver) autoSelect(ctx context.Context, opts SelectUploadConte
 				return nil, err
 			}
 		}
-		candidate := autoSelectCandidate{
-			provider:        provider,
-			dataSetID:       dataSetID,
-			clientDataSetID: clientDataSetID,
-			metadata:        metadata,
+		if dataSetID == nil {
+			metadata = requestedMetadata
 		}
+		selection, err := buildResolvedUploadContext(*provider, dataSetID, clientDataSetID, metadata)
+		if err != nil {
+			return nil, fmt.Errorf("storage.ServiceResolver.ResolveUploadContexts: provider %s: %w", provider.Info.ID, err)
+		}
+		candidate := &autoSelectCandidate{resolvedUploadContext: selection}
 		if dataSetID != nil {
 			if isLegacyDataSet(*dataSetID, r.legacyPieceStorageIDLimit) {
 				withLegacyDataSet = append(withLegacyDataSet, candidate)
@@ -604,23 +674,21 @@ func (r *ServiceResolver) autoSelect(ctx context.Context, opts SelectUploadConte
 				withDataSet = append(withDataSet, candidate)
 			}
 		} else {
-			candidate.metadata = requestedMetadata
 			withoutDataSet = append(withoutDataSet, candidate)
 		}
 	}
 	candidates := slices.Concat(withDataSet, withLegacyDataSet, withoutDataSet)
 	if !requireEndorsedPrimary {
-		return r.selectHealthyCandidates(ctx, candidates, count, ErrNoHealthyProviders, nil)
+		return r.selectHealthyCandidates(ctx, candidates, count, ErrNoHealthyProviders, mode)
 	}
-	probes := newProviderProbeCache(r.providerPing)
 
-	primaryCandidates := make([]autoSelectCandidate, 0, len(candidates))
+	primaryCandidates := make([]*autoSelectCandidate, 0, len(candidates))
 	for _, candidate := range candidates {
-		if _, ok := endorsedSet[idconv.Key(candidate.provider.Info.ID)]; ok {
+		if _, ok := endorsedSet[idconv.Key(candidate.Provider.ID)]; ok {
 			primaryCandidates = append(primaryCandidates, candidate)
 		}
 	}
-	primary, err := r.selectHealthyCandidates(ctx, primaryCandidates, 1, ErrNoEndorsedProvider, probes)
+	primary, err := r.selectHealthyCandidates(ctx, primaryCandidates, 1, ErrNoEndorsedProvider, mode)
 	if err != nil {
 		return nil, err
 	}
@@ -629,18 +697,18 @@ func (r *ServiceResolver) autoSelect(ctx context.Context, opts SelectUploadConte
 	}
 
 	primaryKey := idconv.Key(primary[0].Provider.ID)
-	secondaryCandidates := make([]autoSelectCandidate, 0, len(candidates)-1)
+	secondaryCandidates := make([]*autoSelectCandidate, 0, len(candidates)-1)
 	for _, candidate := range candidates {
-		if idconv.Key(candidate.provider.Info.ID) != primaryKey {
+		if idconv.Key(candidate.Provider.ID) != primaryKey {
 			secondaryCandidates = append(secondaryCandidates, candidate)
 		}
 	}
 	if len(secondaryCandidates) == 0 {
 		return primary, nil
 	}
-	secondaries, err := r.selectHealthyCandidates(ctx, secondaryCandidates, count-1, ErrNoHealthyProviders, probes)
+	secondaries, err := r.selectHealthyCandidates(ctx, secondaryCandidates, count-1, ErrNoHealthyProviders, mode)
 	if err != nil {
-		if errors.Is(err, ErrNoHealthyProviders) {
+		if !isTargetCheckError(err) && errors.Is(err, ErrNoHealthyProviders) {
 			return primary, nil
 		}
 		return nil, err
@@ -650,10 +718,10 @@ func (r *ServiceResolver) autoSelect(ctx context.Context, opts SelectUploadConte
 
 func (r *ServiceResolver) selectHealthyCandidates(
 	ctx context.Context,
-	candidates []autoSelectCandidate,
+	candidates []*autoSelectCandidate,
 	count int,
 	noHealthyError error,
-	probes *providerProbeCache,
+	mode ReadMode,
 ) ([]resolvedUploadContext, error) {
 	if len(candidates) == 0 {
 		if errors.Is(noHealthyError, ErrNoEndorsedProvider) {
@@ -682,16 +750,22 @@ func (r *ServiceResolver) selectHealthyCandidates(
 			index := nextIndex
 			nextIndex++
 			inFlight++
-			pingCtx, cancel := context.WithTimeout(probeCtx, providerPingTimeout)
+			candidateCtx, cancel := context.WithCancel(probeCtx)
 			probeCancels[index] = cancel
-			go func() {
-				provider := candidates[index].provider
-				var err error
-				if probes == nil {
-					err = r.providerPing(pingCtx, provider.Offering.ServiceURL)
-				} else {
-					err = probes.probe(pingCtx, idconv.Key(provider.Info.ID), provider.Offering.ServiceURL)
+			candidate := candidates[index]
+			if mode == ReadRestricted && candidate.checkedContext == nil && !candidate.probed {
+				// Keep factory calls serial and retain the client that passed /version.
+				candidate.checkedContext, candidate.probeErr = r.buildProviderContext("storage.ServiceResolver", candidate.Provider, ContextFactoryOptions{
+					DataSetMetadata: candidate.DataSetMetadata,
+					ReadMode:        mode,
+				})
+				candidate.probed = candidate.probeErr != nil
+				if r.uploading && candidate.probeErr == nil {
+					candidate.checkedContext = &ProviderContext{core: candidate.checkedContext.core.forUpload()}
 				}
+			}
+			go func() {
+				err := candidate.probe(candidateCtx, r)
 				cancel()
 				results <- providerProbeResult{index: index, err: err}
 			}()
@@ -719,17 +793,19 @@ func (r *ServiceResolver) selectHealthyCandidates(
 					states[result.index] = providerProbeHealthy
 				} else {
 					states[result.index] = providerProbeUnhealthy
+					if isTargetCheckError(result.err) {
+						states[result.index] = providerProbeSelectionError
+					}
 					probeErrors[result.index] = fmt.Errorf(
 						"provider %s (%s): %w",
-						candidates[result.index].provider.Info.ID.String(),
-						redact.URLString(candidates[result.index].provider.Offering.ServiceURL),
+						candidates[result.index].Provider.ID.String(),
+						redact.URLString(candidates[result.index].Provider.ServiceURL),
 						result.err,
 					)
 				}
 				frontier, ready := providerSelectionProgress(states, count)
 				if frontier >= 0 && frontier+1 < probeLimit {
-					// Later candidates cannot enter the stable ranking once this
-					// prefix already contains the requested healthy copies.
+					// This prefix either supplies enough targets or determines the error.
 					probeLimit = frontier + 1
 					cancelProbesFrom(probeLimit)
 				}
@@ -751,22 +827,14 @@ func (r *ServiceResolver) selectHealthyCandidates(
 	for i, state := range states {
 		switch state {
 		case providerProbeHealthy:
-			candidate := candidates[i]
-			selection, err := buildResolvedUploadContext(
-				*candidate.provider,
-				candidate.dataSetID,
-				candidate.clientDataSetID,
-				candidate.metadata,
-			)
-			if err != nil {
-				return nil, fmt.Errorf("storage.ServiceResolver.ResolveUploadContexts: provider %s: %w", candidate.provider.Info.ID.String(), err)
-			}
-			selected = append(selected, selection)
+			selected = append(selected, candidates[i].resolvedUploadContext)
 			if len(selected) == count {
 				return selected, nil
 			}
+		case providerProbeSelectionError:
+			return nil, probeErrors[i]
 		case providerProbeUnhealthy:
-			failedProviderIDs = append(failedProviderIDs, candidates[i].provider.Info.ID)
+			failedProviderIDs = append(failedProviderIDs, candidates[i].Provider.ID)
 		}
 	}
 
@@ -791,15 +859,18 @@ func (r *ServiceResolver) selectHealthyCandidates(
 
 func providerSelectionProgress(states []providerProbeState, count int) (frontier int, ready bool) {
 	healthy := 0
-	pending := false
+	pending := 0
 	for i, state := range states {
+		if state == providerProbeSelectionError {
+			return i, healthy+pending < count
+		}
 		if state == providerProbePending {
-			pending = true
+			pending++
 		}
 		if state == providerProbeHealthy {
 			healthy++
 			if healthy == count {
-				return i, !pending
+				return i, pending == 0
 			}
 		}
 	}

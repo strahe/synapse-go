@@ -1953,7 +1953,8 @@ func chainCheckUploadTarget(t *testing.T, data []byte, reader *fakeFWSSDataSetRe
 		},
 	}
 	ref := testDataSetRef(types.NewBigInt(42), types.NewBigInt(7))
-	reader.info = &warmstorage.DataSetInfo{DataSetID: ref.DataSetID(), StorageTermsID: new(common.Hash)}
+	reader.info = activePrepareDataSetInfo(ref.DataSetID())
+	reader.info.ClientDataSetID = ref.ClientDataSetID()
 	opts := []ContextOption{WithFWSSDataSetReader(reader)}
 	if batcher != nil {
 		opts = append(opts, WithUploadBatcher(batcher))
@@ -2784,7 +2785,7 @@ func TestUploadBatcherReplacesTerminatedSharedDataSet(t *testing.T) {
 	var terminated atomic.Bool
 	commits.submitHook = func(commit sharedBatchCommit) error {
 		if !commit.create && terminated.CompareAndSwap(false, true) {
-			return fmt.Errorf("validate data set: %w", &DataSetPDPPaymentTerminatedError{DataSetID: types.NewBigInt(101), PDPEndEpoch: 10})
+			return fmt.Errorf("validate data set: %w", commits.lastDataSet().checkWriteTerms(10, true))
 		}
 		return nil
 	}
@@ -2866,7 +2867,7 @@ func TestServiceUploadToContextsSharesUnboundSecondaryCreate(t *testing.T) {
 	primary, secondary := sharedServiceTestTargets(t, identity, uploads)
 	pullIDs := make(chan types.BigInt, uploads)
 	secondary.pullFn = func(_ context.Context, req PullRequest) (*PullResult, error) {
-		clientDataSetID, err := decodeCreateAndAddIdentity("test", req.ExtraData, identity.Payer, secondary.CDNEnabled())
+		clientDataSetID, err := decodeCreateAndAddIdentity("test", req.ExtraData, identity.Payer, secondary.CDNEnabled(), ReadPublic)
 		if err != nil {
 			t.Errorf("pull extraData is not create-and-add: %v", err)
 			return nil, err
@@ -2907,7 +2908,7 @@ func TestServiceUploadToContextsPullWaitsForSubmittedSecondaryCreate(t *testing.
 	primary, secondary := sharedServiceTestTargets(t, identity, 2)
 	pullCreates := make(chan bool, 2)
 	secondary.pullFn = func(_ context.Context, req PullRequest) (*PullResult, error) {
-		_, err := decodeCreateAndAddIdentity("test", req.ExtraData, identity.Payer, secondary.CDNEnabled())
+		_, err := decodeCreateAndAddIdentity("test", req.ExtraData, identity.Payer, secondary.CDNEnabled(), ReadPublic)
 		pullCreates <- err == nil
 		return &PullResult{Status: PullStatusComplete}, nil
 	}
@@ -3001,13 +3002,15 @@ func TestProviderContextUploadReusesBatcherDataSet(t *testing.T) {
 		},
 	}
 	reader := &fakeFWSSDataSetReader{
-		info: &warmstorage.DataSetInfo{DataSetID: types.NewBigInt(55), StorageTermsID: new(common.Hash)},
 		findFn: func(_ context.Context, payer common.Address, clientID types.BigInt) (*warmstorage.DataSetInfo, error) {
 			return &warmstorage.DataSetInfo{
 				DataSetID: types.NewBigInt(55), ProviderID: testProvider().ID, Payer: payer,
 				ClientDataSetID: clientID, StorageTermsID: new(common.Hash),
 			}, nil
 		},
+	}
+	reader.infoFn = func(ctx context.Context, id types.BigInt) (*warmstorage.DataSetInfo, error) {
+		return reader.findFn(ctx, testPayer(), reader.gotClientDataSetID)
 	}
 	target := mustWritableProviderContext(t, client, WithUploadBatcher(batcher), WithFWSSDataSetReader(reader))
 	var results []*UploadResult
@@ -3052,6 +3055,7 @@ type sharedBatchCommits struct {
 // recordSharedBatchCommits creates data sets 101, 102, ... and adds to the latest.
 func recordSharedBatchCommits(target *fakeUploadContext) *sharedBatchCommits {
 	rec := &sharedBatchCommits{providerID: target.id}
+	target.sharedDataSet = rec.lastDataSet
 	target.commitRequestFn = func(_ context.Context, req commitRequest) (*CommitSubmission, error) {
 		commit := sharedBatchCommit{create: req.clientDataSetID != nil, pieces: len(req.Pieces)}
 		if commit.create {
@@ -3596,8 +3600,12 @@ func TestSharedUploadChecksResolvedTarget(t *testing.T) {
 				t.Fatalf("unknown terms: %v", err)
 			}
 			reader.findErr = warmstorage.ErrNotFound
-			if err := b.checkSharedUpload(t.Context(), target); err != nil {
-				t.Fatalf("no visible target: %v", err)
+			var wantErr error
+			if !failed {
+				wantErr = ErrUploadTargetPending
+			}
+			if err := b.checkSharedUpload(t.Context(), target); !errors.Is(err, wantErr) {
+				t.Fatalf("no visible target: %v, want %v", err, wantErr)
 			}
 			if state.refVisible || state.needsLookup != failed || (!failed && !state.ref.Equal(ref)) || (failed && state.ref != nil) {
 				t.Fatal("pre-transfer checks modified the batcher's recovery state")
@@ -3646,7 +3654,7 @@ func TestBatchPullValidatesRecoveredTargetBeforeSigning(t *testing.T) {
 			}
 			ref, bound := pull.DataSetRef()
 			if tc.ended {
-				id, err := decodeCreateAndAddIdentity("test", auth, testPayer(), false)
+				id, err := decodeCreateAndAddIdentity("test", auth, testPayer(), false, ReadPublic)
 				if err != nil || bound || id.Equal(info.ClientDataSetID) {
 					t.Fatalf("expected replacement authorization: id=%v bound=%t err=%v", id, bound, err)
 				}

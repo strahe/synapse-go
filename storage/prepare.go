@@ -11,6 +11,7 @@ import (
 	"github.com/strahe/synapse-go/internal/txutil"
 	"github.com/strahe/synapse-go/payments"
 	"github.com/strahe/synapse-go/types"
+	"github.com/strahe/synapse-go/warmstorage"
 )
 
 // PrepareOptions configures Service.Prepare. Costs and context-based cost
@@ -21,7 +22,7 @@ type PrepareOptions struct {
 	// chain.MaxUploadSize. Required when Costs is nil; must be empty otherwise.
 	PieceSizes []uint64
 	// Contexts is the exact set of upload targets used for cost calculation.
-	// It is required when Costs is nil.
+	// It is required when Costs is nil. All targets must share one read mode.
 	Contexts []StorageContext
 	// Costs short-circuits cost calculation. When set, no other
 	// PrepareOptions fields are accepted. Funding that includes FWSS
@@ -68,7 +69,9 @@ type PrepareResult struct {
 // of PieceSizes across the supplied contexts. A missing or mismatched payer,
 // chain ID or [Options.RecordKeeper] returns [ErrInvalidArgument]. Pricing an
 // existing data set without [Options.DataSetCostReader] or [Options.PaymentToken]
-// returns [ErrUninitialized]. Supplying [PrepareOptions.Costs] skips these checks.
+// returns [ErrUninitialized]. Unconfirmed bindings also require a
+// [DataSetSnapshotReader] on the context. Supplying [PrepareOptions.Costs]
+// skips these checks.
 //
 // An unbound context uses the service batcher's shared target when available.
 // A terminated shared target is priced as a new data set. An explicitly bound
@@ -247,16 +250,22 @@ func (s *Service) prepareCosts(ctx context.Context, opts *PrepareOptions) (*cost
 }
 
 func (s *Service) prepareRefs(ctx context.Context, opts *PrepareOptions, snapshots []batchTargetSnapshot) ([]ContextCostRef, error) {
+	const op = "prepare upload"
 	refs := make([]ContextCostRef, len(opts.Contexts))
+	targets := slices.Clone(opts.Contexts)
 	var existing []dataSetCostTarget
-	for i, target := range opts.Contexts {
-		refs[i] = ContextCostRef{Provider: target.GetProviderInfo(), WithCDN: target.CDNEnabled()}
+	for i, target := range targets {
+		refs[i].Provider = target.GetProviderInfo()
 		dataSet, bound := target.DataSetRef()
 		if !bound {
 			if snapshots == nil {
 				continue
 			}
-			ref, err := snapshots[i].resolve(ctx, target.(uploadBatchUnboundTarget))
+			parent := target.(uploadBatchUnboundTarget)
+			ref, err := snapshots[i].resolve(ctx, parent)
+			if ref != nil && terminatedSharedDataSet(*ref, err) {
+				continue
+			}
 			if err != nil {
 				return nil, fmt.Errorf("contexts[%d]: %w", i, err)
 			}
@@ -266,13 +275,101 @@ func (s *Service) prepareRefs(ctx context.Context, opts *PrepareOptions, snapsho
 				}
 				continue
 			}
+			targets[i], err = parent.forDataSet(*ref)
+			if err != nil {
+				return nil, fmt.Errorf("contexts[%d]: %w", i, err)
+			}
 			dataSet = *ref
 		}
 		refs[i].DataSetID = new(dataSet.DataSetID())
 		existing = append(existing, dataSetCostTarget{index: i, clientID: new(dataSet.ClientDataSetID()), shared: !bound})
 	}
-	if err := s.readDataSetCostState(ctx, "prepare upload", s.payerAddr, refs, existing); err != nil {
+
+	var block uint64
+	if len(existing) > 0 {
+		var err error
+		block, err = s.dataSetCostBlock(ctx, op)
+		if err != nil {
+			return nil, err
+		}
+	}
+	active := existing[:0]
+	for _, cost := range existing {
+		i := cost.index
+		if bound, ok := targets[i].(*DataSetContext); ok {
+			resolved, err := s.prepareBinding(ctx, bound, &cost, block)
+			if err != nil {
+				return nil, fmt.Errorf("contexts[%d]: %w", i, err)
+			}
+			if resolved == nil {
+				targets[i] = opts.Contexts[i]
+				refs[i].DataSetID = nil
+				continue
+			}
+			targets[i] = resolved
+		}
+		active = append(active, cost)
+	}
+	if _, err := resolveTargetModes(ctx, op, targets, ""); err != nil {
+		return nil, err
+	}
+	for i, target := range targets {
+		refs[i].WithCDN = target.CDNEnabled()
+	}
+	if err := s.readDataSetCostStateAt(ctx, op, s.payerAddr, refs, active, block); err != nil {
 		return nil, err
 	}
 	return refs, nil
+}
+
+type costSnapshotAt struct {
+	reader dataSetCostSnapshotReader
+	block  uint64
+}
+
+func (r costSnapshotAt) GetDataSetWithMetadata(ctx context.Context, id types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
+	return r.reader.GetDataSetWithMetadataAt(ctx, id, r.block)
+}
+
+// A nil binding prices a verified, terminated shared data set as a new target.
+func (s *Service) prepareBinding(ctx context.Context, bound *DataSetContext, cost *dataSetCostTarget, block uint64) (*DataSetContext, error) {
+	ref := bound.ref
+	if bound.core.binding != nil {
+		return bound, bound.core.checkBoundWrite(ref)
+	}
+	read := func(reader any) (*warmstorage.DataSetInfo, map[string]string, error) {
+		info, md, err := ref.readUploadSnapshot(ctx, reader, s.payerAddr)
+		if cost.shared && terminatedSharedDataSet(ref, err) {
+			return nil, nil, nil
+		}
+		return info, md, err
+	}
+
+	var info *warmstorage.DataSetInfo
+	var md map[string]string
+	var err error
+	reader := bound.dataSetReader()
+	pinned, ok := s.dataSetCostReader.(dataSetCostSnapshotReader)
+	_, supportsSnapshot := reader.(DataSetSnapshotReader)
+	if !ok || !supportsSnapshot || !sameDataSetReader(reader, s.dsReader) {
+		info, md, err = read(reader)
+		if err != nil || info == nil {
+			return nil, err
+		}
+	}
+	if ok {
+		local := md
+		info, md, err = read(costSnapshotAt{reader: pinned, block: block})
+		if err != nil || info == nil {
+			return nil, err
+		}
+		if local != nil && !metadataMatches(local, md) {
+			return nil, fmt.Errorf("%w: context and pricing data set metadata differ", ErrDataSetCorrelationConflict)
+		}
+		cost.record = info
+	}
+	if cost.shared && !metadataMatches(bound.DataSetMetadata(), md) {
+		return nil, fmt.Errorf("%w: shared data set metadata does not match the upload target", ErrDataSetCorrelationConflict)
+	}
+	return (&ProviderContext{core: bound.core}).bindSnapshot(ref, md, dataSetBinding{payer: info.Payer})
 }

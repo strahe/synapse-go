@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"net/url"
-	"path"
 	"time"
 
 	"github.com/ipfs/go-cid"
@@ -38,7 +36,7 @@ type PieceStatus struct {
 	DataSetEstimatedProofDeadline time.Time
 
 	// RetrievalURL is the HTTPS URL at which the piece can be retrieved
-	// from the provider. Empty when provider info is not available.
+	// from the provider. Empty when the retrieval mode is unavailable.
 	RetrievalURL string
 
 	// InEstimatedChallengeWindow reports whether the head epoch lies in the
@@ -95,7 +93,6 @@ func (c *DataSetContext) PieceStatus(ctx context.Context, pieceCID cid.Cid) (*Pi
 		nextChallengeEpoch *big.Int
 		currentEpoch       uint64
 		pdpConfig          *warmstorage.PDPConfig
-		providerInfo       Provider
 	)
 
 	g, gctx := errgroup.WithContext(ctx)
@@ -135,10 +132,6 @@ func (c *DataSetContext) PieceStatus(ctx context.Context, pieceCID cid.Cid) (*Pi
 		pdpConfig = cfg
 		return nil
 	})
-	g.Go(func() error {
-		providerInfo = c.core.providerInfo()
-		return nil
-	})
 	if err := g.Wait(); err != nil {
 		return nil, fmt.Errorf("storage.DataSetContext.PieceStatus: %w", err)
 	}
@@ -152,8 +145,12 @@ func (c *DataSetContext) PieceStatus(ctx context.Context, pieceCID cid.Cid) (*Pi
 	}
 	out.Exists = true
 	out.PieceID = pieceIDs[0]
-	if providerInfo.ServiceURL != "" {
-		out.RetrievalURL = pieceRetrievalURL(providerInfo.ServiceURL, pieceCID)
+	if _, ok := c.core.dataSetReader.(DataSetSnapshotReader); c.core.binding != nil || ok {
+		target, err := c.resolveReadMode(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("storage.DataSetContext.PieceStatus: %w", err)
+		}
+		out.RetrievalURL = target.PieceURL(pieceCID)
 	}
 
 	if nextChallengeEpoch == nil || nextChallengeEpoch.Sign() <= 0 {
@@ -182,13 +179,4 @@ func (c *DataSetContext) PieceStatus(ctx context.Context, pieceCID cid.Cid) (*Pi
 	out.InEstimatedChallengeWindow = cur.Cmp(nextChallengeEpoch) >= 0 && cur.Cmp(deadline) < 0
 	out.EstimatedProofDeadlinePassed = cur.Cmp(deadline) >= 0
 	return out, nil
-}
-
-func pieceRetrievalURL(serviceURL string, pieceCID cid.Cid) string {
-	base, err := url.Parse(serviceURL)
-	if err != nil {
-		return serviceURL
-	}
-	base.Path = path.Join(base.Path, "piece", pieceCID.String())
-	return base.String()
 }

@@ -161,6 +161,12 @@ func (c *Client) resolve(ref string) (*url.URL, error) {
 	return c.baseURL.ResolveReference(r), nil
 }
 
+func withoutRedirects(client *http.Client) *http.Client {
+	clone := *client
+	clone.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &clone
+}
+
 // do executes the HTTP request, checks for protocol-level success, and
 // returns the response body for the caller to decode. Non-2xx responses
 // are returned as *HTTPError. The body is always drained and closed.
@@ -177,8 +183,7 @@ func (c *Client) doWithClient(client *http.Client, req *http.Request, expectStat
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		err = redact.URLError(err)
-		return nil, nil, fmt.Errorf("pdp: %s %s: %w", req.Method, req.URL.Path, err)
+		return nil, nil, fmt.Errorf("pdp: %s %s: %w", req.Method, req.URL.Path, requestError(req, err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -188,7 +193,7 @@ func (c *Client) doWithClient(client *http.Client, req *http.Request, expectStat
 	limited := io.LimitReader(resp.Body, MaxControlResponseBytes+1)
 	body, readErr := io.ReadAll(limited)
 	if readErr != nil {
-		return resp, nil, fmt.Errorf("pdp: read body: %w", readErr)
+		return resp, nil, fmt.Errorf("pdp: read body: %w", requestError(req, readErr))
 	}
 	if int64(len(body)) > MaxControlResponseBytes {
 		return resp, nil, fmt.Errorf("pdp: %s %s: response body exceeds %d bytes (MaxControlResponseBytes)", req.Method, req.URL.Path, MaxControlResponseBytes)

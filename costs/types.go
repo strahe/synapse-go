@@ -150,13 +150,15 @@ type UploadCosts struct {
 	Account AccountSnapshot
 }
 
-// UploadCostOptions customises the GetUploadCosts calculation.
+// UploadCostOptions configures [Service.GetUploadCosts] and [Service.CalculateMultiContextCosts].
 type UploadCostOptions struct {
 	// ExtraRunwayEpochs is extra epoch runway on top of lockup. Defaults to 0.
 	// Negative values return ErrInvalidArgument.
 	ExtraRunwayEpochs int64
 	// BufferEpochs is the deposit buffer for execution latency.
-	// Nil uses DefaultBufferEpochs (5); a pointer to zero disables the buffer.
+	// Nil uses [DefaultBufferEpochs] for one target and
+	// [DefaultMultiContextBufferEpochs] for multiple targets.
+	// A pointer to zero disables the buffer.
 	// Negative values return ErrInvalidArgument.
 	BufferEpochs *int64
 	// EnableCDN adds CDN and cache-miss lockup for a new dataset.

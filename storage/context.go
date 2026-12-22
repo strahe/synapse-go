@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -9,22 +8,20 @@ import (
 	"io"
 	"log/slog"
 	"maps"
-	"math"
 	"math/big"
 	"net/url"
-	"os"
-	"path"
 	"sort"
-	"strings"
 	"time"
 
-	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ipfs/go-cid"
 
 	"github.com/strahe/synapse-go/chain"
+	"github.com/strahe/synapse-go/internal/fwssauth"
 	"github.com/strahe/synapse-go/internal/ifaceutil"
 	ityped "github.com/strahe/synapse-go/internal/typeddata"
+	"github.com/strahe/synapse-go/internal/uploadcheck"
+	"github.com/strahe/synapse-go/internal/uploadsize"
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/piece"
 	"github.com/strahe/synapse-go/signer"
@@ -32,24 +29,13 @@ import (
 )
 
 var (
-	createDataSetWithTermsArgs = mustABIArguments("address", "uint256", "string[]", "string[]", "bytes", "bytes32")
-	createDataSetArgs          = mustABIArguments("address", "uint256", "string[]", "string[]", "bytes")
+	mustABIArguments           = fwssauth.MustArguments
+	createDataSetWithTermsArgs = fwssauth.CreateDataSetWithTerms
+	createDataSetArgs          = fwssauth.CreateDataSet
 	addPiecesArgs              = mustABIArguments("uint256", "string[][]", "string[][]", "bytes")
-	createAndAddArgs           = mustABIArguments("bytes", "bytes")
+	createAndAddArgs           = fwssauth.CreateAndAdd
 	bytesArgs                  = mustABIArguments("bytes")
 )
-
-func mustABIArguments(typeNames ...string) abi.Arguments {
-	args := make(abi.Arguments, len(typeNames))
-	for i, typeName := range typeNames {
-		t, err := abi.NewType(typeName, "", nil)
-		if err != nil {
-			panic("storage: failed to parse " + typeName + " ABI type: " + err.Error()) //nolint:forbidigo // init-time ABI parse: error implies a build/codegen bug, not a runtime condition
-		}
-		args[i] = abi.Argument{Type: t}
-	}
-	return args
-}
 
 var (
 	randReader                   io.Reader = rand.Reader
@@ -67,11 +53,15 @@ const (
 
 // pdpProviderClient is the provider HTTP API surface required by storage contexts.
 type pdpProviderClient interface {
+	CheckRestrictedSupport(context.Context) error
 	UploadPieceStreaming(context.Context, io.Reader, pdp.UploadPieceStreamingOptions) (*pdp.UploadStreamingResult, error)
 	DownloadPiece(context.Context, cid.Cid) (io.ReadCloser, int64, error)
+	DownloadPieceWithAuthorization(context.Context, cid.Cid, AuthorizeFunc) (io.ReadCloser, int64, error)
 	WaitForPieceParked(context.Context, cid.Cid, time.Duration) error
 	PullPieces(context.Context, pdp.PullRequest) (*pdp.PullResult, error)
+	PullPiecesWithAuthorization(context.Context, pdp.PullRequest, AuthorizeFunc) (*pdp.PullResult, error)
 	WaitForPullComplete(context.Context, pdp.PullRequest, time.Duration, func(*pdp.PullResult)) (*pdp.PullResult, error)
+	WaitForPullCompleteWithAuthorization(context.Context, pdp.PullRequest, time.Duration, func(*pdp.PullResult), AuthorizeFunc) (*pdp.PullResult, error)
 	AddPieces(context.Context, types.BigInt, []pdp.AddPieceInput, []byte) (*pdp.AddPiecesResult, error)
 	GetAddPiecesStatus(context.Context, string) (*pdp.AddPiecesStatus, error)
 	WaitForPiecesAdded(context.Context, string, time.Duration) (*pdp.AddPiecesStatus, error)
@@ -126,11 +116,16 @@ type contextCore struct {
 	chainID                      types.ChainID
 	recordKeeper                 common.Address
 	withCDN                      bool
+	cdnInherited                 bool
 	cdnRetriever                 CDNRetriever
 	logger                       *slog.Logger
 	uploadBatcher                *UploadBatcher
 
 	dataSetMetadata map[string]string
+	readMode        ReadMode
+	readExplicit    bool
+	binding         *dataSetBinding
+	uploadCheck     *uploadcheck.Scope
 
 	// Optional read/write collaborators used by lifecycle methods that read
 	// PDP/FWSS state (GetScheduledRemovals, PieceStatus, DeletePiece by CID,
@@ -191,11 +186,14 @@ func newProviderContext(provider Provider, client pdpProviderClient, storageSign
 			opt(core)
 		}
 	}
-	metadata, err := normalizedDataSetMetadata(core.dataSetMetadata, core.withCDN)
+	_, present := core.dataSetMetadata[readMetadataKey]
+	core.readExplicit = core.readMode != "" || present
+	metadata, mode, err := normalizedDataSetMetadata(core.dataSetMetadata, core.withCDN, core.readMode)
 	if err != nil {
 		return nil, fmt.Errorf("storage.NewProviderContext: %w", err)
 	}
 	core.dataSetMetadata = metadata
+	core.readMode = mode
 	if !core.legacyPieceStorageIDLimitSet {
 		if network, err := chain.FromID(int64(core.chainID)); err == nil {
 			core.legacyPieceStorageIDLimit = network.LegacyPieceStorageIDLimit()
@@ -241,8 +239,8 @@ func newDataSetContext(provider Provider, client pdpProviderClient, storageSigne
 	return dataSetCtx, nil
 }
 
-// ForDataSet returns a new immutable context bound to ref. The receiver is not
-// modified and may continue to create independent data sets.
+// ForDataSet binds ref offline. Use [Service.NewDataSetContext] to open a
+// verified source for [DataSetContext.PieceURL]. The receiver remains unbound.
 func (c *ProviderContext) ForDataSet(ref DataSetRef) (*DataSetContext, error) {
 	if c == nil || c.core == nil {
 		return nil, fmt.Errorf("storage.ProviderContext.ForDataSet: %w: nil context", ErrInvalidArgument)
@@ -334,7 +332,8 @@ func WithFWSSTerminator(t FWSSTerminator) ContextOption {
 // to existing data sets. It also enables creation recovery and on-chain
 // confirmation of SDK-signed commits. Use a deadline when waiting for those
 // commits: provider status errors alone do not stop confirmation. The reader
-// must use the context's chain and record keeper.
+// must use the context's chain and record keeper. For manually bound targets it
+// must also implement [DataSetSnapshotReader] to resolve read access before writing.
 func WithFWSSDataSetReader(r FWSSDataSetReader) ContextOption {
 	return func(c *contextCore) { c.dataSetReader = normalizeOptional(r) }
 }
@@ -362,7 +361,11 @@ func (c *ProviderContext) Store(ctx context.Context, r io.Reader, opts *StoreOpt
 
 // Store streams data to the provider and waits for it to be parked.
 func (c *DataSetContext) Store(ctx context.Context, r io.Reader, opts *StoreOptions) (*StoreResult, error) {
-	return c.core.store(ctx, "storage.DataSetContext.Store", r, opts)
+	target, err := c.resolveTransfer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return target.core.store(ctx, "storage.DataSetContext.Store", r, opts)
 }
 
 // store streams data to the provider and waits for it to be parked.
@@ -376,13 +379,19 @@ func (c *contextCore) store(ctx context.Context, op string, r io.Reader, opts *S
 	if opts == nil {
 		opts = &StoreOptions{}
 	}
+	size, err := uploadsize.Remaining(r)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w: %w", op, ErrInvalidArgument, err)
+	}
 	if opts.PieceCID.Defined() {
-		if _, err := piece.ParseV2(opts.PieceCID); err != nil {
+		info, err := piece.ParseV2(opts.PieceCID)
+		if err != nil {
 			return nil, fmt.Errorf("%s: invalid PieceCID: %w", op, err)
 		}
+		size = int64(info.RawSize)
 	}
-	size := detectSize(r, opts.PieceCID)
-	res, err := c.client.UploadPieceStreaming(ctx, r, pdp.UploadPieceStreamingOptions{
+	res, err := c.client.UploadPieceStreaming(c.uploadCheck.Request(ctx), r, pdp.UploadPieceStreamingOptions{
+		ReadMode:   pdp.ReadMode(c.readMode),
 		Size:       size,
 		PieceCID:   opts.PieceCID,
 		OnProgress: opts.OnProgress,
@@ -400,46 +409,6 @@ func (c *contextCore) store(ctx context.Context, op string, r io.Reader, opts *S
 		return nil, fmt.Errorf("%s: wait for parked: %w", op, err)
 	}
 	return &StoreResult{PieceCID: res.PieceCID, Size: res.Size}, nil
-}
-
-// detectSize reports the payload size without consuming the reader when
-// possible. A return value of 0 means "unknown" — callers should fall
-// back to chunked transfer-encoding.
-//
-// Detection, in order of preference:
-//  1. pc is defined → decode RawSize from the PieceCIDv2 (most accurate).
-//  2. Reader type is a well-known in-memory buffer (bytes.Reader,
-//     bytes.Buffer, strings.Reader) → use Len().
-//  3. Reader is an *os.File referring to a regular file → Stat().Size()
-//     minus the current seek position (remaining bytes).
-//
-// This function is intentionally side-effect free except for the
-// *os.File case, which uses Seek(0, io.SeekCurrent) — a no-movement
-// seek that returns the current position without advancing it.
-func detectSize(r io.Reader, pc cid.Cid) int64 {
-	if pc.Defined() {
-		if info, err := piece.ParseV2(pc); err == nil && info.RawSize > 0 {
-			if info.RawSize <= math.MaxInt64 {
-				return int64(info.RawSize)
-			}
-		}
-	}
-	switch v := r.(type) {
-	case *bytes.Reader:
-		return int64(v.Len())
-	case *bytes.Buffer:
-		return int64(v.Len())
-	case *strings.Reader:
-		return int64(v.Len())
-	case *os.File:
-		if fi, err := v.Stat(); err == nil && fi.Mode().IsRegular() {
-			cur, err := v.Seek(0, io.SeekCurrent)
-			if err == nil && cur >= 0 && cur <= fi.Size() {
-				return fi.Size() - cur
-			}
-		}
-	}
-	return 0
 }
 
 // PresignForCommit signs a create-and-add payload for a new data set.
@@ -638,8 +607,9 @@ func (c *ProviderContext) pull(ctx context.Context, req PullRequest, failWhenQue
 // progress, because providers identify a pull by its ExtraData. A valid
 // failed status is returned without an error. See [pdp.Client.PullPieces]
 // for terminal responses missing requested pieces.
-// ExtraData must be a create-and-add authorization with default storage terms
-// and the context's CDN setting, such as one from [ProviderContext.PresignForCommit].
+// ExtraData must authorize a create-and-add with default storage terms and
+// the context's CDN setting and read mode. [ProviderContext.PresignForCommit]
+// produces such an authorization.
 // Pull and SubmitPull can use it without a local signer or payer. After every
 // piece completes, pass the same ExtraData to [ProviderContext.SubmitCreateAndAdd]
 // to create the data set.
@@ -661,7 +631,11 @@ func (c *DataSetContext) Pull(ctx context.Context, req PullRequest) (*PullResult
 }
 
 func (c *DataSetContext) pull(ctx context.Context, req PullRequest, failWhenQueueFull bool) (*PullResult, error) {
-	return c.core.pull(ctx, "storage.DataSetContext.Pull", &c.ref, req, failWhenQueueFull)
+	target, err := c.resolveTransfer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return target.core.pull(ctx, "storage.DataSetContext.Pull", &c.ref, req, failWhenQueueFull)
 }
 
 // SubmitPull makes one pull request for the bound data set and returns the
@@ -679,7 +653,11 @@ func (c *DataSetContext) SubmitPull(ctx context.Context, req PullRequest) (*Pull
 	if c == nil || c.core == nil {
 		return nil, fmt.Errorf("storage.DataSetContext.SubmitPull: %w: nil context", ErrInvalidArgument)
 	}
-	return c.core.submitPull(ctx, "storage.DataSetContext.SubmitPull", &c.ref, req)
+	target, err := c.resolveTransfer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return target.core.submitPull(ctx, "storage.DataSetContext.SubmitPull", &c.ref, req)
 }
 
 // pull waits for req to end. With failWhenQueueFull, a provider whose pull
@@ -689,19 +667,13 @@ func (c *contextCore) pull(ctx context.Context, op string, ref *DataSetRef, req 
 	if err != nil {
 		return nil, err
 	}
-	if failWhenQueueFull {
-		// WaitForPullComplete waits out a full queue. Providers check the queue
-		// only when they first accept a pull, so one request decides it.
-		if _, err := c.client.PullPieces(ctx, pdpReq); err != nil {
-			return nil, fmt.Errorf("%s: %w", op, err)
-		}
-	}
+	pdpReq.FailOnQueueFull = failWhenQueueFull
 	// A malformed status cannot be reported, so stop polling rather than
 	// waiting for the pull to end.
 	waitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var statusErr error
-	res, waitErr := c.client.WaitForPullComplete(waitCtx, pdpReq, 0, func(snapshot *pdp.PullResult) {
+	onStatus := func(snapshot *pdp.PullResult) {
 		if statusErr != nil {
 			return
 		}
@@ -712,11 +684,18 @@ func (c *contextCore) pull(ctx context.Context, op string, ref *DataSetRef, req 
 			return
 		}
 		reportPullProgress(req.OnProgress, out)
-	})
+	}
+	var res *pdp.PullResult
+	waitCtx = c.uploadCheck.Request(waitCtx)
+	if pdpReq.AuthorizationRequired {
+		res, err = c.client.WaitForPullCompleteWithAuthorization(waitCtx, pdpReq, 0, onStatus, req.PullAuthorization)
+	} else {
+		res, err = c.client.WaitForPullComplete(waitCtx, pdpReq, 0, onStatus)
+	}
 	if statusErr != nil {
 		return nil, fmt.Errorf("%s: %w", op, statusErr)
 	}
-	out, err := pullResultFromPDP(res, waitErr)
+	out, err := pullResultFromPDP(res, err)
 	if err != nil {
 		return out, fmt.Errorf("%s: %w", op, err)
 	}
@@ -731,7 +710,14 @@ func (c *contextCore) submitPull(ctx context.Context, op string, ref *DataSetRef
 	if err != nil {
 		return nil, err
 	}
-	out, err := pullResultFromPDP(c.client.PullPieces(ctx, pdpReq))
+	var res *pdp.PullResult
+	ctx = c.uploadCheck.Request(ctx)
+	if pdpReq.AuthorizationRequired {
+		res, err = c.client.PullPiecesWithAuthorization(ctx, pdpReq, req.PullAuthorization)
+	} else {
+		res, err = c.client.PullPieces(ctx, pdpReq)
+	}
+	out, err := pullResultFromPDP(res, err)
 	if err != nil {
 		return out, fmt.Errorf("%s: %w", op, err)
 	}
@@ -741,6 +727,9 @@ func (c *contextCore) submitPull(ctx context.Context, op string, ref *DataSetRef
 
 // buildPullRequest validates req and resolves its source URLs.
 func (c *contextCore) buildPullRequest(op string, ref *DataSetRef, req PullRequest) (pdp.PullRequest, error) {
+	if c.readMode == ReadPublic && req.PullAuthorization != nil {
+		return pdp.PullRequest{}, fmt.Errorf("%s: %w: authorized sources require a restricted destination", op, ErrAuthorization)
+	}
 	if len(req.Pieces) == 0 {
 		return pdp.PullRequest{}, fmt.Errorf("%s: %w: no pieces provided", op, ErrInvalidArgument)
 	}
@@ -766,13 +755,15 @@ func (c *contextCore) buildPullRequest(op string, ref *DataSetRef, req PullReque
 		return pdp.PullRequest{}, err
 	}
 	pdpReq := pdp.PullRequest{
-		ExtraData:    append([]byte(nil), req.ExtraData...),
-		RecordKeeper: c.recordKeeper,
+		ReadMode:              pdp.ReadMode(c.readMode),
+		AuthorizationRequired: req.PullAuthorization != nil,
+		ExtraData:             append([]byte(nil), req.ExtraData...),
+		RecordKeeper:          c.recordKeeper,
 	}
 	if ref != nil {
 		id := copyBigInt(ref.dataSetID)
 		pdpReq.DataSetID = &id
-	} else if _, err := decodeCreateAndAddAuthorization(op, pdpReq.ExtraData, c.withCDN); err != nil {
+	} else if _, err := decodeCreateAndAddAuthorization(op, pdpReq.ExtraData, c.withCDN, c.readMode); err != nil {
 		return pdp.PullRequest{}, err
 	}
 
@@ -870,9 +861,16 @@ func (c *contextCore) validateWritableDataSet(ctx context.Context, op string, re
 	if ref == nil {
 		return nil
 	}
-	if err := checkUploadDataSet(ctx, c.dataSetReader, ref.dataSetID); err != nil {
+	if err := c.checkBoundWrite(*ref); err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
+	if err := checkUploadDataSet(ctx, c.dataSetReader, c.expectedPayer(), *ref); err != nil {
+		return fmt.Errorf("%s: %w", op, err)
+	}
+	return c.validateDataSet(ctx, op, ref)
+}
+
+func (c *contextCore) validateDataSet(ctx context.Context, op string, ref *DataSetRef) error {
 	if c.dataSetValidator != nil {
 		if err := c.dataSetValidator.ValidateDataSet(ctx, ref.dataSetID); err != nil {
 			return fmt.Errorf("%s: validate data set %s: %w", op, ref.dataSetID.String(), err)
@@ -886,8 +884,13 @@ func (c *ProviderContext) PieceURL(pieceCID cid.Cid) string {
 	return c.core.pieceURLFor(pieceCID)
 }
 
-// PieceURL returns the HTTPS retrieval URL for the given piece CID on this provider.
+// PieceURL returns the provider retrieval URL without a chain lookup.
+// A manually bound context without a confirmed read policy returns an empty
+// string. Use [Service.NewDataSetContext] to resolve the policy on open.
 func (c *DataSetContext) PieceURL(pieceCID cid.Cid) string {
+	if c.core.binding == nil {
+		return ""
+	}
 	return c.core.pieceURLFor(pieceCID)
 }
 
@@ -1007,10 +1010,13 @@ func (c *DataSetContext) CDNEnabled() bool {
 func (c *contextCore) pieceURLFor(pieceCID cid.Cid) string {
 	base, err := url.Parse(c.provider.ServiceURL)
 	if err != nil {
-		return c.provider.ServiceURL
+		return ""
 	}
-	base.Path = path.Join(base.Path, "piece", pieceCID.String())
-	return base.String()
+	route := "public"
+	if c.readMode == ReadRestricted {
+		route = "download"
+	}
+	return base.JoinPath(route, pieceCID.String()).String()
 }
 
 // signHashFunc returns a closure that signs a 32-byte hash using c.signer.
@@ -1018,20 +1024,6 @@ func (c *contextCore) signHashFunc() func([]byte) ([]byte, error) {
 	return func(hash []byte) ([]byte, error) {
 		return c.signer.SignHash(hash)
 	}
-}
-
-func normalizedDataSetMetadata(metadata map[string]string, withCDN bool) (map[string]string, error) {
-	if _, exists := metadata[cdnMetadataKey]; exists && !withCDN {
-		return nil, fmt.Errorf("%w: withCDN metadata requires CDN to be enabled", ErrInvalidArgument)
-	}
-	out := cloneStringMap(metadata)
-	if withCDN {
-		if out == nil {
-			out = make(map[string]string, 1)
-		}
-		out[cdnMetadataKey] = ""
-	}
-	return out, nil
 }
 
 func pieceMetadataEntries(metadata map[string]string) ([]ityped.MetadataEntry, error) {

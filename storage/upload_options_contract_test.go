@@ -24,6 +24,7 @@ func TestUploadOptionsPublicSurface(t *testing.T) {
 		{name: "OnPiecesConfirmed", typ: reflect.TypeFor[func(types.BigInt, types.BigInt, []ConfirmedPiece)]()},
 	}
 	secondaryFields := []optionField{
+		{name: "PullAuthorization", typ: reflect.TypeFor[AuthorizeFunc]()},
 		{name: "OnCopyComplete", typ: reflect.TypeFor[func(types.BigInt, cid.Cid)]()},
 		{name: "OnCopyFailed", typ: reflect.TypeFor[func(types.BigInt, cid.Cid, error)]()},
 		{name: "OnPullProgress", typ: reflect.TypeFor[func(types.BigInt, cid.Cid, PullStatus)]()},
@@ -41,6 +42,7 @@ func TestUploadOptionsPublicSurface(t *testing.T) {
 				{name: "Copies", typ: reflect.TypeFor[int]()},
 				{name: "PieceMetadata", typ: reflect.TypeFor[map[string]string]()},
 				{name: "DataSetMetadata", typ: reflect.TypeFor[map[string]string]()},
+				{name: "ReadMode", typ: reflect.TypeFor[ReadMode]()},
 				{name: "ExcludeProviderIDs", typ: reflect.TypeFor[[]types.BigInt]()},
 				{name: "AllowUnendorsedPrimary", typ: reflect.TypeFor[bool]()},
 				{name: "WithCDN", typ: reflect.TypeFor[*bool]()},

@@ -66,6 +66,7 @@ func mustPieceStatusContext(t *testing.T, pdp *fakePDPReader, cfg PDPConfigReade
 		WithChainID(types.ChainID(314159)),
 		WithPDPVerifierReader(pdp),
 		WithPDPConfigReader(cfg),
+		WithFWSSDataSetReader(defaultTermsReader{ref: testDataSetRef(testID(42), testID(7))}),
 	}
 	options = append(options, opts...)
 	c, err := newDataSetContext(testProvider(), &fakePDPProviderClient{}, mustTestSigner(t), testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)), options...)
@@ -164,6 +165,20 @@ func TestContext_PieceStatus_NotFound(t *testing.T) {
 	}
 }
 
+func TestPieceStatusResolvesRestrictedRetrievalURL(t *testing.T) {
+	ref := testDataSetRef(testID(42), testID(7))
+	c := mustPieceStatusContext(t, &fakePDPReader{findIDs: []types.BigInt{testID(99)}}, nil,
+		WithFWSSDataSetReader(restrictedSnapshot{defaultTermsReader{ref: ref}}))
+	pc := mustPieceInfo(t).CIDv2
+	status, err := c.PieceStatus(t.Context(), pc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.RetrievalURL != testProvider().ServiceURL+"/download/"+pc.String() || c.PieceURL(pc) != "" {
+		t.Fatalf("status URL=%q offline URL=%q", status.RetrievalURL, c.PieceURL(pc))
+	}
+}
+
 func TestContext_PieceStatus_EstimatedWindow(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
@@ -187,7 +202,7 @@ func TestContext_PieceStatus_EstimatedWindow(t *testing.T) {
 			if err != nil {
 				t.Fatalf("PieceStatus: %v", err)
 			}
-			if !st.Exists || !st.PieceID.Equal(types.NewBigInt(99)) || st.RetrievalURL != pieceRetrievalURL(testProvider().ServiceURL, pieceCID) {
+			if !st.Exists || !st.PieceID.Equal(types.NewBigInt(99)) || st.RetrievalURL != testProvider().ServiceURL+"/public/"+pieceCID.String() {
 				t.Fatalf("unexpected piece identity: %+v", st)
 			}
 			if st.InEstimatedChallengeWindow != tt.inWindow || st.EstimatedProofDeadlinePassed != tt.passed || st.HoursUntilNextChallenge != tt.untilHours {

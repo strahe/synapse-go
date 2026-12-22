@@ -115,20 +115,3 @@ func TestWriter_Written(t *testing.T) {
 		t.Errorf("Written: got %d want %d", got, len(data))
 	}
 }
-
-func TestWriter_BelowMinPayload_V2Undef(t *testing.T) {
-	w := NewWriter()
-	if _, err := w.Write([]byte("short")); err != nil {
-		t.Fatalf("write: %v", err)
-	}
-	info, err := w.Sum()
-	if err != nil {
-		t.Fatalf("Sum: %v", err)
-	}
-	if info.CIDv2.Defined() {
-		t.Errorf("expected undefined CIDv2 for input below %d bytes, got %s", minPayloadSizeForV2, info.CIDv2)
-	}
-	if !info.CIDv1.Defined() {
-		t.Error("expected defined CIDv1")
-	}
-}

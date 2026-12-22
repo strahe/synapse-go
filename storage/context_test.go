@@ -10,6 +10,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -29,7 +30,6 @@ import (
 	"github.com/strahe/synapse-go/piece"
 	"github.com/strahe/synapse-go/signer"
 	"github.com/strahe/synapse-go/types"
-	"github.com/strahe/synapse-go/warmstorage"
 )
 
 func mustPieceInfo(t *testing.T) piece.PieceInfo {
@@ -170,7 +170,8 @@ func mustWritableProviderContext(t *testing.T, client pdpProviderClient, opts ..
 
 func mustDataSetContext(t *testing.T, client pdpProviderClient, ref DataSetRef, opts ...ContextOption) *DataSetContext {
 	t.Helper()
-	c, err := newDataSetContext(testProvider(), client, mustTestSigner(t), ref, opts...)
+	provider := mustProviderContext(t, client, opts...)
+	c, err := provider.bindSnapshot(ref, provider.DataSetMetadata(), dataSetBinding{payer: testPayer()})
 	if err != nil {
 		t.Fatalf("NewDataSetContext: %v", err)
 	}
@@ -180,7 +181,7 @@ func mustDataSetContext(t *testing.T, client pdpProviderClient, ref DataSetRef, 
 func mustWritableDataSetContext(t *testing.T, client pdpProviderClient, ref DataSetRef, opts ...ContextOption) *DataSetContext {
 	t.Helper()
 	base := []ContextOption{
-		WithFWSSDataSetReader(defaultTermsReader{}),
+		WithFWSSDataSetReader(defaultTermsReader{ref: ref}),
 		WithPayer(testPayer()),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
@@ -195,6 +196,7 @@ func newTestContextForSelection(t *testing.T, provider Provider, factoryOpts Con
 }
 
 type fakePDPProviderClient struct {
+	checkRestrictedFn     func(context.Context) error
 	uploadStreamingFn     func(context.Context, io.Reader, pdp.UploadPieceStreamingOptions) (*pdp.UploadStreamingResult, error)
 	downloadPieceFn       func(context.Context, cid.Cid) (io.ReadCloser, int64, error)
 	waitForPieceFn        func(context.Context, cid.Cid, time.Duration) error
@@ -215,6 +217,13 @@ type fakePDPProviderClient struct {
 	waitTerminateFn       func(context.Context, types.BigInt, time.Duration, func(common.Hash), ...pdp.WaitForTerminateServiceOption) (*pdp.TerminateServiceStatus, error)
 }
 
+func (f *fakePDPProviderClient) CheckRestrictedSupport(ctx context.Context) error {
+	if f.checkRestrictedFn == nil {
+		return errors.New("unexpected restricted probe")
+	}
+	return f.checkRestrictedFn(ctx)
+}
+
 func (f *fakePDPProviderClient) UploadPieceStreaming(ctx context.Context, r io.Reader, opts pdp.UploadPieceStreamingOptions) (*pdp.UploadStreamingResult, error) {
 	if f.uploadStreamingFn == nil {
 		return nil, errors.New("unexpected UploadPieceStreaming")
@@ -229,6 +238,10 @@ func (f *fakePDPProviderClient) DownloadPiece(ctx context.Context, pieceCID cid.
 	return f.downloadPieceFn(ctx, pieceCID)
 }
 
+func (f *fakePDPProviderClient) DownloadPieceWithAuthorization(context.Context, cid.Cid, AuthorizeFunc) (io.ReadCloser, int64, error) {
+	return nil, 0, errors.New("unexpected DownloadPieceWithAuthorization")
+}
+
 func (f *fakePDPProviderClient) WaitForPieceParked(ctx context.Context, pieceCID cid.Cid, pollInterval time.Duration) error {
 	if f.waitForPieceFn == nil {
 		return errors.New("unexpected WaitForPieceParked")
@@ -241,6 +254,10 @@ func (f *fakePDPProviderClient) PullPieces(ctx context.Context, req pdp.PullRequ
 		return nil, errors.New("unexpected PullPieces")
 	}
 	return f.pullPiecesFn(ctx, req)
+}
+
+func (f *fakePDPProviderClient) PullPiecesWithAuthorization(context.Context, pdp.PullRequest, AuthorizeFunc) (*pdp.PullResult, error) {
+	return nil, errors.New("unexpected PullPiecesWithAuthorization")
 }
 
 // completePullResult reports every requested piece as complete.
@@ -260,6 +277,10 @@ func (f *fakePDPProviderClient) WaitForPullComplete(ctx context.Context, req pdp
 		return nil, errors.New("unexpected WaitForPullComplete")
 	}
 	return f.waitForPullFn(ctx, req)
+}
+
+func (f *fakePDPProviderClient) WaitForPullCompleteWithAuthorization(context.Context, pdp.PullRequest, time.Duration, func(*pdp.PullResult), AuthorizeFunc) (*pdp.PullResult, error) {
+	return nil, errors.New("unexpected WaitForPullCompleteWithAuthorization")
 }
 
 func (f *fakePDPProviderClient) AddPieces(ctx context.Context, dataSetID types.BigInt, pieces []pdp.AddPieceInput, extraData []byte) (*pdp.AddPiecesResult, error) {
@@ -477,8 +498,8 @@ func TestDataSetContextConstructionAndDefensiveCopies(t *testing.T) {
 		t.Fatalf("DataSetContext IDs dataSet=%s client=%s", dataSetLogged.DataSetID(), dataSetLogged.ClientDataSetID())
 	}
 	pieceCID := mustPieceInfo(t).CIDv2
-	if logged.PieceURL(pieceCID) == "" || dataSetLogged.PieceURL(pieceCID) == "" {
-		t.Fatal("PieceURL empty")
+	if logged.PieceURL(pieceCID) != logged.ServiceURL()+"/public/"+pieceCID.String() || dataSetLogged.PieceURL(pieceCID) != "" {
+		t.Fatal("an offline binding must not infer the data set policy from the provider")
 	}
 }
 
@@ -828,9 +849,8 @@ func TestDataSetContextCommitRejectsEndedAndValidatorFailuresBeforeAddPieces(t *
 
 	t.Run("ended rail", func(t *testing.T) {
 		addCalls := 0
-		reader := &fakeFWSSDataSetReader{
-			info: &warmstorage.DataSetInfo{DataSetID: dataSetID, PDPEndEpoch: 3778900},
-		}
+		reader := &fakeFWSSDataSetReader{info: matchingRecoveryDataSetInfo(testProvider(), dataSetID, testID(7))}
+		reader.info.PDPEndEpoch = 3778900
 		client := &fakePDPProviderClient{
 			addPiecesFn: func(context.Context, types.BigInt, []pdp.AddPieceInput, []byte) (*pdp.AddPiecesResult, error) {
 				addCalls++
@@ -876,9 +896,8 @@ func TestDataSetContextCommitRejectsEndedAndValidatorFailuresBeforeAddPieces(t *
 func TestDataSetContextUploadRejectsEndedExistingDataSetBeforeStore(t *testing.T) {
 	dataSetID := types.NewBigInt(13269)
 	storeCalled := false
-	reader := &fakeFWSSDataSetReader{
-		info: &warmstorage.DataSetInfo{DataSetID: dataSetID, PDPEndEpoch: 3778900},
-	}
+	reader := &fakeFWSSDataSetReader{info: matchingRecoveryDataSetInfo(testProvider(), dataSetID, testID(99))}
+	reader.info.PDPEndEpoch = 3778900
 	client := &fakePDPProviderClient{
 		uploadStreamingFn: func(context.Context, io.Reader, pdp.UploadPieceStreamingOptions) (*pdp.UploadStreamingResult, error) {
 			storeCalled = true
@@ -991,13 +1010,13 @@ func TestContextPullFailWhenQueueFull(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			waits := 0
 			client := &fakePDPProviderClient{
-				pullPiecesFn: func(context.Context, pdp.PullRequest) (*pdp.PullResult, error) {
+				waitForPullFn: func(_ context.Context, req pdp.PullRequest) (*pdp.PullResult, error) {
+					if !req.FailOnQueueFull {
+						t.Fatal("automatic pull would wait for a full queue")
+					}
 					if tt.pullErr != nil {
 						return nil, tt.pullErr
 					}
-					return &pdp.PullResult{Status: pdp.PullStatusPending}, nil
-				},
-				waitForPullFn: func(_ context.Context, req pdp.PullRequest) (*pdp.PullResult, error) {
 					waits++
 					return completePullResult(req), nil
 				},
@@ -1728,6 +1747,28 @@ func TestContextStoreUploadsAndWaits(t *testing.T) {
 	}
 }
 
+func TestContextStoreRejectsEmptyInputBeforeUpload(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "payload")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = file.Close() }()
+	if _, err := file.WriteString("consumed"); err != nil {
+		t.Fatal(err)
+	}
+	c := mustProviderContext(t, &fakePDPProviderClient{
+		uploadStreamingFn: func(context.Context, io.Reader, pdp.UploadPieceStreamingOptions) (*pdp.UploadStreamingResult, error) {
+			t.Fatal("empty input reached the provider")
+			return nil, nil
+		},
+	})
+	for _, r := range []io.Reader{file, bytes.NewReader(nil), &bytes.Buffer{}, strings.NewReader("")} {
+		if _, err := c.Store(t.Context(), r, nil); !errors.Is(err, piece.ErrEmptyInput) {
+			t.Fatalf("Store(%T) error=%v, want ErrEmptyInput", r, err)
+		}
+	}
+}
+
 func TestContextValidationErrors(t *testing.T) {
 	_, err := newProviderContext(Provider{}, &fakePDPProviderClient{}, nil)
 	if !errors.Is(err, ErrInvalidArgument) {
@@ -1910,14 +1951,17 @@ func TestContextErrorWrappingRetainsCause(t *testing.T) {
 func TestAppendRequiresKnownDefaultTerms(t *testing.T) {
 	ref := testDataSetRef(types.NewBigInt(10), types.NewBigInt(42))
 	pieces := []PieceInput{{PieceCID: mustPieceInfo(t).CIDv2}}
+	unknown := matchingRecoveryDataSetInfo(testProvider(), ref.DataSetID(), ref.ClientDataSetID())
+	other := *unknown
+	other.StorageTermsID = &common.Hash{1}
 	for _, tc := range []struct {
 		name   string
 		reader FWSSDataSetReader
 		want   error
 	}{
 		{"no reader", nil, ErrUninitialized},
-		{"unknown terms", &fakeFWSSDataSetReader{info: &warmstorage.DataSetInfo{DataSetID: ref.DataSetID()}}, ErrUnsupportedStorageTerms},
-		{"other terms", &fakeFWSSDataSetReader{info: &warmstorage.DataSetInfo{DataSetID: ref.DataSetID(), StorageTermsID: &common.Hash{1}}}, ErrUnsupportedStorageTerms},
+		{"unknown terms", &fakeFWSSDataSetReader{info: unknown}, ErrUnsupportedStorageTerms},
+		{"other terms", &fakeFWSSDataSetReader{info: &other}, ErrUnsupportedStorageTerms},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			target := mustWritableDataSetContext(t, &fakePDPProviderClient{}, ref, WithFWSSDataSetReader(tc.reader))

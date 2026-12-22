@@ -117,6 +117,8 @@ func TestManagerUpload_SafetyNetRejectsEndedDataSetBeforeStore(t *testing.T) {
 	reader := &fakeFWSSDataSetReader{
 		info: &warmstorage.DataSetInfo{
 			DataSetID:   dataSetID,
+			Payer:       testPayer(),
+			ProviderID:  ctxWithEndedDataSet.ProviderID(),
 			PDPEndEpoch: 1234,
 		},
 	}
@@ -206,6 +208,8 @@ func TestManagerUpload_SafetyNetRejectsEndedReplacementBeforePull(t *testing.T) 
 	reader := &fakeFWSSDataSetReader{
 		info: &warmstorage.DataSetInfo{
 			DataSetID:   dataSetID,
+			Payer:       testPayer(),
+			ProviderID:  replacement.ProviderID(),
 			PDPEndEpoch: 1234,
 		},
 	}
@@ -1203,7 +1207,7 @@ func TestManagerUpload_ReplacementKeepsImmutableClientDataSetID(t *testing.T) {
 	replacementProvider := testProvider()
 	replacementProvider.ServiceURL = "https://secondary-b.example.com"
 	replacement, err := newDataSetContext(replacementProvider, replacementClient, mustTestSigner(t), testDataSetRef(dsID, clientDataSetID),
-		WithFWSSDataSetReader(defaultTermsReader{}),
+		WithFWSSDataSetReader(defaultTermsReader{ref: testDataSetRef(dsID, clientDataSetID)}),
 		WithPayer(testPayer()),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
@@ -1212,9 +1216,8 @@ func TestManagerUpload_ReplacementKeepsImmutableClientDataSetID(t *testing.T) {
 		t.Fatalf("NewContext: %v", err)
 	}
 
-	reader := &fakeFWSSDataSetReader{
-		info: &warmstorage.DataSetInfo{DataSetID: dsID, ClientDataSetID: clientDataSetID, StorageTermsID: new(common.Hash)},
-	}
+	reader := &fakeFWSSDataSetReader{info: activePrepareDataSetInfo(dsID)}
+	reader.info.ClientDataSetID = clientDataSetID
 	resolver := &fakeResolver{
 		contexts:     []StorageContext{primary, failedSecondary},
 		replacements: []StorageContext{replacement},
@@ -1273,7 +1276,7 @@ func TestManagerUpload_ReplacementReaderFailureAdvancesToNextProvider(t *testing
 		t.Fatalf("NewDataSetRef: %v", err)
 	}
 	replacementCtx, err := newDataSetContext(replacementProvider, &fakePDPProviderClient{}, mustTestSigner(t), replacementRef,
-		WithFWSSDataSetReader(defaultTermsReader{}),
+		WithFWSSDataSetReader(defaultTermsReader{ref: replacementRef}),
 		WithPayer(testPayer()),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
@@ -1373,10 +1376,19 @@ type fakeUploadContext struct {
 	commitRequestFn func(context.Context, commitRequest) (*CommitSubmission, error)
 	waitCommitFn    func(context.Context, CommitSubmission) (*CommitResult, error)
 	findDataSetFn   func(context.Context, types.BigInt) (DataSetRef, bool, error)
+	sharedDataSet   func() DataSetRef
 	identity        *ContextIdentity
 }
 
-func (c *fakeUploadContext) dataSetReader() FWSSDataSetReader { return defaultTermsReader{} }
+func (c *fakeUploadContext) checkUploadSupport(context.Context) error { return nil }
+
+func (c *fakeUploadContext) dataSetReader() FWSSDataSetReader {
+	ref, bound := c.DataSetRef()
+	if !bound && c.sharedDataSet != nil {
+		ref = c.sharedDataSet()
+	}
+	return defaultTermsReader{ref: ref}
+}
 
 func (c *fakeUploadContext) ProviderID() types.BigInt        { return c.id }
 func (c *fakeUploadContext) legacyPieceStorageLimit() uint64 { return c.legacyLimit }
@@ -1461,6 +1473,22 @@ func (c *fakeUploadContext) SubmitCommit(ctx context.Context, req CommitRequest)
 func (c *fakeUploadContext) submitCommit(ctx context.Context, req commitRequest) (*CommitSubmission, error) {
 	var submission *CommitSubmission
 	var err error
+	if req.batchSigner != nil {
+		var ref *DataSetRef
+		if bound, ok := c.DataSetRef(); ok {
+			ref = &bound
+		}
+		req.ExtraData, _, err = presignCommitAuthorization(ctx, "test", commitAuthorization{
+			identity: c.ContextIdentity(), provider: c.GetProviderInfo(), signer: req.batchSigner,
+			dataSetMetadata: c.DataSetMetadata(), legacyPieceStorageIDLimit: c.legacyPieceStorageLimit(),
+		}, ref, req.Pieces, req.clientDataSetID)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	switch {
 	case c.commitRequestFn != nil:
 		submission, err = c.commitRequestFn(ctx, req)

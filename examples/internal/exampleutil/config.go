@@ -21,7 +21,6 @@ const (
 	// these runnable examples.
 	DefaultRPCURL       = "https://api.calibration.node.glif.io/rpc/v1"
 	DefaultTimeout      = 30 * time.Minute
-	MinUploadBytes      = 127
 	PrivateKeyEnvVar    = "SYNAPSE_PRIVATE_KEY"
 	RPCURLEnvVar        = "SYNAPSE_RPC_URL"
 	ChainEnvVar         = "SYNAPSE_CHAIN"
@@ -166,13 +165,13 @@ func OpenRegularFile(path string) (*os.File, os.FileInfo, error) {
 	return f, info, nil
 }
 
-// ValidateUploadSize rejects payloads too small to produce a PieceCIDv2.
+// ValidateUploadSize checks the raw payload size before funding.
 func ValidateUploadSize(label string, size int64) error {
-	if size <= 0 {
+	if size < chain.MinUploadSize {
 		return fmt.Errorf("%s is empty", label)
 	}
-	if size < MinUploadBytes {
-		return fmt.Errorf("%s is too small: FOC uploads need at least %d bytes for a PieceCIDv2, got %d", label, MinUploadBytes, size)
+	if size > chain.MaxUploadSize {
+		return fmt.Errorf("%s exceeds the upload limit of %d bytes", label, chain.MaxUploadSize)
 	}
 	return nil
 }

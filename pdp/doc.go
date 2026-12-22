@@ -1,8 +1,12 @@
 // Package pdp provides a Curio-compatible PDP provider HTTP client.
 //
-// PDP endpoints are unauthenticated at the HTTP layer. Authorization for
-// state-changing calls is carried inside the request body as caller-provided
-// EIP-712 signed extraData.
+// Creating a data set, adding pieces and requesting a pull require signed
+// extraData. Streaming a piece uses a separate upload session.
+//
+// Downloads and pulls from restricted sources require an HTTP Authorization
+// header. The caller supplies an [AuthorizeFunc] and decides which providers
+// are trusted. Authorized requests require HTTPS and never follow redirects.
+// [PullRequest.ReadMode] controls version checks for the destination.
 //
 // # Retry policy
 //
@@ -23,19 +27,18 @@
 // custom client's timeout to control and streaming requests;
 // WithStreamingHTTPClient overrides only streaming requests. Piece downloads
 // and streaming uploads do not go through the automatic retry loop.
-// Non-success PDP HTTP responses surface *HTTPError. Use
+// A missing piece on download returns [ErrPieceNotFound]. For [HTTPError], use
 // errors.AsType[*pdp.HTTPError] to inspect status code, response body, and
-// Retry-After.
+// Retry-After. See [HTTPError] for when the response body is available.
 // Legacy providers reporting a full deletion queue additionally match
 // ErrTooManyPiecesQueued; the wrapped *HTTPError remains available.
 //
 // POST and DELETE requests are executed exactly once unless an endpoint
-// documents server-side idempotency. The PullPieces POST is retried for
-// transient failures because the provider de-duplicates by request body
-// and returns the existing pull status for repeated calls. A full provider
-// pull queue (HTTP 429) is not retried: PullPieces returns an error matching
-// ErrPullQueueFull, and WaitForPullComplete waits for the provider's
-// Retry-After before sending the request again. [Client.AddPieces] and
+// documents server-side idempotency. [Client.PullPieces] retries transient
+// failures but returns an error matching [ErrPullQueueFull] for a full queue.
+// [Client.WaitForPullComplete] waits before retrying unless
+// [PullRequest.FailOnQueueFull] is set. For header reuse after acceptance,
+// see [Client.WaitForPullCompleteWithAuthorization]. [Client.AddPieces] and
 // [Client.CreateDataSetAndAddPieces] never follow redirects, even when the
 // HTTP client supplied through [WithHTTPClient] allows them.
 //
@@ -76,7 +79,9 @@
 //
 // Endpoints covered:
 //
-//   - GET    /piece/{pieceCid}                              (download bytes)
+//   - GET    /public/{pieceCid}                             (public download)
+//   - GET    /download/{pieceCid}                           (restricted download)
+//   - GET    /version                                       (restricted upload support)
 //   - GET    /pdp/ping                                      (strict Curio identity)
 //   - POST   /pdp/piece/uploads                           (create upload)
 //   - PUT    /pdp/piece/uploads/{uploadUUID}               (upload bytes)

@@ -378,6 +378,75 @@ func TestPrepareRejectsContextIdentityBeforeCostCalculation(t *testing.T) {
 	}
 }
 
+func TestPrepareChecksCopyModesBeforePricing(t *testing.T) {
+	ref := testDataSetRef(testID(42), testID(7))
+	provider := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(restrictedSnapshot{defaultTermsReader{ref: ref}}))
+	bound, err := provider.ForDataSet(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public := testProviderContextWithID(t, testID(2), serviceTestIdentity())
+	restricted := &fakeUploadContext{id: testID(2), dataSetMetadata: map[string]string{"read": "restricted"}}
+	for _, tc := range []struct {
+		name    string
+		targets []StorageContext
+		mixed   bool
+	}{
+		{"new targets", []StorageContext{provider, restricted}, true},
+		{"restricted on chain", []StorageContext{bound, public}, true},
+		{"matching restricted", []StorageContext{bound, restricted}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newTestService()
+			calc := &stubCostCalc{out: &costs.MultiContextCosts{DepositNeeded: big.NewInt(17)}}
+			info := activePrepareDataSetInfo(ref.DataSetID())
+			info.ClientDataSetID = ref.ClientDataSetID()
+			reader := &prepareCostReader{info: info, leaves: new(big.Int)}
+			svc.costCalc, svc.dataSetCostReader, svc.funder = calc, reader, &mutatingFunder{}
+			original := slices.Clone(tc.targets)
+			result, err := svc.Prepare(t.Context(), &PrepareOptions{PieceSizes: []uint64{1}, Contexts: tc.targets})
+			if !slices.Equal(original, tc.targets) {
+				t.Fatal("Prepare replaced the caller's targets")
+			}
+			if tc.mixed {
+				if result != nil || !errors.Is(err, ErrInvalidArgument) || calc.gotRefs != nil || reader.calls != 0 {
+					t.Fatalf("mixed targets: result=%v err=%v refs=%v reads=%d", result, err, calc.gotRefs, reader.calls)
+				}
+				return
+			}
+			if err != nil || result == nil || result.Transaction == nil || len(calc.gotRefs) != 2 {
+				t.Fatalf("matching targets: result=%v err=%v refs=%v", result, err, calc.gotRefs)
+			}
+		})
+	}
+}
+
+func TestPrepareNeedsSnapshotReaderOnlyForUnconfirmedBindings(t *testing.T) {
+	ref := testDataSetRef(testID(42), testID(7))
+	bound, err := mustWritableProviderContext(t, &fakePDPProviderClient{}).ForDataSet(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := activePrepareDataSetInfo(ref.DataSetID())
+	info.ClientDataSetID = ref.ClientDataSetID()
+	svc := newTestService()
+	reader := &prepareCostReader{info: info, leaves: new(big.Int)}
+	calc := &stubCostCalc{out: &costs.MultiContextCosts{Ready: true}}
+	svc.dataSetCostReader, svc.costCalc = reader, calc
+	opts := &PrepareOptions{PieceSizes: []uint64{1}, Contexts: []StorageContext{bound}}
+	if result, err := svc.Prepare(t.Context(), opts); result != nil || !errors.Is(err, ErrUninitialized) || calc.gotRefs != nil {
+		t.Fatalf("unconfirmed binding: result=%v err=%v refs=%v", result, err, calc.gotRefs)
+	}
+	opts.Contexts[0] = mustWritableDataSetContext(t, &fakePDPProviderClient{}, ref)
+	if _, err := svc.Prepare(t.Context(), opts); err != nil {
+		t.Fatal(err)
+	}
+	refs := []ContextCostRef{{Provider: testProvider(), DataSetID: new(ref.DataSetID())}}
+	if _, err := svc.CalculateMultiContextCosts(t.Context(), opts.PieceSizes, refs, MultiCostOptions{}, testPayer()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPrepare_RejectsInvalidOptions(t *testing.T) {
 	readyCosts := &costs.MultiContextCosts{Ready: true}
 	uploadCtx := &fakeUploadContext{id: sdktypes.NewBigInt(1)}

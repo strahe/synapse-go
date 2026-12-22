@@ -178,10 +178,10 @@ func testUploadCopies(t *testing.T, selected, committed int, wantComplete string
 	}
 }
 
-func TestRunUploadRejectsSmallFileBeforePreparing(t *testing.T) {
+func TestRunUploadRejectsEmptyFileBeforePreparing(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "small.bin")
-	if err := os.WriteFile(path, []byte("small"), 0o600); err != nil {
+	path := filepath.Join(dir, "empty.bin")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatalf("WriteFile: %v", err)
 	}
 
@@ -195,8 +195,8 @@ func TestRunUploadRejectsSmallFileBeforePreparing(t *testing.T) {
 		FilePath: path,
 		Copies:   2,
 	}, fake, io.Discard)
-	if err == nil || !strings.Contains(err.Error(), "too small") {
-		t.Fatalf("err=%v want too small", err)
+	if err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("err=%v want empty", err)
 	}
 }
 

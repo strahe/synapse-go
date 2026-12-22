@@ -86,7 +86,7 @@ func TestAdditionalLockupCoversEveryBatchPeak(t *testing.T) {
 	} {
 		for n := 1; n <= 8; n++ {
 			input := AdditionalLockupCalculation{
-				PriceList: prices, PieceSizes: slices.Repeat([]uint64{chain.MinUploadSize}, n),
+				PriceList: prices, PieceSizes: slices.Repeat([]uint64{127}, n),
 				CurrentDataSetLeafCount: bi(0), CurrentLifecycleReserveBalance: bi(tc.balance),
 				PendingOneTimePayments: bi(0),
 				PDPEndEpoch:            new(types.Epoch), Pricing: railPricing(tc.currentRate, tc.period),

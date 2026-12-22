@@ -2,7 +2,9 @@ package abi
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 
 	ethereum "github.com/ethereum/go-ethereum"
@@ -28,11 +30,17 @@ type Result3 struct {
 const DefaultMaxMulticallCalls = 64
 
 var (
+	ErrInconsistentSnapshot = errors.New("inconsistent multicall snapshot")
+
 	multicall3Address = chain.Mainnet.Addresses().Multicall3
 	multicall3ABI     = mustParseABI(`[{"inputs":[{"components":[{"internalType":"address","name":"target","type":"address"},{"internalType":"bool","name":"allowFailure","type":"bool"},{"internalType":"bytes","name":"callData","type":"bytes"}],"internalType":"struct Multicall3.Call3[]","name":"calls","type":"tuple[]"}],"name":"aggregate3","outputs":[{"components":[{"internalType":"bool","name":"success","type":"bool"},{"internalType":"bytes","name":"returnData","type":"bytes"}],"internalType":"struct Multicall3.Result[]","name":"returnData","type":"tuple[]"}],"stateMutability":"payable","type":"function"}]`)
 )
 
 func BatchCall(ctx context.Context, caller ContractCaller, calls []Call3) ([]Result3, error) {
+	return BatchCallAt(ctx, caller, calls, nil)
+}
+
+func BatchCallAt(ctx context.Context, caller ContractCaller, calls []Call3, block *big.Int) ([]Result3, error) {
 	if caller == nil {
 		return nil, fmt.Errorf("abi.BatchCall: nil caller")
 	}
@@ -46,7 +54,7 @@ func BatchCall(ctx context.Context, caller ContractCaller, calls []Call3) ([]Res
 	raw, err := caller.CallContract(ctx, ethereum.CallMsg{
 		To:   &multicall3Address,
 		Data: data,
-	}, nil)
+	}, block)
 	if err != nil {
 		return nil, fmt.Errorf("abi.BatchCall: aggregate3: %w", err)
 	}

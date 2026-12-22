@@ -196,6 +196,7 @@ func (c *Client) initServices() error {
 				storage.WithLegacyPieceStorageIDLimit(opts.LegacyPieceStorageIDLimit),
 				storage.WithRecordKeeper(c.addresses.FWSS),
 				storage.WithDataSetMetadata(opts.DataSetMetadata),
+				storage.WithReadMode(opts.ReadMode),
 				storage.WithCDN(opts.WithCDN),
 				storage.WithCDNRetriever(fbRetriever),
 				storage.WithLogger(c.logger),

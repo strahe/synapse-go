@@ -3,11 +3,14 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/strahe/synapse-go/spregistry"
 	"github.com/strahe/synapse-go/types"
 )
 
@@ -113,7 +116,11 @@ func TestServiceNewDataSetContextValidatesReturnedTarget(t *testing.T) {
 	svc := newTestService()
 	providerID := testProvider().ID
 	dataSetID := types.NewBigInt(42)
-	want := mustWritableDataSetContext(t, &fakePDPProviderClient{}, testDataSetRef(dataSetID, types.BigInt{}))
+	provider := mustWritableProviderContext(t, &fakePDPProviderClient{})
+	want, err := provider.bindSnapshot(testDataSetRef(dataSetID, types.BigInt{}), map[string]string{}, dataSetBinding{payer: testPayer()})
+	if err != nil {
+		t.Fatal(err)
+	}
 	svc.contextResolver = &fakeContextResolver{dataSetFn: func(_ context.Context, id types.BigInt, opts NewDataSetContextOptions) (*DataSetContext, error) {
 		if !id.Equal(dataSetID) || opts.ProviderID == nil || !opts.ProviderID.Equal(providerID) {
 			t.Fatalf("id/options mismatch: %s %+v", id.String(), opts)
@@ -127,6 +134,169 @@ func TestServiceNewDataSetContextValidatesReturnedTarget(t *testing.T) {
 	}
 	if got != want {
 		t.Fatalf("got=%p want=%p", got, want)
+	}
+}
+
+func TestServiceRejectsReadModeDowngrade(t *testing.T) {
+	svc := newTestService()
+	public := mustWritableProviderContext(t, &fakePDPProviderClient{})
+	svc.contextResolver = &fakeContextResolver{providerFn: func(_ context.Context, _ types.BigInt, opts NewProviderContextOptions) (*ProviderContext, error) {
+		if opts.DataSetMetadata["read"] != "restricted" {
+			t.Fatalf("read metadata missing: %v", opts.DataSetMetadata)
+		}
+		delete(opts.DataSetMetadata, "read")
+		return public, nil
+	}}
+	if target, err := svc.NewProviderContext(t.Context(), public.ProviderID(), NewProviderContextOptions{ReadMode: ReadRestricted}); target != nil || !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("accepted public provider: %v, %v", target, err)
+	}
+
+	svc.contextSelector = &fakeContextSelector{uploadFn: func(_ context.Context, opts SelectUploadContextsOptions) (*UploadContextSelection, error) {
+		if opts.ReadMode != ReadRestricted || opts.DataSetMetadata["read"] != " Restricted " {
+			t.Fatalf("mode=%q metadata=%v", opts.ReadMode, opts.DataSetMetadata)
+		}
+		return &UploadContextSelection{Contexts: []StorageContext{public}, RequestedCopies: 1, Complete: true}, nil
+	}}
+	selected, err := svc.SelectUploadContexts(t.Context(), SelectUploadContextsOptions{
+		Copies: 1, DataSetMetadata: map[string]string{"read": " Restricted "},
+	})
+	if selected != nil || !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("accepted public provider for restricted metadata: %v, %v", selected, err)
+	}
+}
+
+func TestFactoryReadModeOnManualBinding(t *testing.T) {
+	ref := testDataSetRef(testID(42), testID(7))
+	reader := restrictedSnapshot{defaultTermsReader{ref: ref}}
+	shared := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(reader))
+	defaultKey, _, err := uploadBatchTargetKey(shared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := newTestServiceResolver(t, serviceResolverFixture{
+		approvedProviderIDs: []types.BigInt{shared.ProviderID()},
+		activeProviders:     []spregistry.PDPProvider{testPDPProvider(shared.ProviderID(), shared.ServiceURL())},
+	})
+	resolver.newContext = func(_ Provider, opts ContextFactoryOptions) (*ProviderContext, error) {
+		if len(opts.DataSetMetadata) == 0 {
+			return shared, nil
+		}
+		return mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(reader), WithDataSetMetadata(opts.DataSetMetadata)), nil
+	}
+	svc := newTestService()
+	svc.contextResolver, svc.contextSelector = resolver, resolver
+	cached := *resolver
+	cached.newContext = func(Provider, ContextFactoryOptions) (*ProviderContext, error) { return shared, nil }
+	current := *resolver
+	current.newContext = func(_ Provider, opts ContextFactoryOptions) (*ProviderContext, error) {
+		return mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(reader), WithDataSetMetadata(opts.DataSetMetadata), WithReadMode(opts.ReadMode)), nil
+	}
+	custom := newTestService()
+	custom.contextResolver = &fakeContextResolver{providerFn: func(context.Context, types.BigInt, NewProviderContextOptions) (*ProviderContext, error) {
+		return shared, nil
+	}}
+	custom.contextSelector = &fakeContextSelector{
+		providerFn: func(context.Context, SelectProviderContextOptions) (*ProviderContext, error) { return shared, nil },
+		uploadFn: func(_ context.Context, opts SelectUploadContextsOptions) (*UploadContextSelection, error) {
+			result := &UploadContextSelection{Contexts: []StorageContext{shared}, RequestedCopies: opts.Copies, Complete: opts.Copies == 1}
+			if !result.Complete {
+				return result, &InsufficientUploadContextsError{Requested: opts.Copies, Available: 1}
+			}
+			return result, nil
+		},
+	}
+	pc := mustPieceInfo(t).CIDv2
+	for _, tc := range []struct {
+		name     string
+		open     func(context.Context, types.BigInt, NewProviderContextOptions) (*ProviderContext, error)
+		selector ContextSelector
+	}{
+		{"resolver", resolver.ResolveProviderContext, resolver},
+		{"cached", cached.ResolveProviderContext, &cached},
+		{"current", current.ResolveProviderContext, &current},
+		{"service", svc.NewProviderContext, svc},
+		{"custom", custom.NewProviderContext, custom},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			check := func(t *testing.T, mode ReadMode, md map[string]string, want error) {
+				t.Helper()
+				ctx := t.Context()
+				verify := func(op string, target *ProviderContext, err error) {
+					t.Helper()
+					if err != nil {
+						t.Fatalf("%s: %v", op, err)
+					}
+					if !maps.Equal(target.DataSetMetadata(), md) {
+						t.Fatalf("%s: metadata=%v, want %v", op, target.DataSetMetadata(), md)
+					}
+					if key, _, err := uploadBatchTargetKey(target); err != nil || (key == defaultKey) != (md == nil) {
+						t.Fatalf("%s: unexpected batch key for mode=%q metadata=%v: %v", op, mode, md, err)
+					}
+					bound, err := target.ForDataSet(ref)
+					if err != nil {
+						t.Fatalf("%s: %v", op, err)
+					}
+					if _, err := bound.Download(ctx, pc); !errors.Is(err, want) {
+						t.Errorf("%s: mode=%q metadata=%v, download=%v, want %v", op, mode, md, err, want)
+					}
+				}
+				target, err := tc.open(ctx, ref.ProviderID(), NewProviderContextOptions{ReadMode: mode, DataSetMetadata: md})
+				verify("open", target, err)
+				target, err = tc.selector.SelectProviderContext(ctx, SelectProviderContextOptions{ReadMode: mode, DataSetMetadata: md})
+				verify("select provider", target, err)
+				for _, copies := range []int{1, 2} {
+					result, err := tc.selector.SelectUploadContexts(ctx, SelectUploadContextsOptions{Copies: copies, ReadMode: mode, DataSetMetadata: md})
+					var wantErr error
+					if copies == 2 {
+						wantErr = ErrInsufficientUploadContexts
+					}
+					if result == nil || len(result.Contexts) != 1 || result.Complete != (copies == 1) || !errors.Is(err, wantErr) {
+						t.Fatalf("copies=%d selection=%+v error=%v", copies, result, err)
+					}
+					verify("select upload", result.Contexts[0].(*ProviderContext), nil)
+				}
+			}
+			for range 2 {
+				check(t, "", nil, ErrAuthorization)
+				check(t, ReadPublic, nil, ErrInvalidArgument)
+			}
+			check(t, "", map[string]string{"read": ""}, ErrInvalidArgument)
+			check(t, "", map[string]string{"read": " Public "}, ErrInvalidArgument)
+			t.Run("default", func(t *testing.T) {
+				t.Parallel()
+				check(t, "", nil, ErrAuthorization)
+			})
+			t.Run("public", func(t *testing.T) {
+				t.Parallel()
+				check(t, ReadPublic, nil, ErrInvalidArgument)
+			})
+		})
+	}
+	if shared.core.readExplicit || len(shared.DataSetMetadata()) != 0 {
+		t.Fatal("changed the factory's shared provider")
+	}
+}
+
+func TestFactoryReadMetadataLimit(t *testing.T) {
+	md := make(map[string]string, maxDataSetMetadataKeys)
+	for i := range maxDataSetMetadataKeys {
+		md[fmt.Sprint(i)] = "x"
+	}
+	provider := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithDataSetMetadata(md))
+	svc := newTestService()
+	svc.contextResolver = &fakeContextResolver{providerFn: func(context.Context, types.BigInt, NewProviderContextOptions) (*ProviderContext, error) {
+		return provider, nil
+	}}
+	opts := NewProviderContextOptions{DataSetMetadata: map[string]string{"read": " Public "}}
+	if got, err := svc.NewProviderContext(t.Context(), provider.ProviderID(), opts); got != nil || !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("accepted too much metadata: %v, %v", got, err)
+	}
+	delete(md, "0")
+	md["read"] = ""
+	provider = mustWritableProviderContext(t, &fakePDPProviderClient{}, WithDataSetMetadata(md))
+	got, err := svc.NewProviderContext(t.Context(), provider.ProviderID(), opts)
+	if err != nil || got.DataSetMetadata()["read"] != " Public " || !maps.Equal(provider.DataSetMetadata(), md) {
+		t.Fatalf("existing key: got=%v, original=%v, err=%v", got, provider.DataSetMetadata(), err)
 	}
 }
 

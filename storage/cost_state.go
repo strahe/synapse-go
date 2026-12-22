@@ -20,19 +20,33 @@ type dataSetCostTarget struct {
 	index    int
 	clientID *types.BigInt
 	shared   bool
+	record   *warmstorage.DataSetInfo
 }
 
-func (s *Service) readDataSetCostState(ctx context.Context, op string, payer common.Address, refs []ContextCostRef, targets []dataSetCostTarget) error {
-	if len(targets) == 0 {
-		return nil
-	}
+type dataSetCostSnapshotReader interface {
+	GetDataSetWithMetadataAt(context.Context, types.BigInt, uint64) (*warmstorage.DataSetInfo, map[string]string, error)
+}
+
+func (s *Service) dataSetCostBlock(ctx context.Context, op string) (uint64, error) {
 	if s.dataSetCostReader == nil || s.paymentToken == (common.Address{}) || s.recordKeeper == (common.Address{}) {
-		return fmt.Errorf("%s: %w: pricing by data set ID requires DataSetCostReader, PaymentToken and RecordKeeper", op, ErrUninitialized)
+		return 0, fmt.Errorf("%s: %w: pricing by data set ID requires DataSetCostReader, PaymentToken and RecordKeeper", op, ErrUninitialized)
 	}
 	block, err := s.dataSetCostReader.BlockNumber(ctx)
 	if err != nil {
-		return fmt.Errorf("%s: read block number: %w", op, err)
+		return 0, fmt.Errorf("%s: read block number: %w", op, err)
 	}
+	return block, nil
+}
+
+func (s *Service) readDataSetCostState(ctx context.Context, op string, payer common.Address, refs []ContextCostRef, targets []dataSetCostTarget) error {
+	block, err := s.dataSetCostBlock(ctx, op)
+	if err != nil {
+		return err
+	}
+	return s.readDataSetCostStateAt(ctx, op, payer, refs, targets, block)
+}
+
+func (s *Service) readDataSetCostStateAt(ctx context.Context, op string, payer common.Address, refs []ContextCostRef, targets []dataSetCostTarget, block uint64) error {
 	group, ctx := errgroup.WithContext(ctx)
 	for _, target := range targets {
 		group.Go(func() error {
@@ -55,7 +69,11 @@ func (s *Service) loadDataSetCost(ctx context.Context, payer common.Address, blo
 	wg.Go(func() {
 		leaves, leafErr = reader.GetDataSetLeafCountAt(ctx, id, block)
 	})
-	info, err := reader.GetDataSetAt(ctx, id, block)
+	info := target.record
+	var err error
+	if info == nil {
+		info, err = reader.GetDataSetAt(ctx, id, block)
+	}
 	wg.Wait()
 	ended := err == nil && info != nil && info.DataSetID.Equal(id) && info.PDPEndEpoch != 0
 	if leafErr != nil && (!ended || !errors.Is(leafErr, ErrDataSetUnavailable)) {
@@ -67,7 +85,7 @@ func (s *Service) loadDataSetCost(ctx context.Context, payer common.Address, blo
 	if err := validateUploadRecord(id, info); err != nil && (!target.shared || !ended) {
 		return err
 	}
-	if err := validateCostIdentity(info, payer, ref.Provider.ID, target.clientID); err != nil {
+	if err := validateDataSetIdentity(info, payer, ref.Provider.ID, target.clientID); err != nil {
 		return err
 	}
 	if ended {
@@ -111,7 +129,7 @@ func (s *Service) loadDataSetCost(ctx context.Context, payer common.Address, blo
 	return nil
 }
 
-func validateCostIdentity(info *warmstorage.DataSetInfo, payer common.Address, providerID types.BigInt, clientID *types.BigInt) error {
+func validateDataSetIdentity(info *warmstorage.DataSetInfo, payer common.Address, providerID types.BigInt, clientID *types.BigInt) error {
 	switch {
 	case info.Payer != payer:
 		return fmt.Errorf("%w: data set is not owned by payer %s", ErrInvalidArgument, payer)

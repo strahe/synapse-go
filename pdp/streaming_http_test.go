@@ -103,7 +103,7 @@ func TestHTTPClientPolicies(t *testing.T) {
 			rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 				calls++
 				want := tt.wantControl
-				if strings.HasPrefix(r.URL.Path, "/piece/") {
+				if strings.HasPrefix(r.URL.Path, "/public/") {
 					want = tt.wantStreaming
 				}
 				deadline, hasDeadline := r.Context().Deadline()
@@ -188,7 +188,7 @@ func TestDownloadPiece_CustomTimeoutIncludesBody(t *testing.T) {
 func TestDownloadPiece_CustomClientPolicies(t *testing.T) {
 	var redirects, transports int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/piece/") {
+		if strings.HasPrefix(r.URL.Path, "/public/") {
 			http.Redirect(w, r, "/download", http.StatusFound)
 			return
 		}

@@ -26,7 +26,7 @@ import (
 )
 
 func TestContextDownload_UsesPDPProviderClientAndValidatesPiece(t *testing.T) {
-	data := bytes.Repeat([]byte("dl"), 128)
+	data := []byte{0x42}
 	info, err := piece.CalculateFromBytes(data)
 	if err != nil {
 		t.Fatalf("CalculateFromBytes: %v", err)
@@ -40,11 +40,12 @@ func TestContextDownload_UsesPDPProviderClientAndValidatesPiece(t *testing.T) {
 			return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
 		},
 	}
-	providerCtx, err := newProviderContext(testProvider(), fake, mustTestSigner(t))
+	ref := testDataSetRef(types.NewBigInt(42), types.NewBigInt(7))
+	providerCtx, err := newProviderContext(testProvider(), fake, mustTestSigner(t), WithFWSSDataSetReader(defaultTermsReader{ref: ref}))
 	if err != nil {
 		t.Fatalf("NewProviderContext: %v", err)
 	}
-	dataSetCtx, err := newDataSetContext(testProvider(), fake, mustTestSigner(t), testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)))
+	dataSetCtx, err := providerCtx.ForDataSet(ref)
 	if err != nil {
 		t.Fatalf("NewDataSetContext: %v", err)
 	}

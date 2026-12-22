@@ -14,8 +14,10 @@ import (
 	"github.com/ipfs/go-cid"
 
 	"github.com/strahe/synapse-go/chain"
+	"github.com/strahe/synapse-go/internal/fwssauth"
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/piece"
+	"github.com/strahe/synapse-go/signer"
 	"github.com/strahe/synapse-go/types"
 	"github.com/strahe/synapse-go/warmstorage"
 )
@@ -92,6 +94,7 @@ func resumeChainCheck(op, statusURL string, opts []CommitStatusOption) (check co
 
 type commitRequest struct {
 	CommitRequest
+	batchSigner     signer.StorageSigner
 	clientDataSetID *types.BigInt
 	onSubmitting    func(CommitSubmission)
 }
@@ -257,6 +260,17 @@ func (c *DataSetContext) waitForSubmission(ctx context.Context, submission Commi
 	)
 }
 
+func (c *contextCore) resolveWritableTarget(ctx context.Context, op string, ref *DataSetRef) (*contextCore, error) {
+	if ref == nil || c.binding != nil {
+		return c, c.validateWritableDataSet(ctx, op, ref)
+	}
+	target, err := (&DataSetContext{core: c, ref: *ref}).resolveTransfer(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	return target.core, target.core.validateDataSet(ctx, op, ref)
+}
+
 func (c *contextCore) submitCommit(
 	ctx context.Context,
 	op string,
@@ -273,7 +287,19 @@ func (c *contextCore) submitCommit(
 	if err != nil {
 		return nil, err
 	}
-	if err := c.validateWritableDataSet(ctx, op, ref); err != nil {
+	c, err = c.resolveWritableTarget(ctx, op, ref)
+	if err != nil {
+		return nil, err
+	}
+	if req.batchSigner != nil {
+		// A batch can outlive every upload that contributed to it.
+		batch := *c
+		batch.signer = req.batchSigner
+		batch.uploadCheck = nil
+		c = &batch
+	}
+	c = c.forUpload()
+	if err := c.checkUploadSupport(ctx); err != nil {
 		return nil, err
 	}
 
@@ -288,7 +314,7 @@ func (c *contextCore) submitCommit(
 		if !identityComplete(c.identity()) {
 			return nil, fmt.Errorf("%s: %w: create-and-add requires a complete context identity", op, ErrInvalidArgument)
 		}
-		clientDataSetID, err = decodeCreateAndAddIdentity(op, extraData, c.payer, c.withCDN)
+		clientDataSetID, err = decodeCreateAndAddIdentity(op, extraData, c.payer, c.withCDN, c.readMode)
 		if err != nil {
 			return nil, err
 		}
@@ -341,7 +367,7 @@ func (c *contextCore) submitCommit(
 		submission.TransactionID = added.TxHash.Hex()
 		submission.StatusURL = added.StatusURL
 	} else {
-		created, err := c.client.CreateDataSetAndAddPieces(ctx, c.recordKeeper, pieces, extraData)
+		created, err := c.client.CreateDataSetAndAddPieces(c.uploadCheck.Request(ctx), c.recordKeeper, pieces, extraData)
 		if err != nil {
 			return nil, commitSubmissionError(submission, fmt.Errorf("%s: create and add pieces: %w", op, err))
 		}
@@ -419,70 +445,38 @@ func validateCommitPieceCIDs(op string, pieceCIDs []cid.Cid) error {
 	return nil
 }
 
-func decodeCreateAndAddAuthorization(op string, extraData []byte, withCDN bool) ([]any, error) {
-	outer, err := createAndAddArgs.Unpack(extraData)
-	if err != nil || len(outer) != 2 {
+func decodeCreateAndAddAuthorization(op string, extraData []byte, withCDN bool, mode ReadMode) (*fwssauth.Creation, error) {
+	creation, err := fwssauth.DecodeCreation(extraData)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w: %w", op, ErrInvalidArgument, err)
+	}
+	if creation == nil || creation.AddPayload == nil {
 		return nil, fmt.Errorf("%s: %w: invalid create-and-add extraData", op, ErrInvalidArgument)
 	}
-	createPayload, createOK := outer[0].([]byte)
-	addPayload, addOK := outer[1].([]byte)
-	if !createOK || !addOK || len(createPayload) < 160 {
-		return nil, fmt.Errorf("%s: %w: invalid create-and-add extraData", op, ErrInvalidArgument)
-	}
-	// FWSS uses the metadata keys offset to distinguish the two ABI heads.
-	args := createDataSetArgs
-	switch [32]byte(createPayload[64:96]) {
-	case [32]byte{31: 160}:
-	case [32]byte{31: 192}:
-		args = createDataSetWithTermsArgs
-	default:
-		return nil, fmt.Errorf("%s: %w: unsupported create-dataset extraData format", op, ErrInvalidArgument)
-	}
-	createValues, err := args.Unpack(createPayload)
-	if err != nil || len(createValues) != len(args) {
-		return nil, fmt.Errorf("%s: %w: invalid create-dataset extraData", op, ErrInvalidArgument)
-	}
-	if len(createValues) == 6 && createValues[5] != ([32]byte{}) {
+	if creation.StorageTermsID != ([32]byte{}) {
 		return nil, fmt.Errorf("%s: %w", op, ErrUnsupportedStorageTerms)
 	}
-	keys, keysOK := createValues[2].([]string)
-	values, valuesOK := createValues[3].([]string)
-	if !keysOK || !valuesOK || len(keys) != len(values) {
-		return nil, fmt.Errorf("%s: %w: invalid create-dataset metadata", op, ErrInvalidArgument)
-	}
-	hasCDN := false
-	for i, key := range keys {
-		if key != cdnMetadataKey {
-			continue
-		}
-		if hasCDN || values[i] != "" {
-			return nil, fmt.Errorf("%s: %w: invalid withCDN marker in extraData", op, ErrInvalidArgument)
-		}
-		hasCDN = true
-	}
-	if hasCDN != withCDN {
+	if creation.WithCDN != withCDN {
 		return nil, fmt.Errorf("%s: %w: create-and-add CDN setting does not match context", op, ErrInvalidArgument)
 	}
-	if _, err := addPiecesArgs.Unpack(addPayload); err != nil {
+	if ReadMode(creation.ReadMode) != mode {
+		return nil, fmt.Errorf("%s: %w: create-and-add read mode does not match context", op, ErrInvalidArgument)
+	}
+	if _, err := addPiecesArgs.Unpack(creation.AddPayload); err != nil {
 		return nil, fmt.Errorf("%s: %w: invalid add-pieces extraData", op, ErrInvalidArgument)
 	}
-	return createValues, nil
+	return creation, nil
 }
 
-func decodeCreateAndAddIdentity(op string, extraData []byte, payer common.Address, withCDN bool) (*types.BigInt, error) {
-	createValues, err := decodeCreateAndAddAuthorization(op, extraData, withCDN)
+func decodeCreateAndAddIdentity(op string, extraData []byte, payer common.Address, withCDN bool, mode ReadMode) (*types.BigInt, error) {
+	creation, err := decodeCreateAndAddAuthorization(op, extraData, withCDN, mode)
 	if err != nil {
 		return nil, err
 	}
-	signedPayer, ok := createValues[0].(common.Address)
-	if !ok || signedPayer != payer {
+	if creation.Payer != payer {
 		return nil, fmt.Errorf("%s: %w: create-and-add payer does not match context identity", op, ErrInvalidArgument)
 	}
-	rawClientDataSetID, ok := createValues[1].(*big.Int)
-	if !ok || rawClientDataSetID == nil {
-		return nil, fmt.Errorf("%s: %w: invalid clientDataSetID in extraData", op, ErrInvalidArgument)
-	}
-	clientDataSetID, err := types.BigIntFromBig(rawClientDataSetID)
+	clientDataSetID, err := types.BigIntFromBig(creation.ClientDataSetID)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w: invalid clientDataSetID in extraData", op, ErrInvalidArgument)
 	}

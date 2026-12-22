@@ -42,7 +42,7 @@ func TestCalculateMultiContextCosts_NewDataSetFunding(t *testing.T) {
 		{"127 bytes", 127, 1, 1, nil, 620_000_000_288_758_400},
 		{"1 MiB", 1 << 20, 1, 1, new(int64(120)), 620_002_384_256_220_800},
 		{"two copies without buffer", 256 << 20, 1, 2, new(int64(0)), 1_241_220_703_261_254_400},
-		{"two copies with default buffer", 256 << 20, 1, 2, nil, 1_241_234_662_792_693_130},
+		{"two copies with default buffer", 256 << 20, 1, 2, nil, 1_241_890_760_770_313_440},
 		{"two copies with custom buffer", 256 << 20, 1, 2, new(int64(120)), 1_241_555_732_015_783_920},
 		{"one target with two commits", 2 << 20, 2, 1, nil, 620_016_481_878_123_325},
 		{"partial batch", 1 << 20, 42, 1, new(int64(0)), 1_099_100_138_786_281_600},
@@ -89,6 +89,27 @@ func TestGetUploadCosts_ReadyAfterBuffer(t *testing.T) {
 			approval: maxApproval(),
 		})
 		got, err := svc.GetUploadCosts(t.Context(), common.Address{}, []uint64{256 << 20}, &UploadCostOptions{IsNewDataSet: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := max(buffer-surplus, 0)
+		if got.DepositNeeded.Cmp(bi(want)) != 0 || got.Ready != (want == 0) {
+			t.Errorf("surplus %d: deposit=%s ready=%t, want %d and %t", surplus, got.DepositNeeded, got.Ready, want, want == 0)
+		}
+	}
+}
+
+func TestCalculateMultiContextCosts_ReadyAfterBuffer(t *testing.T) {
+	const lockup = 3 * 620_610_351_630_627_200
+	const rate = 3 * 1_395_953_143_873
+	const buffer = 240 * rate
+	refs := slices.Repeat([]MultiContextRef{{IsNewDataSet: true}}, 3)
+	for _, surplus := range []int64{5 * rate, buffer - 1, buffer, buffer + 1} {
+		svc := buildSvc(t, &mockWS{priceList: fwssPriceList()}, &mockPay{
+			account:  &payments.AccountState{Funds: bi(lockup + surplus)},
+			approval: maxApproval(),
+		})
+		got, err := svc.CalculateMultiContextCosts(t.Context(), common.Address{}, []uint64{256 << 20}, refs, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -166,5 +187,5 @@ func TestMultiContextFundingDoesNotOffsetRateDecreases(t *testing.T) {
 	assertBigIntEquals(t, "post-upload rate", got.RatePerEpoch, bi(260))
 	assertBigIntEquals(t, "increase", got.Lockup.RateDeltaPerEpoch, bi(30))
 	assertBigIntEquals(t, "streaming lockup", got.Lockup.StreamingLockup, bi(30*15))
-	assertBigIntEquals(t, "deposit", got.DepositNeeded, bi(30*15+DefaultBufferEpochs*430))
+	assertBigIntEquals(t, "deposit", got.DepositNeeded, bi(30*15+DefaultMultiContextBufferEpochs*430))
 }

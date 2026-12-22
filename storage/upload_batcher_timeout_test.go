@@ -336,7 +336,7 @@ func TestUploadBatcherRecoversCreateAfterConfirmationTimeout(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		id, err := decodeCreateAndAddIdentity("test", extra, identity.Payer, target.CDNEnabled())
+		id, err := decodeCreateAndAddIdentity("test", extra, identity.Payer, target.CDNEnabled(), ReadPublic)
 		if err != nil || !id.Equal(first.clientDataSetID) {
 			t.Fatalf("pull client data-set ID=%v err=%v, want %v", id, err, first.clientDataSetID)
 		}

@@ -69,7 +69,7 @@ func (g *uploadCallbackGuard) record(name string, value any, stack []byte) {
 		return
 	}
 	g.cancel(errUploadCallbackPanicked)
-	if g.logger != nil {
+	if g.logger != nil && name != "PullAuthorization" {
 		g.logger.Error(g.op+": callback panicked",
 			"callback", name, "panic", fmt.Sprint(value), "stack", string(stack))
 	}
@@ -92,6 +92,15 @@ func (g *uploadCallbackGuard) wrapUploadOptions(opts *UploadOptions) *UploadOpti
 		return nil
 	}
 	wrapped := *opts
+	if opts.PullAuthorization != nil {
+		authorize := opts.PullAuthorization
+		wrapped.PullAuthorization = func(ctx context.Context, request AuthorizationRequest) (string, error) {
+			var header string
+			err := ErrAuthorization
+			g.safeInvoke("PullAuthorization", func() { header, err = authorize(ctx, request) })
+			return header, err
+		}
+	}
 	if opts.OnProgress != nil {
 		onProgress := opts.OnProgress
 		wrapped.OnProgress = func(bytesUploaded int64) {
