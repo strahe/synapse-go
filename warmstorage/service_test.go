@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
 
+	"github.com/strahe/synapse-go/chain"
 	iabi "github.com/strahe/synapse-go/internal/abi"
 	fwssbind "github.com/strahe/synapse-go/internal/contracts/fwss"
 	fwssviewbind "github.com/strahe/synapse-go/internal/contracts/fwssview"
@@ -48,6 +49,8 @@ type mockCaller struct {
 	lastIn                map[string][]byte
 	fwssTargets           map[string]common.Address
 	handlers              map[string]func([]byte) ([]byte, error)
+	blockNumberFn         func() (uint64, error)
+	lastBlock             *big.Int
 	rejectNonZeroCallFrom bool
 	multicallFn           func([]byte) ([]byte, error)
 	multicallSizes        []int
@@ -94,7 +97,14 @@ func (m *mockCaller) CodeAt(_ context.Context, _ common.Address, _ *big.Int) ([]
 	return []byte{0x01}, nil
 }
 
-func (m *mockCaller) CallContract(ctx context.Context, call ethereum.CallMsg, _ *big.Int) ([]byte, error) {
+func (m *mockCaller) BlockNumber(context.Context) (uint64, error) {
+	if m.blockNumberFn != nil {
+		return m.blockNumberFn()
+	}
+	return 42, nil
+}
+
+func (m *mockCaller) CallContract(ctx context.Context, call ethereum.CallMsg, block *big.Int) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -106,6 +116,14 @@ func (m *mockCaller) CallContract(ctx context.Context, call ethereum.CallMsg, _ 
 		return nil, errors.New("calldata too short")
 	}
 	selector := [4]byte{data[0], data[1], data[2], data[3]}
+	m.lastBlock = block
+	if *call.To == chain.Mainnet.Addresses().Multicall3 && len(data) == 4 {
+		want := [4]byte(crypto.Keccak256([]byte("getBlockNumber()")))
+		if handler := m.handlers["getBlockNumber"]; handler != nil && selector == want {
+			return handler(data)
+		}
+		return nil, fmt.Errorf("unexpected Multicall3 method %x", selector)
+	}
 	if [4]byte(m.multicallABI.Methods["aggregate3"].ID) == selector {
 		if m.multicallFn != nil {
 			return m.multicallFn(data)
@@ -326,8 +344,13 @@ func newTestService(t *testing.T) (*Service, *mockCaller) {
 func newTestServiceWithPDP(t *testing.T) (*Service, *mockCaller) {
 	t.Helper()
 	mc := newMockCaller(t)
+	return testPDPService(t, mc), mc
+}
+
+func testPDPService(t *testing.T, client EthClient) *Service {
+	t.Helper()
 	s, err := New(Options{
-		Client:       mc,
+		Client:       client,
 		FWSS:         common.HexToAddress("0x1111111111111111111111111111111111111111"),
 		ViewContract: common.HexToAddress("0x2222222222222222222222222222222222222222"),
 		PDPVerifier:  common.HexToAddress("0x3333333333333333333333333333333333333333"),
@@ -335,7 +358,7 @@ func newTestServiceWithPDP(t *testing.T) (*Service, *mockCaller) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return s, mc
+	return s
 }
 
 func dataSetInfoView(id int64) fwssbind.DataSetInfoViewV2 {
@@ -1340,6 +1363,108 @@ func TestGetActivePieceCount(t *testing.T) {
 	if !slices.Equal(cursors, []string{"0", "4"}) {
 		t.Fatalf("cursors=%v want [0 4]", cursors)
 	}
+}
+
+func TestGetActivePieceCountPinsHeight(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		height    uint64
+		multicall bool
+	}{
+		{"client", 42, false},
+		{"multicall", 57, true},
+		{"genesis", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mc := newMockCaller(t)
+			reads := 0
+			var client EthClient = mc
+			if tc.multicall {
+				client = struct{ EthClient }{mc}
+				mc.handlers["getBlockNumber"] = func([]byte) ([]byte, error) {
+					reads++
+					return new(big.Int).SetUint64(tc.height).FillBytes(make([]byte, 32)), nil
+				}
+			} else {
+				mc.blockNumberFn = func() (uint64, error) {
+					reads++
+					return tc.height, nil
+				}
+			}
+			s := testPDPService(t, client)
+			var heights []string
+			mc.handlers["getActivePiecesByCursor"] = func(data []byte) ([]byte, error) {
+				heights = append(heights, mc.lastBlock.String())
+				method := mc.pdpABI.Methods["getActivePiecesByCursor"]
+				args, err := method.Inputs.Unpack(data[4:])
+				if err != nil {
+					return nil, err
+				}
+				from := 0
+				if len(heights) > 1 && mc.lastBlock == nil {
+					from = 50
+				}
+				start := max(from, int(args[1].(*big.Int).Int64()))
+				end := min(start+int(args[2].(*big.Int).Int64()), from+101)
+				ids := make([]*big.Int, end-start)
+				for i := range ids {
+					ids[i] = big.NewInt(int64(start + i))
+				}
+				return method.Outputs.Pack(make([]pdpbind.CidsCid, len(ids)), ids, end < from+101)
+			}
+			count, err := s.GetActivePieceCount(t.Context(), types.NewBigInt(1))
+			want := fmt.Sprint(tc.height)
+			if err != nil || count.Int64() != 101 || reads != 1 || !slices.Equal(heights, []string{want, want}) {
+				t.Fatalf("count=%v, err=%v, height reads=%d, pages=%v", count, err, reads, heights)
+			}
+		})
+	}
+}
+
+func TestGetActivePieceCountReadFailures(t *testing.T) {
+	rpcErr := errors.New("read failed")
+	t.Run("height", func(t *testing.T) {
+		s, mc := newTestServiceWithPDP(t)
+		mc.blockNumberFn = func() (uint64, error) { return 0, rpcErr }
+		mc.handlers["getBlockNumber"] = func([]byte) ([]byte, error) {
+			t.Fatal("unexpected fallback after BlockNumber error")
+			return nil, nil
+		}
+		n, err := s.GetActivePieceCount(t.Context(), types.NewBigInt(1))
+		if n != nil || !errors.Is(err, rpcErr) || mc.lastIn["getActivePiecesByCursor"] != nil {
+			t.Fatalf("count=%v, err=%v, calls=%v", n, err, mc.lastIn)
+		}
+	})
+	t.Run("multicall height", func(t *testing.T) {
+		mc := newMockCaller(t)
+		s := testPDPService(t, struct{ EthClient }{mc})
+		mc.handlers["getBlockNumber"] = func([]byte) ([]byte, error) { return nil, rpcErr }
+		if n, err := s.GetActivePieceCount(t.Context(), types.NewBigInt(1)); n != nil || !errors.Is(err, rpcErr) {
+			t.Fatalf("count=%v, err=%v", n, err)
+		}
+		overflow := make([]byte, 32)
+		overflow[23] = 1
+		for _, data := range [][]byte{nil, {1}, make([]byte, 33), overflow} {
+			mc.handlers["getBlockNumber"] = func([]byte) ([]byte, error) { return data, nil }
+			n, err := s.GetActivePieceCount(t.Context(), types.NewBigInt(1))
+			if n != nil || err == nil || mc.lastIn["getActivePiecesByCursor"] != nil {
+				t.Fatalf("height %x: count=%v, err=%v, calls=%v", data, n, err, mc.lastIn)
+			}
+		}
+	})
+	t.Run("second page", func(t *testing.T) {
+		s, mc := newTestServiceWithPDP(t)
+		const method = "getActivePiecesByCursor"
+		mc.handlers[method] = func([]byte) ([]byte, error) {
+			delete(mc.handlers, method)
+			mc.errs[method] = rpcErr
+			return mc.pdpABI.Methods[method].Outputs.Pack([]pdpbind.CidsCid{{}}, []*big.Int{big.NewInt(1)}, true)
+		}
+		n, err := s.GetActivePieceCount(t.Context(), types.NewBigInt(1))
+		if n != nil || !errors.Is(err, rpcErr) {
+			t.Fatalf("count=%v, err=%v", n, err)
+		}
+	})
 }
 
 func TestGetActivePieceCount_RejectsMalformedPages(t *testing.T) {

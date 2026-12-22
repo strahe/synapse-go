@@ -12,7 +12,9 @@ import (
 	gethabi "github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	ethtypes "github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/rpc"
 
 	iabi "github.com/strahe/synapse-go/internal/abi"
 	provideridset "github.com/strahe/synapse-go/internal/contracts/provideridset"
@@ -258,10 +260,8 @@ func (s *Service) finalize(ctx context.Context, tx *ethtypes.Transaction, opts [
 	return res, nil
 }
 
-// GetProvider returns the provider by id. Returns an error wrapping
-// ErrNotFound when no such provider exists (contract convention: a zero
-// ServiceProvider address in the returned record). RPC or ABI errors are
-// wrapped and propagated as-is.
+// GetProvider returns the provider by ID or an error wrapping [ErrNotFound]
+// when the provider does not exist.
 func (s *Service) GetProvider(ctx context.Context, providerID types.BigInt) (*ProviderInfo, error) {
 	if err := s.checkInit(); err != nil {
 		return nil, err
@@ -271,6 +271,9 @@ func (s *Service) GetProvider(ctx context.Context, providerID types.BigInt) (*Pr
 	}
 	v, err := s.contract.GetProvider(&bind.CallOpts{Context: ctx}, providerID.Big())
 	if err != nil {
+		if isProviderNotFound(err) {
+			return nil, fmt.Errorf("spregistry.GetProvider: %w", ErrNotFound)
+		}
 		return nil, fmt.Errorf("spregistry.GetProvider: %w", err)
 	}
 	if (v.Info.ServiceProvider == common.Address{}) {
@@ -341,7 +344,7 @@ func (s *Service) IsProviderActive(ctx context.Context, providerID types.BigInt)
 	}
 	ok, err := s.contract.IsProviderActive(&bind.CallOpts{Context: ctx}, providerID.Big())
 	if err != nil {
-		if isProviderExistsError(err) {
+		if isProviderNotFound(err) {
 			return false, nil
 		}
 		return false, fmt.Errorf("spregistry.IsProviderActive: %w", err)
@@ -392,8 +395,8 @@ func (s *Service) GetActiveProviderCount(ctx context.Context) (*big.Int, error) 
 }
 
 // GetPDPProvider returns the provider + decoded PDP offering for providerID.
-// Returns an error wrapping ErrNotFound when the provider has no PDP product
-// registered.
+// Returns an error wrapping [ErrNotFound] when the provider does not exist
+// or has no active PDP product.
 func (s *Service) GetPDPProvider(ctx context.Context, providerID types.BigInt) (*PDPProvider, error) {
 	if err := s.checkInit(); err != nil {
 		return nil, err
@@ -403,7 +406,7 @@ func (s *Service) GetPDPProvider(ctx context.Context, providerID types.BigInt) (
 	}
 	v, err := s.contract.GetProviderWithProduct(&bind.CallOpts{Context: ctx}, providerID.Big(), uint8(ProductTypePDP))
 	if err != nil {
-		if isProviderExistsError(err) {
+		if isProviderNotFound(err) {
 			return nil, fmt.Errorf("spregistry.GetPDPProvider: %w", ErrNotFound)
 		}
 		return nil, fmt.Errorf("spregistry.GetPDPProvider: %w", err)
@@ -448,6 +451,9 @@ func (s *Service) GetPDPProviderByAddress(ctx context.Context, addr common.Addre
 // true the registry filters out inactive providers BEFORE applying offset
 // and limit (matches the contract semantics). opts.Limit must be > 0; use
 // IterateAllPDPProviders for unbounded traversal.
+// Empty registry slots are skipped. Advance by the requested limit while
+// HasMore is true, even on an empty page. A nonempty record with ID zero
+// invalidates the whole page.
 func (s *Service) GetPDPProviders(ctx context.Context, onlyActive bool, opts types.ListOptions) (*PaginatedPDPProviders, error) {
 	if err := s.checkInit(); err != nil {
 		return nil, err
@@ -463,13 +469,19 @@ func (s *Service) GetPDPProviders(ctx context.Context, onlyActive bool, opts typ
 	}
 	out := &PaginatedPDPProviders{HasMore: raw.HasMore, Providers: make([]PDPProvider, 0, len(raw.Providers))}
 	for _, p := range raw.Providers {
+		if p.ProviderId != nil && p.ProviderId.Sign() == 0 {
+			if p.ProviderInfo != (spr.ServiceProviderRegistryStorageServiceProviderInfo{}) ||
+				p.Product.ProductType != 0 || p.Product.IsActive ||
+				len(p.Product.CapabilityKeys) != 0 || len(p.ProductCapabilityValues) != 0 {
+				return nil, errors.New("spregistry.GetPDPProviders: nonempty provider record with zero ID")
+			}
+			continue
+		}
 		dec, err := decodeProviderWithProduct(p)
 		if err != nil {
 			return nil, fmt.Errorf("spregistry.GetPDPProviders: %w", err)
 		}
-		if dec != nil {
-			out.Providers = append(out.Providers, *dec)
-		}
+		out.Providers = append(out.Providers, *dec)
 	}
 	return out, nil
 }
@@ -613,9 +625,6 @@ func (s *Service) SelectActivePDPProviders(ctx context.Context, f ProviderFilter
 			return nil, fmt.Errorf("spregistry.SelectActivePDPProviders: %w", err)
 		}
 		for _, p := range result.Providers {
-			if p.Info.ID.IsZero() {
-				return nil, errors.New("spregistry.SelectActivePDPProviders: provider list contains zero provider ID")
-			}
 			if matchesFilter(p, f, excludeSet) {
 				all = append(all, p)
 			}
@@ -723,10 +732,36 @@ func hasActivePDPProduct(v spr.ServiceProviderRegistryStorageProviderWithProduct
 	return v.Product.IsActive && len(v.Product.CapabilityKeys) > 0
 }
 
-func isProviderExistsError(err error) bool {
-	if err == nil {
-		return false
+func isProviderNotFound(err error) bool {
+	if rpcErr, ok := errors.AsType[rpc.DataError](err); ok {
+		raw := rpcErr.ErrorData()
+		encoded, ok := raw.(string)
+		if raw != nil && !ok {
+			return false
+		}
+		if encoded != "" && !strings.EqualFold(encoded, "0x") {
+			data, decodeErr := hexutil.Decode(encoded)
+			if decodeErr != nil {
+				return false
+			}
+			reason, unpackErr := gethabi.UnpackRevert(data)
+			return unpackErr == nil && isMissingProviderReason(reason)
+		}
 	}
-	msg := err.Error()
-	return strings.Contains(msg, "Provider does not exist") || strings.Contains(msg, "Provider not found")
+	for ; err != nil; err = errors.Unwrap(err) {
+		msg := err.Error()
+		if reason, ok := strings.CutPrefix(msg, "execution reverted: "); ok {
+			return isMissingProviderReason(reason)
+		}
+		if strings.HasPrefix(msg, "message execution failed (exit=[") {
+			_, rest, ok := strings.Cut(msg, "], revert reason=[Error(")
+			reason, _, closed := strings.Cut(rest, ")]")
+			return ok && closed && isMissingProviderReason(reason)
+		}
+	}
+	return false
+}
+
+func isMissingProviderReason(reason string) bool {
+	return reason == "Provider does not exist" || reason == "Provider not found"
 }

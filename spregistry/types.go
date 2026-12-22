@@ -44,10 +44,11 @@ type PDPOffering struct {
 	// Optional capabilities (present only if the provider set them).
 	IPNIPiece  bool
 	IPNIIPFS   bool
-	IPNIPeerID string // base58btc-encoded peer id; empty if absent
+	IPNIPeerID string // base58btc multibase string including the "z" prefix, empty if absent
 
 	// Any additional capabilities declared by the provider. Keys are
-	// the raw on-chain strings; values are the raw bytes (NOT decoded).
+	// the raw on-chain strings; values are the raw bytes. Writes use only
+	// the separately supplied extras for these capabilities.
 	ExtraCapabilities map[string][]byte
 }
 

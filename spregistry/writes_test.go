@@ -1,6 +1,7 @@
 package spregistry
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -620,6 +621,32 @@ func TestUpdatePDPProduct_EncodesCalldata(t *testing.T) {
 	}
 	if args[0].(uint8) != uint8(ProductTypePDP) {
 		t.Errorf("productType = %d", args[0])
+	}
+}
+
+func TestUpdatePDPProduct_PeerIDRoundTrip(t *testing.T) {
+	peer := mustHex(t, "00240801122044419f375a0ea0f06cdb991441b26590344c2e1d607846e8b321981b3f67a667")
+	for _, key := range []string{CapIPNIPeerID, CapIPNIPeerIDLegacyUC} {
+		t.Run(key, func(t *testing.T) {
+			s, backend := newWriteTestService(t)
+			raw := pdpProviderFixture(2, common.HexToAddress("0x02"), "sp")
+			raw.Product.CapabilityKeys = append(raw.Product.CapabilityKeys, key, "capacityTiB")
+			raw.ProductCapabilityValues = append(raw.ProductCapabilityValues, peer, []byte{5})
+			backend.set(t, "getProviderWithProduct", raw)
+			p, err := s.GetPDPProvider(t.Context(), types.NewBigInt(2))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.Offering.ServiceURL = "https://new.example.com"
+			if _, err := s.UpdatePDPProduct(t.Context(), p.Offering, nil); err != nil {
+				t.Fatal(err)
+			}
+			_, args := decodeLastSentCalldata(t, backend)
+			caps := CapabilitiesListToMap(args[1].([]string), args[2].([][]byte))
+			if !bytes.Equal(caps[CapIPNIPeerID], peer) || caps[CapIPNIPeerIDLegacyUC] != nil || caps["capacityTiB"] != nil {
+				t.Fatalf("unexpected capabilities after update: %v", caps)
+			}
+		})
 	}
 }
 

@@ -3,6 +3,7 @@ package spregistry
 import (
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"math/big"
 	"reflect"
 	"strings"
@@ -111,17 +112,34 @@ func TestEncodePDPCapabilities_IPNIFlags(t *testing.T) {
 	}
 }
 
-func TestEncodePDPCapabilities_IPNIPeerIDNotEncoded(t *testing.T) {
+func TestEncodePDPCapabilities_IPNIPeerID(t *testing.T) {
 	off := sampleOffering()
-	off.IPNIPeerID = "ignored-on-encode"
+	off.IPNIPeerID = "z12D3KooWJvMu1LgoNwCangTPXG3rRW7GfT85Kk4HrxjBEmog5Z3L"
+	extras := make(map[string]string)
+	for i := range 16 {
+		extras[fmt.Sprintf("extra%d", i)] = "value"
+	}
 
-	keys, _, err := EncodePDPCapabilities(off, nil)
+	keys, vals, err := EncodePDPCapabilities(off, extras)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	for _, k := range keys {
-		if k == CapIPNIPeerID || k == CapIPNIPeerIDLegacyUC {
-			t.Errorf("ipniPeerId unexpectedly encoded at key %q", k)
+	peer := mustHex(t, "00240801122087425c4236527206164ed064faacedd7577c999552a0bcf76e1a7a81939d9b57")
+	if got := CapabilitiesListToMap(keys, vals)[CapIPNIPeerID]; !reflect.DeepEqual(got, peer) {
+		t.Fatalf("ipniPeerId = %x, want %x", got, peer)
+	}
+	extras["another"] = "value"
+	if _, _, err := EncodePDPCapabilities(off, extras); !errors.Is(err, ErrInvalidOffering) {
+		t.Fatalf("25 capabilities: got %v, want ErrInvalidOffering", err)
+	}
+}
+
+func TestEncodePDPCapabilities_InvalidIPNIPeerID(t *testing.T) {
+	for _, id := range []string{"z", "z0", "f0012", "12D3KooW", "z" + strings.Repeat("1", 129)} {
+		off := sampleOffering()
+		off.IPNIPeerID = id
+		if _, _, err := EncodePDPCapabilities(off, nil); !errors.Is(err, ErrInvalidOffering) {
+			t.Errorf("IPNIPeerID %q: got %v, want ErrInvalidOffering", id, err)
 		}
 	}
 }
