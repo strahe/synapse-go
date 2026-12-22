@@ -23,8 +23,8 @@ const (
 	readMetadataKey          = "read"
 )
 
-// WithReadMode sets the read mode for a new data set. A conflicting read
-// metadata value is invalid. Existing data sets use their on-chain mode.
+// WithReadMode sets the read mode for new data sets. An explicit mode must
+// match any "read" metadata and the on-chain policy of a bound data set.
 func WithReadMode(mode ReadMode) ContextOption {
 	return func(c *contextCore) { c.readMode = mode }
 }

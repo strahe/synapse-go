@@ -84,23 +84,47 @@ func (s *Service) NewProviderContext(ctx context.Context, providerID types.BigIn
 	if err := s.validateProviderContext(op, storageCtx, providerID); err != nil {
 		return nil, err
 	}
-	if err := validateTargetReadMode(op, storageCtx, resolved.ReadMode); err != nil {
-		return nil, err
-	}
-	return storageCtx.withCDNPreference(opts.WithCDN, opts.DataSetMetadata), nil
+	return storageCtx.withBindingOptions(op, resolved.ReadMode, opts.DataSetMetadata, opts.WithCDN == nil)
 }
 
-// Preserve whether CDN was requested when this provider is later bound
-// to an existing data set with its own access policy.
-func (c *ProviderContext) withCDNPreference(preference *bool, metadata map[string]string) *ProviderContext {
+// A factory may share a provider across calls. Keep explicit read and CDN
+// constraints on the returned context for a later ForDataSet binding.
+func (c *ProviderContext) withBindingOptions(op string, mode ReadMode, metadata map[string]string, inheritCDN bool) (*ProviderContext, error) {
+	read, supplied := metadata[readMetadataKey]
+	if supplied && mode == "" {
+		parsed, err := parseReadMode(read)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", op, err)
+		}
+		mode = parsed
+	}
+	if err := validateTargetReadMode(op, c, mode); err != nil {
+		return nil, err
+	}
 	_, marked := metadata[cdnMetadataKey]
-	inherited := c.core.withCDN && preference == nil && !marked
-	if c.core.cdnInherited == inherited {
-		return c
+	inherited := c.core.withCDN && inheritCDN && !marked
+	explicit := c.core.readExplicit || mode != ""
+	current, present := c.core.dataSetMetadata[readMetadataKey]
+	restoreRead := supplied && (!present || current != read)
+	if !restoreRead && c.core.cdnInherited == inherited && c.core.readExplicit == explicit {
+		return c, nil
 	}
 	core := *c.core
 	core.cdnInherited = inherited
-	return &ProviderContext{core: &core}
+	core.readExplicit = explicit
+	if restoreRead {
+		md := c.DataSetMetadata()
+		if md == nil {
+			md = make(map[string]string, 1)
+		}
+		md[readMetadataKey] = read
+		normalized, _, err := normalizedDataSetMetadata(md, core.withCDN, core.readMode)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", op, err)
+		}
+		core.dataSetMetadata = normalized
+	}
+	return &ProviderContext{core: &core}, nil
 }
 
 // NewDataSetContext opens an existing data set owned by the Service payer.
@@ -170,10 +194,7 @@ func (s *Service) SelectProviderContext(ctx context.Context, opts SelectProvider
 	if err := validateExcludedStorageContexts(op, []StorageContext{storageCtx}, resolved.ExcludeProviderIDs); err != nil {
 		return nil, err
 	}
-	if err := validateTargetReadMode(op, storageCtx, resolved.ReadMode); err != nil {
-		return nil, err
-	}
-	return storageCtx.withCDNPreference(opts.WithCDN, opts.DataSetMetadata), nil
+	return storageCtx.withBindingOptions(op, resolved.ReadMode, opts.DataSetMetadata, opts.WithCDN == nil)
 }
 
 // SelectUploadContexts selects targets for Prepare and UploadToContexts. A
@@ -207,11 +228,13 @@ func (s *Service) SelectUploadContexts(ctx context.Context, opts SelectUploadCon
 		if err != nil {
 			return nil, fmt.Errorf("%s: contexts[%d]: %w", op, i, err)
 		}
-		if err := validateTargetReadMode(op, resolvedTarget, resolved.ReadMode); err != nil {
-			return nil, err
-		}
 		if provider, ok := resolvedTarget.(*ProviderContext); ok {
-			resolvedTarget = provider.withCDNPreference(opts.WithCDN, opts.DataSetMetadata)
+			resolvedTarget, err = provider.withBindingOptions(op, resolved.ReadMode, opts.DataSetMetadata, opts.WithCDN == nil)
+		} else {
+			err = validateTargetReadMode(op, resolvedTarget, resolved.ReadMode)
+		}
+		if err != nil {
+			return nil, err
 		}
 		result.Contexts[i] = resolvedTarget
 	}

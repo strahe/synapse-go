@@ -72,8 +72,10 @@ func TestServiceResolverSelectUploadContexts_ExactMetadata(t *testing.T) {
 	for _, tt := range []struct {
 		name               string
 		includeMatchingSet bool
+		mode               ReadMode
 	}{
 		{name: "reuses exact match over active mismatched set", includeMatchingSet: true},
+		{name: "explicit public reuses an unmarked set", includeMatchingSet: true, mode: ReadPublic},
 		{name: "returns unbound context without an exact match"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -116,8 +118,9 @@ func TestServiceResolverSelectUploadContexts_ExactMetadata(t *testing.T) {
 
 			withCDN := true
 			selection, err := resolver.SelectUploadContexts(t.Context(), SelectUploadContextsOptions{
-				Copies:  1,
-				WithCDN: &withCDN,
+				Copies:   1,
+				ReadMode: tt.mode,
+				WithCDN:  &withCDN,
 			})
 			if err != nil {
 				t.Fatalf("SelectUploadContexts: %v", err)
@@ -423,5 +426,40 @@ func TestServiceResolver_MetadataFetchErrorRejectsReuse(t *testing.T) {
 	})
 	if !errors.Is(err, want) {
 		t.Fatalf("ResolveUploadContexts err=%v want %v", err, want)
+	}
+}
+
+func TestResolverKeepsInheritedCDNOnSharedContext(t *testing.T) {
+	ref := testDataSetRef(testID(42), testID(7))
+	src := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithCDN(true),
+		WithFWSSDataSetReader(restrictedSnapshot{defaultTermsReader{ref: ref}}))
+	svc := newTestService()
+	svc.defaultWithCDN = true
+	svc.contextResolver = &fakeContextResolver{providerFn: func(context.Context, types.BigInt, NewProviderContextOptions) (*ProviderContext, error) {
+		return src, nil
+	}}
+	cached, err := svc.NewProviderContext(t.Context(), ref.ProviderID(), NewProviderContextOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := newTestServiceResolver(t, serviceResolverFixture{activeProviders: []spregistry.PDPProvider{testPDPProvider(ref.ProviderID(), src.ServiceURL())}})
+	r.newContext = func(Provider, ContextFactoryOptions) (*ProviderContext, error) { return cached, nil }
+	for _, cdn := range []*bool{nil, new(true), nil} {
+		provider, err := r.ResolveProviderContext(t.Context(), ref.ProviderID(), NewProviderContextOptions{WithCDN: cdn})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bound, err := provider.ForDataSet(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target, err := bound.resolveReadMode(t.Context())
+		if cdn == nil {
+			if err != nil || target.CDNEnabled() {
+				t.Fatalf("inherited CDN: target=%v error=%v", target, err)
+			}
+		} else if !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("explicit CDN: %v", err)
+		}
 	}
 }

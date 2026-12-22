@@ -516,14 +516,8 @@ func (r *ServiceResolver) buildProviderContext(op string, provider Provider, opt
 	if _, bound := providerCtx.DataSetRef(); bound {
 		return nil, fmt.Errorf("%s: %w: factory returned bound context", op, ErrInvalidArgument)
 	}
-	mode, err := readModeFromMetadata(opts.DataSetMetadata)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", op, err)
-	}
-	if err := validateTargetReadMode(op, providerCtx, mode); err != nil {
-		return nil, err
-	}
-	return providerCtx, nil
+	inheritCDN := providerCtx.core.cdnInherited && !opts.WithCDN
+	return providerCtx.withBindingOptions(op, opts.ReadMode, opts.DataSetMetadata, inheritCDN)
 }
 
 func (r *ServiceResolver) buildStorageContexts(op string, selections []resolvedUploadContext, opts SelectUploadContextsOptions) ([]StorageContext, error) {
