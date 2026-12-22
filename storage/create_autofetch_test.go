@@ -119,7 +119,7 @@ func TestValidateUploadContextsWritable_DoesNotMutateImmutableTarget(t *testing.
 
 	svc := newTestService()
 	svc.dsReader = reader
-	if err := svc.validateUploadContextsWritable(context.Background(), []StorageContext{dataSetCtx}); err != nil {
+	if _, err := svc.resolveUploadTargets(context.Background(), "test", []StorageContext{dataSetCtx}, ""); err != nil {
 		t.Fatalf("validateUploadContextsWritable: %v", err)
 	}
 	if reader.calls != 1 || !reader.gotID.Equal(dataSetID) {

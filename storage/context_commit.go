@@ -258,18 +258,11 @@ func (c *DataSetContext) waitForSubmission(ctx context.Context, submission Commi
 }
 
 func (c *contextCore) resolveWritableTarget(ctx context.Context, op string, ref *DataSetRef) (*contextCore, error) {
-	if ref == nil || c.readConfirmed {
+	if ref == nil || c.binding != nil {
 		return c, c.validateWritableDataSet(ctx, op, ref)
 	}
-	info, metadata, err := readDataSetSnapshot(ctx, c.dataSetReader, ref.dataSetID)
+	target, err := (&DataSetContext{core: c, ref: *ref}).resolveTransfer(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", op, err)
-	}
-	target, err := (&DataSetContext{core: c, ref: *ref}).bindReadMode(info, metadata)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", op, err)
-	}
-	if err := validateUploadRecord(ref.dataSetID, info); err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
 	return target.core, target.core.validateDataSet(ctx, op, ref)

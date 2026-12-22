@@ -148,6 +148,9 @@ func (p *uploadPipeline) pullSecondary(index int) {
 		for attemptsUsed < p.service.maxSecondaryAttempts && p.ctx.Err() == nil {
 			selection, err := p.selectReplacement()
 			if err != nil {
+				if errors.Is(err, errMissingSnapshotReader) {
+					p.recordPullFailure(slot, types.BigInt{}, CopyStagePresign, err)
+				}
 				return
 			}
 			attemptsUsed++
@@ -160,6 +163,9 @@ func (p *uploadPipeline) pullSecondary(index int) {
 					providerID = selection.target.ProviderID()
 				}
 				p.recordPullFailure(slot, providerID, CopyStagePresign, selection.err)
+				if errors.Is(selection.err, errMissingSnapshotReader) {
+					return
+				}
 				continue
 			}
 			slot.target = selection.target
@@ -203,7 +209,7 @@ func (p *uploadPipeline) selectReplacement() (uploadReplacement, error) {
 	validationErr := p.service.validateUploadReplacement(p.op, target, p.usedProviders, excluded)
 	if validationErr == nil {
 		targets := []StorageContext{target}
-		_, validationErr = resolveTargetModes(p.ctx, p.op, targets, mode)
+		_, validationErr = p.service.resolveUploadTargets(p.ctx, p.op, targets, mode)
 		target = targets[0]
 	}
 	if !isNilStorageContext(target) {
@@ -233,7 +239,7 @@ func (p *uploadPipeline) pullAttempt(index int) bool {
 	defer transfer.end()
 	if err != nil {
 		p.recordPullFailure(slot, target.ProviderID(), CopyStagePresign, err)
-		return false
+		return errors.Is(err, errMissingSnapshotReader)
 	}
 	if err := p.ctx.Err(); err != nil {
 		p.recordPullFailure(slot, target.ProviderID(), CopyStagePull, err)

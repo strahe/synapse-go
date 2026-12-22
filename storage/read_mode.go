@@ -84,10 +84,12 @@ type DataSetSnapshotReader interface {
 	GetDataSetWithMetadata(context.Context, types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error)
 }
 
+var errMissingSnapshotReader = fmt.Errorf("%w: a DataSetSnapshotReader is required", ErrUninitialized)
+
 func readDataSetSnapshot(ctx context.Context, reader any, id types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
 	r, ok := reader.(DataSetSnapshotReader)
 	if !ok || normalizeOptional(r) == nil {
-		return nil, nil, fmt.Errorf("%w: a DataSetSnapshotReader is required for data set %s", ErrUninitialized, id)
+		return nil, nil, fmt.Errorf("%w for data set %s", errMissingSnapshotReader, id)
 	}
 	info, md, err := r.GetDataSetWithMetadata(ctx, id)
 	if err != nil {
@@ -99,10 +101,35 @@ func readDataSetSnapshot(ctx context.Context, reader any, id types.BigInt) (*war
 	return info, md, nil
 }
 
-func (c *ProviderContext) bindSnapshot(ref DataSetRef, metadata map[string]string) (*DataSetContext, error) {
+// A binding retains ownership independently of local signing authority.
+// A negative write decision survives opening the data set for reads.
+type dataSetBinding struct {
+	payer       common.Address
+	endEpoch    types.Epoch
+	unsupported bool
+}
+
+func (c *contextCore) expectedPayer() common.Address {
+	if c.binding != nil {
+		return c.binding.payer
+	}
+	return c.payer
+}
+
+func (c *contextCore) checkBoundWrite(ref DataSetRef) error {
+	if c.binding == nil {
+		return fmt.Errorf("%w: unconfirmed data set %s", ErrUninitialized, ref.dataSetID)
+	}
+	return validateUploadTerms(ref.dataSetID, c.binding.endEpoch, !c.binding.unsupported)
+}
+
+func (c *ProviderContext) bindSnapshot(ref DataSetRef, metadata map[string]string, binding dataSetBinding) (*DataSetContext, error) {
 	target, err := c.ForDataSet(ref)
 	if err != nil {
 		return nil, err
+	}
+	if c.core.payer != (common.Address{}) && c.core.payer != binding.payer {
+		return nil, fmt.Errorf("%w: payer does not match data set %s", ErrInvalidArgument, ref.dataSetID)
 	}
 	mode, err := readModeFromMetadata(metadata)
 	if err != nil {
@@ -119,7 +146,7 @@ func (c *ProviderContext) bindSnapshot(ref DataSetRef, metadata map[string]strin
 	core.readMode = mode
 	core.dataSetMetadata = cloneStringMap(metadata)
 	target.core = &core
-	core.readConfirmed = true
+	core.binding = &binding
 	return target, nil
 }
 
@@ -127,7 +154,7 @@ func (c *DataSetContext) resolveReadMode(ctx context.Context) (*DataSetContext, 
 	if c == nil || c.core == nil {
 		return nil, fmt.Errorf("%w: nil data set context", ErrInvalidArgument)
 	}
-	if c.core.readConfirmed {
+	if c.core.binding != nil {
 		return c, nil
 	}
 	info, md, err := readDataSetSnapshot(ctx, c.core.dataSetReader, c.ref.dataSetID)
@@ -135,6 +162,17 @@ func (c *DataSetContext) resolveReadMode(ctx context.Context) (*DataSetContext, 
 		return nil, err
 	}
 	return c.bindReadMode(info, md)
+}
+
+func (c *DataSetContext) resolveTransfer(ctx context.Context) (*DataSetContext, error) {
+	target, err := c.resolveReadMode(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := target.core.checkBoundWrite(target.ref); err != nil {
+		return nil, err
+	}
+	return target, nil
 }
 
 func (ref DataSetRef) validateIdentity(info *warmstorage.DataSetInfo, payer common.Address) error {
@@ -145,10 +183,12 @@ func (ref DataSetRef) validateIdentity(info *warmstorage.DataSetInfo, payer comm
 }
 
 func (c *DataSetContext) bindReadMode(info *warmstorage.DataSetInfo, md map[string]string) (*DataSetContext, error) {
-	if err := c.ref.validateIdentity(info, c.core.payer); err != nil {
+	if err := c.ref.validateIdentity(info, c.core.expectedPayer()); err != nil {
 		return nil, err
 	}
-	return (&ProviderContext{core: c.core}).bindSnapshot(c.ref, md)
+	return (&ProviderContext{core: c.core}).bindSnapshot(c.ref, md, dataSetBinding{
+		payer: info.Payer, endEpoch: info.PDPEndEpoch, unsupported: !info.HasDefaultStorageTerms(),
+	})
 }
 
 func resolveTarget(ctx context.Context, target StorageContext) (StorageContext, error) {

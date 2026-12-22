@@ -162,7 +162,7 @@ func TestForDataSetUsesIndependentChainModes(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if (got.core.readMode == ReadRestricted) != (id == 43) || !got.core.readConfirmed || bound.core.readConfirmed || provider.core.readMode != ReadPublic {
+		if (got.core.readMode == ReadRestricted) != (id == 43) || got.core.binding == nil || bound.core.binding != nil || provider.core.readMode != ReadPublic {
 			t.Fatalf("data set %d resolved to %q or changed the source", id, got.core.readMode)
 		}
 	}

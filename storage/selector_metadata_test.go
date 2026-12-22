@@ -245,8 +245,8 @@ func TestServiceResolverOpensWithChainMetadata(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !got.core.readConfirmed || got.CDNEnabled() || !maps.Equal(got.DataSetMetadata(), tt.metadata) {
-				t.Fatalf("confirmed=%v CDN=%v metadata=%v", got.core.readConfirmed, got.CDNEnabled(), got.DataSetMetadata())
+			if got.core.binding == nil || got.CDNEnabled() || !maps.Equal(got.DataSetMetadata(), tt.metadata) {
+				t.Fatalf("confirmed=%v CDN=%v metadata=%v", got.core.binding != nil, got.CDNEnabled(), got.DataSetMetadata())
 			}
 		})
 	}

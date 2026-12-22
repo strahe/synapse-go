@@ -132,7 +132,7 @@ type contextCore struct {
 	dataSetMetadata map[string]string
 	readMode        ReadMode
 	readExplicit    bool
-	readConfirmed   bool
+	binding         *dataSetBinding
 
 	// Optional read/write collaborators used by lifecycle methods that read
 	// PDP/FWSS state (GetScheduledRemovals, PieceStatus, DeletePiece by CID,
@@ -368,7 +368,7 @@ func (c *ProviderContext) Store(ctx context.Context, r io.Reader, opts *StoreOpt
 
 // Store streams data to the provider and waits for it to be parked.
 func (c *DataSetContext) Store(ctx context.Context, r io.Reader, opts *StoreOptions) (*StoreResult, error) {
-	target, err := c.resolveReadMode(ctx)
+	target, err := c.resolveTransfer(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -637,7 +637,7 @@ func (c *DataSetContext) Pull(ctx context.Context, req PullRequest) (*PullResult
 }
 
 func (c *DataSetContext) pull(ctx context.Context, req PullRequest, failWhenQueueFull bool) (*PullResult, error) {
-	target, err := c.resolveReadMode(ctx)
+	target, err := c.resolveTransfer(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -659,7 +659,7 @@ func (c *DataSetContext) SubmitPull(ctx context.Context, req PullRequest) (*Pull
 	if c == nil || c.core == nil {
 		return nil, fmt.Errorf("storage.DataSetContext.SubmitPull: %w: nil context", ErrInvalidArgument)
 	}
-	target, err := c.resolveReadMode(ctx)
+	target, err := c.resolveTransfer(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -852,7 +852,10 @@ func (c *contextCore) validateWritableDataSet(ctx context.Context, op string, re
 	if ref == nil {
 		return nil
 	}
-	if err := checkUploadDataSet(ctx, c.dataSetReader, c.payer, *ref); err != nil {
+	if err := c.checkBoundWrite(*ref); err != nil {
+		return fmt.Errorf("%s: %w", op, err)
+	}
+	if err := checkUploadDataSet(ctx, c.dataSetReader, c.expectedPayer(), *ref); err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
 	return c.validateDataSet(ctx, op, ref)
@@ -876,7 +879,7 @@ func (c *ProviderContext) PieceURL(pieceCID cid.Cid) string {
 // A manually bound context without a confirmed read policy returns an empty
 // string. Use [Service.NewDataSetContext] to resolve the policy on open.
 func (c *DataSetContext) PieceURL(pieceCID cid.Cid) string {
-	if !c.core.readConfirmed {
+	if c.core.binding == nil {
 		return ""
 	}
 	return c.core.pieceURLFor(pieceCID)

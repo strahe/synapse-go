@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -75,6 +77,91 @@ func TestRestrictedSelectionUsesCallerBudgetForSnapshots(t *testing.T) {
 			t.Fatal("slow snapshot caused selection to skip a reusable data set")
 		}
 	})
+}
+
+func TestRestrictedSelectionRequiresSnapshotReaderForReusableDataSet(t *testing.T) {
+	r := newSnapshotProbeResolver(t, 1, nil)
+	r.warmStorage = struct{ DataSetCatalog }{r.warmStorage}
+	var calls atomic.Int32
+	source := r.spRegistry.(*fakePDPProviderSource)
+	source.fixture.activeProviderCalls = &calls
+	source.fixture.activeProviders[0] = testPDPProvider(testID(1), "https://timeout.example.com")
+	ctx := t.Context()
+	_, err := r.ResolveUploadContexts(ctx, SelectUploadContextsOptions{Copies: 1, ReadMode: ReadRestricted})
+	if !errors.Is(err, ErrUninitialized) || calls.Load() != 1 {
+		t.Errorf("primary selection: %v, attempts=%d", err, calls.Load())
+	}
+	_, err = r.SelectReplacement(ctx, SelectProviderContextOptions{ReadMode: ReadRestricted})
+	if !errors.Is(err, ErrUninitialized) {
+		t.Errorf("replacement selection: %v", err)
+	}
+
+	// Only the provider without a data set is eligible for the primary.
+	r.endorsements = &fakeEndorsedProviderSource{fixture: serviceResolverFixture{
+		endorsementsSet: true, endorsedProviderIDs: []types.BigInt{testID(2)},
+	}}
+	_, err = r.ResolveUploadContexts(ctx, SelectUploadContextsOptions{Copies: 2, ReadMode: ReadRestricted})
+	if !errors.Is(err, ErrUninitialized) {
+		t.Errorf("secondary selection: %v", err)
+	}
+}
+
+func TestRestrictedSelectionIgnoresUnneededSnapshotFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newSnapshotProbeResolver(t, 2, func(ctx context.Context, id types.BigInt) error {
+			if id.Equal(testID(1)) {
+				time.Sleep(time.Second)
+				return ctx.Err()
+			}
+			return errMissingSnapshotReader
+		})
+		targets, err := r.ResolveUploadContexts(t.Context(), SelectUploadContextsOptions{Copies: 1, ReadMode: ReadRestricted})
+		if err != nil || len(targets) != 1 || !targets[0].ProviderID().Equal(testID(1)) {
+			t.Fatalf("targets=%v err=%v", targets, err)
+		}
+	})
+}
+
+type missingSnapshotResolver struct {
+	*fakeResolver
+}
+
+func (r missingSnapshotResolver) SelectReplacement(context.Context, SelectProviderContextOptions) (StorageContext, error) {
+	r.replacementCalls++
+	return nil, errMissingSnapshotReader
+}
+
+func TestUploadStopsReplacingOnMissingSnapshotReader(t *testing.T) {
+	for _, stage := range []string{"selection", "validation", "presign"} {
+		t.Run(stage, func(t *testing.T) {
+			targets, _ := pipelineTestTargets(t, 4)
+			targets[1].(*fakeUploadContext).pullFn = func(context.Context, PullRequest) (*PullResult, error) {
+				return nil, errors.New("pull unavailable")
+			}
+			fake := &fakeResolver{contexts: targets[:2], replacements: targets[2:]}
+			var resolver UploadResolver = fake
+			switch stage {
+			case "selection":
+				resolver = missingSnapshotResolver{fake}
+			case "validation":
+				target, err := testProviderContextWithID(t, testID(3), serviceTestIdentity()).ForDataSet(testCommitDataSetRef(3, 13))
+				if err != nil {
+					t.Fatal(err)
+				}
+				fake.replacements[0] = target
+			case "presign":
+				targets[2].(*fakeUploadContext).presignFn = func(context.Context, []PieceInput) ([]byte, error) {
+					return nil, errMissingSnapshotReader
+				}
+			}
+			service := mustNewService(t, Options{Resolver: resolver, MaxSecondaryAttempts: 3})
+			got, err := service.Upload(t.Context(), strings.NewReader("data"), &UploadOptions{Copies: 2})
+			if err != nil || got == nil || !got.PartialSuccess() || got.Copies[0].Role != CopyRolePrimary ||
+				fake.replacementCalls != 1 || len(got.FailedAttempts) != 2 || !errors.Is(got.FailedAttempts[1].Err, ErrUninitialized) {
+				t.Fatalf("result=%+v replacements=%d err=%v", got, fake.replacementCalls, err)
+			}
+		})
+	}
 }
 
 func TestRestrictedSelectionRetriesTransientSnapshotError(t *testing.T) {

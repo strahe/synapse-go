@@ -114,7 +114,7 @@ func TestServiceNewDataSetContextValidatesReturnedTarget(t *testing.T) {
 	providerID := testProvider().ID
 	dataSetID := types.NewBigInt(42)
 	provider := mustWritableProviderContext(t, &fakePDPProviderClient{})
-	want, err := provider.bindSnapshot(testDataSetRef(dataSetID, types.BigInt{}), map[string]string{})
+	want, err := provider.bindSnapshot(testDataSetRef(dataSetID, types.BigInt{}), map[string]string{}, dataSetBinding{payer: testPayer()})
 	if err != nil {
 		t.Fatal(err)
 	}

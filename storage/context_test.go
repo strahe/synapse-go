@@ -171,7 +171,7 @@ func mustWritableProviderContext(t *testing.T, client pdpProviderClient, opts ..
 func mustDataSetContext(t *testing.T, client pdpProviderClient, ref DataSetRef, opts ...ContextOption) *DataSetContext {
 	t.Helper()
 	provider := mustProviderContext(t, client, opts...)
-	c, err := provider.bindSnapshot(ref, provider.DataSetMetadata())
+	c, err := provider.bindSnapshot(ref, provider.DataSetMetadata(), dataSetBinding{payer: testPayer()})
 	if err != nil {
 		t.Fatalf("NewDataSetContext: %v", err)
 	}

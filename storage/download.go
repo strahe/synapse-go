@@ -238,7 +238,7 @@ func (r *ServiceResolver) downloadDataSet(ctx context.Context, dataSetID types.B
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, errors.Join(cdnErr, err))
 	}
-	target, err := providerCtx.bindSnapshot(ref, metadata)
+	target, err := (&DataSetContext{core: providerCtx.core, ref: ref}).bindReadMode(dataSet, metadata)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}

@@ -463,7 +463,7 @@ func (s *Service) Upload(ctx context.Context, r io.Reader, opts *UploadOptions) 
 		return nil, err
 	}
 	contexts = append([]StorageContext(nil), contexts...)
-	if _, err := resolveTargetModes(ctx, op, contexts, opts.ReadMode); err != nil {
+	if _, err := s.resolveUploadTargets(ctx, op, contexts, opts.ReadMode); err != nil {
 		return nil, uploadBatchContextError(ctx, err)
 	}
 	if err := s.validateUploadContextsWritable(ctx, contexts); err != nil {
@@ -499,7 +499,7 @@ func (s *Service) UploadToContexts(ctx context.Context, r io.Reader, contexts []
 	if err := s.validateStorageContexts(op, contexts); err != nil {
 		return nil, err
 	}
-	mode, err := resolveTargetModes(ctx, op, contexts, "")
+	mode, err := s.resolveUploadTargets(ctx, op, contexts, "")
 	if err != nil {
 		return nil, uploadBatchContextError(ctx, err)
 	}
@@ -529,27 +529,50 @@ func (s *Service) validateUploadContextsWritable(ctx context.Context, contexts [
 		if err := target.checkUploadSupport(ctx); err != nil {
 			return fmt.Errorf("target %d: %w", i, err)
 		}
-		ref, bound := target.DataSetRef()
-		if !bound {
-			if s.uploadBatcher != nil {
-				if err := s.uploadBatcher.checkSharedUpload(ctx, target); err != nil {
-					return err
-				}
+		if _, bound := target.DataSetRef(); !bound && s.uploadBatcher != nil {
+			if err := s.uploadBatcher.checkSharedUpload(ctx, target); err != nil {
+				return err
 			}
-			continue
-		}
-		reader := target.dataSetReader()
-		if err := checkUploadDataSet(ctx, reader, s.payerAddr, ref); err != nil {
-			return err
-		}
-		if s.dsReader == nil || (reflect.ValueOf(reader).Comparable() && s.dsReader == reader) {
-			continue
-		}
-		if err := checkUploadDataSet(ctx, s.dsReader, s.payerAddr, ref); err != nil {
-			return err
 		}
 	}
 	return nil
+}
+
+// resolveUploadTargets works on the operation's copy of the target slice.
+// A fresh snapshot already includes this reader's writable record.
+func (s *Service) resolveUploadTargets(ctx context.Context, op string, contexts []StorageContext, want ReadMode) (ReadMode, error) {
+	for i, target := range contexts {
+		ref, bound := target.DataSetRef()
+		if !bound {
+			continue
+		}
+		reader := target.dataSetReader()
+		fresh := false
+		if ds, ok := target.(*DataSetContext); ok {
+			resolved, err := ds.resolveTransfer(ctx)
+			if err != nil {
+				return "", fmt.Errorf("%s: target %d: %w", op, i, err)
+			}
+			contexts[i] = resolved
+			fresh = ds.core.binding == nil
+		}
+		if !fresh {
+			if err := checkUploadDataSet(ctx, reader, s.payerAddr, ref); err != nil {
+				return "", fmt.Errorf("%s: target %d: %w", op, i, err)
+			}
+		}
+		if s.dsReader == nil || sameDataSetReader(reader, s.dsReader) {
+			continue
+		}
+		if err := checkUploadDataSet(ctx, s.dsReader, s.payerAddr, ref); err != nil {
+			return "", fmt.Errorf("%s: target %d: %w", op, i, err)
+		}
+	}
+	return resolveTargetModes(ctx, op, contexts, want)
+}
+
+func sameDataSetReader(a, b FWSSDataSetReader) bool {
+	return a != nil && reflect.ValueOf(a).Comparable() && a == b
 }
 
 func checkUploadDataSet(ctx context.Context, reader FWSSDataSetReader, payer common.Address, ref DataSetRef) error {
@@ -576,10 +599,14 @@ func validateUploadRecord(id types.BigInt, info *warmstorage.DataSetInfo) error 
 	if info == nil || !info.DataSetID.Equal(id) {
 		return fmt.Errorf("FWSS reader returned no matching record for data set %s", id)
 	}
-	if err := validateDataSetAcceptsUploads(id, info.PDPEndEpoch); err != nil {
+	return validateUploadTerms(id, info.PDPEndEpoch, info.HasDefaultStorageTerms())
+}
+
+func validateUploadTerms(id types.BigInt, end types.Epoch, defaultTerms bool) error {
+	if err := validateDataSetAcceptsUploads(id, end); err != nil {
 		return err
 	}
-	if !info.HasDefaultStorageTerms() {
+	if !defaultTerms {
 		return fmt.Errorf("data set %s: %w", id, ErrUnsupportedStorageTerms)
 	}
 	return nil

@@ -145,7 +145,7 @@ func (c *DataSetContext) PieceStatus(ctx context.Context, pieceCID cid.Cid) (*Pi
 	}
 	out.Exists = true
 	out.PieceID = pieceIDs[0]
-	if _, ok := c.core.dataSetReader.(DataSetSnapshotReader); c.core.readConfirmed || ok {
+	if _, ok := c.core.dataSetReader.(DataSetSnapshotReader); c.core.binding != nil || ok {
 		target, err := c.resolveReadMode(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("storage.DataSetContext.PieceStatus: %w", err)
