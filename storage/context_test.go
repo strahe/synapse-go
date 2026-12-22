@@ -256,6 +256,10 @@ func (f *fakePDPProviderClient) PullPieces(ctx context.Context, req pdp.PullRequ
 	return f.pullPiecesFn(ctx, req)
 }
 
+func (f *fakePDPProviderClient) PullPiecesWithAuthorization(context.Context, pdp.PullRequest, AuthorizeFunc) (*pdp.PullResult, error) {
+	return nil, errors.New("unexpected PullPiecesWithAuthorization")
+}
+
 // completePullResult reports every requested piece as complete.
 func completePullResult(req pdp.PullRequest) *pdp.PullResult {
 	res := &pdp.PullResult{Status: pdp.PullStatusComplete}
@@ -273,6 +277,10 @@ func (f *fakePDPProviderClient) WaitForPullComplete(ctx context.Context, req pdp
 		return nil, errors.New("unexpected WaitForPullComplete")
 	}
 	return f.waitForPullFn(ctx, req)
+}
+
+func (f *fakePDPProviderClient) WaitForPullCompleteWithAuthorization(context.Context, pdp.PullRequest, time.Duration, func(*pdp.PullResult), AuthorizeFunc) (*pdp.PullResult, error) {
+	return nil, errors.New("unexpected WaitForPullCompleteWithAuthorization")
 }
 
 func (f *fakePDPProviderClient) AddPieces(ctx context.Context, dataSetID types.BigInt, pieces []pdp.AddPieceInput, extraData []byte) (*pdp.AddPiecesResult, error) {

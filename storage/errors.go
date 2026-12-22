@@ -98,8 +98,8 @@ func (e *InsufficientUploadContextsError) Is(target error) bool {
 // SDK callers from being used as SSRF egress against internal networks.
 var ErrPrivateNetwork = safehttp.ErrPrivateNetwork
 
-// ErrUnsupportedScheme indicates a direct URL download without
-// [DownloadOptions.Authorization] using a scheme other than HTTP or HTTPS.
+// ErrUnsupportedScheme indicates a URL passed to [Service.Download] with
+// a scheme other than HTTP or HTTPS.
 var ErrUnsupportedScheme = errors.New("storage: unsupported URL scheme")
 
 // ErrMaxBytesExceeded is returned when a download exceeds its byte limit.
@@ -285,11 +285,11 @@ func (e *CommitError) Unwrap() error {
 	return e.Cause
 }
 
-// DownloadError reports direct URL request failures without
-// [DownloadOptions.Authorization]. URL and the URL in any wrapped *url.Error
-// are redacted like [StoreError.Endpoint], preserving the path.
-// Authorized URL downloads report [pdp.ErrPieceNotFound] for HTTP 404 and
-// [pdp.HTTPError] for other non-success responses.
+// DownloadError reports direct URL failures from [Service.Download], including
+// HTTP 401 and 403. URL and the URL in any wrapped *url.Error are redacted like
+// [StoreError.Endpoint], preserving the path.
+// [Service.DownloadWithAuthorization] reports [pdp.ErrPieceNotFound] for HTTP
+// 404 and [pdp.HTTPError] for other non-success responses from a direct URL.
 type DownloadError struct {
 	URL        string
 	StatusCode int   // zero when the failure occurred before receiving a response

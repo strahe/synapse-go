@@ -75,8 +75,8 @@ func requestError(req *http.Request, err error) error {
 // HTTPError wraps a non-success response from the PDP provider API.
 // Use errors.AsType[*pdp.HTTPError] to read StatusCode, Body, and RetryAfter
 // from wrapped errors.
-// Body retains the response text with surrounding whitespace removed,
-// except that requests carrying an authorization omit the response text.
+// Body contains trimmed response text when available. Authorized requests
+// and version checks omit it.
 // Error displays at most its first 4 KiB, with control characters escaped.
 //
 // The URL field is always pre-redacted: userinfo is stripped and the values

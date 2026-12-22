@@ -60,7 +60,10 @@
 // providers request fresh authorization. Polls within the same accepted
 // pull reuse its header. A callback refusal stops replacement for that copy.
 //
-// For a restricted [PullRequest], return one header covering all pieces.
+// A direct [PullRequest] checks Curio's version only for a restricted
+// destination. Public sources need no header, even for such a destination.
+// Restricted sources require a restricted destination. Supply
+// [PullRequest.PullAuthorization] to return one header covering every piece.
 // Only the application can grant access to a wider scope. Downloads return
 // the stored bytes for the caller to verify and decrypt.
 //
@@ -383,10 +386,12 @@
 // Pull waits for that delay itself and requires every piece to complete.
 // For terminal responses missing pieces, see [pdp.Client.PullPieces].
 //
-// To resume, resend the original piece CIDs, source URLs and ExtraData.
-// Restricted pulls invoke PullAuthorization again. Curio returns the status
-// of an existing pull and keeps the grant it accepted. If that grant expires
-// and the pull fails, starting a new pull requires new ExtraData.
+// To resume, send the original piece CIDs and ExtraData to the same
+// provider. Set [PullRequest.From] to return the original source URLs and
+// supply [PullRequest.PullAuthorization] again for restricted sources.
+// Curio returns the status of an existing pull and keeps the grant it
+// accepted. If that grant expires and the pull fails, starting a new pull
+// requires new ExtraData.
 //
 // Providers retain pull records for a limited time. Commit promptly after all
 // pieces complete using the same ExtraData. For a ProviderContext, pass it to

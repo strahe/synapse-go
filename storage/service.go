@@ -170,9 +170,9 @@ type Options struct {
 	// use a 24-hour timeout for large transfers, while PDP control requests use
 	// [pdp.DefaultHTTPTimeout]. The default transport disables environment-variable
 	// proxies to avoid proxy-assisted SSRF bypass. When set, the SDK's built-in
-	// SSRF protection is bypassed entirely: the provided client is used unchanged
-	// and is responsible for equivalent safeguards, redirect policy, and timeouts.
-	// AllowPrivateNetworks has no effect in this case.
+	// SSRF protection is bypassed. The caller supplies equivalent safeguards
+	// and timeouts. Authorized URL downloads disable redirects on a copy of
+	// the client. AllowPrivateNetworks has no effect with a custom client.
 	HTTPClient *http.Client
 
 	// Source is the application identifier for dataset namespace isolation.

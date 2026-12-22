@@ -45,6 +45,8 @@ func TestAuthorizedDownloadSources(t *testing.T) {
 		switch req.Header.Get("Authorization") {
 		case "":
 			return &http.Response{StatusCode: http.StatusUnauthorized, Body: http.NoBody}, nil
+		case "FOC-Grant wrong-scope":
+			return &http.Response{StatusCode: http.StatusForbidden, Body: http.NoBody}, nil
 		case grant:
 		default:
 			t.Fatal("unexpected authorization")
@@ -103,14 +105,16 @@ func TestAuthorizedDownloadSources(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			requests = 0
 			var calls int
-			opts.Authorization = func(_ context.Context, req AuthorizationRequest) (string, error) {
+			opts.AuthorizationRequired = true
+			opts = restoreDownloadOptions(t, opts)
+			authorize := func(_ context.Context, req AuthorizationRequest) (string, error) {
 				calls++
 				if req.Operation != AuthorizeDownload || req.Endpoint != url || len(req.Pieces) != 1 || req.Pieces[0].PieceCID != pc || req.Pieces[0].SourceURL != url {
 					t.Fatalf("unexpected authorization request: %+v", req)
 				}
 				return grant, nil
 			}
-			body, err := svc.Download(t.Context(), pc, &opts)
+			body, err := svc.DownloadWithAuthorization(t.Context(), pc, &opts, authorize)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -121,27 +125,33 @@ func TestAuthorizedDownloadSources(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
-			if body, err := svc.Download(ctx, pc, &opts); body != nil || !errors.Is(err, context.Canceled) || calls != 1 || requests != 1 {
+			if body, err := svc.DownloadWithAuthorization(ctx, pc, &opts, authorize); body != nil || !errors.Is(err, context.Canceled) || calls != 1 || requests != 1 {
 				t.Fatalf("canceled download: body=%v, err=%v, requests=%d calls=%d", body, err, requests, calls)
 			}
 			denied := errors.New("private refusal detail")
-			opts.Authorization = func(context.Context, AuthorizationRequest) (string, error) { return "", denied }
-			body, err = svc.Download(t.Context(), pc, &opts)
+			authorize = func(context.Context, AuthorizationRequest) (string, error) { return "", denied }
+			body, err = svc.DownloadWithAuthorization(t.Context(), pc, &opts, authorize)
 			if body != nil || !errors.Is(err, denied) || !errors.Is(err, ErrAuthorization) || requests != 1 {
 				t.Fatalf("denied download: body=%v, err=%v, requests=%d", body, err, requests)
 			}
 			if strings.Contains(err.Error(), denied.Error()) {
 				t.Fatal("authorization callback error disclosed")
 			}
-			opts.Authorization = nil
+			authorize = func(context.Context, AuthorizationRequest) (string, error) { return "FOC-Grant wrong-scope", nil }
+			body, err = svc.DownloadWithAuthorization(t.Context(), pc, &opts, authorize)
+			httpErr, ok := errors.AsType[*pdp.HTTPError](err)
+			if body != nil || !ok || httpErr.StatusCode != http.StatusForbidden || errors.Is(err, ErrAuthorization) || requests != 2 {
+				t.Fatalf("wrong grant scope: body=%v, err=%v, requests=%d", body, err, requests)
+			}
+			opts.AuthorizationRequired = false
 			body, err = svc.Download(t.Context(), pc, &opts)
 			if opts.URL != "" {
 				// Direct URL downloads do not consult the chain or reuse a previous header.
-				httpErr, ok := errors.AsType[*DownloadError](err)
-				if body != nil || !ok || httpErr.StatusCode != http.StatusUnauthorized || requests != 2 {
+				downloadErr, ok := errors.AsType[*DownloadError](err)
+				if body != nil || !ok || downloadErr.StatusCode != http.StatusUnauthorized || errors.Is(err, ErrAuthorization) || requests != 3 {
 					t.Fatalf("uncredentialed URL: body=%v, err=%v, requests=%d", body, err, requests)
 				}
-			} else if body != nil || !errors.Is(err, ErrAuthorization) || requests != 1 {
+			} else if body != nil || !errors.Is(err, ErrAuthorization) || requests != 2 {
 				t.Fatalf("missing authorization: body=%v, err=%v, requests=%d", body, err, requests)
 			}
 		})
@@ -171,23 +181,25 @@ func TestAuthorizedDownloadRejectsUnsupportedTargets(t *testing.T) {
 		"other CID":                              {URL: "https://sp.example.com/download/" + info.CIDv1.String()},
 	} {
 		t.Run(name, func(t *testing.T) {
-			opts.Authorization = func(context.Context, AuthorizationRequest) (string, error) {
+			opts.AuthorizationRequired = true
+			authorize := func(context.Context, AuthorizationRequest) (string, error) {
 				t.Fatal("unauthorized destination reached callback")
 				return "", nil
 			}
-			if body, err := svc.Download(t.Context(), pc, &opts); body != nil || !errors.Is(err, ErrAuthorization) {
+			if body, err := svc.DownloadWithAuthorization(t.Context(), pc, &opts, authorize); body != nil || !errors.Is(err, ErrAuthorization) {
 				t.Fatalf("body=%v error=%v, want ErrAuthorization", body, err)
 			}
 		})
 	}
 	opts := &DownloadOptions{
-		URL: "https://sp.example.com/download/" + info.CIDv1.String(),
-		Authorization: func(context.Context, AuthorizationRequest) (string, error) {
-			t.Fatal("authorized a legacy piece")
-			return "", nil
-		},
+		URL:                   "https://sp.example.com/download/" + info.CIDv1.String(),
+		AuthorizationRequired: true,
 	}
-	if body, err := svc.Download(t.Context(), info.CIDv1, opts); body != nil || !errors.Is(err, ErrInvalidDownloadOptions) {
+	authorize := func(context.Context, AuthorizationRequest) (string, error) {
+		t.Fatal("authorized a legacy piece")
+		return "", nil
+	}
+	if body, err := svc.DownloadWithAuthorization(t.Context(), info.CIDv1, opts, authorize); body != nil || !errors.Is(err, ErrInvalidDownloadOptions) {
 		t.Fatalf("legacy piece: body=%v error=%v, want ErrInvalidDownloadOptions", body, err)
 	}
 }
@@ -199,9 +211,10 @@ func TestAuthorizedURLValidatesStream(t *testing.T) {
 		t.Fatal(err)
 	}
 	opts := &DownloadOptions{
-		URL:           "https://sp.example.com/download/" + info.CIDv2.String(),
-		Authorization: func(context.Context, AuthorizationRequest) (string, error) { return "FOC-Grant example", nil },
+		URL:                   "https://sp.example.com/download/" + info.CIDv2.String(),
+		AuthorizationRequired: true,
 	}
+	authorize := func(context.Context, AuthorizationRequest) (string, error) { return "FOC-Grant example", nil }
 	for _, tc := range []struct {
 		name          string
 		payload       []byte
@@ -219,7 +232,7 @@ func TestAuthorizedURLValidatesStream(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusOK, Body: source, ContentLength: tc.length}, nil
 			})}
 			svc := mustNewService(t, Options{HTTPClient: client, DownloadMaxBytes: tc.limit})
-			body, err := svc.Download(t.Context(), info.CIDv2, opts)
+			body, err := svc.DownloadWithAuthorization(t.Context(), info.CIDv2, opts, authorize)
 			if tc.length > int64(len(data)) || tc.limit > 0 {
 				if body != nil || !errors.Is(err, ErrMaxBytesExceeded) || !source.closed {
 					t.Fatalf("body=%v error=%v closed=%t", body, err, source.closed)

@@ -366,8 +366,8 @@ func testRestrictedCopies(t *testing.T, batched, existing bool) {
 				_ = body.Close()
 				t.Fatal("download succeeded without a grant")
 			}
-			opts.Authorization = authorize
-			body, err := service.Download(ctx, f.cid, &opts)
+			opts.AuthorizationRequired = true
+			body, err := service.DownloadWithAuthorization(ctx, f.cid, &opts, authorize)
 			if err != nil {
 				t.Fatal(err)
 			}

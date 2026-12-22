@@ -59,7 +59,9 @@ type pdpProviderClient interface {
 	DownloadPieceWithAuthorization(context.Context, cid.Cid, AuthorizeFunc) (io.ReadCloser, int64, error)
 	WaitForPieceParked(context.Context, cid.Cid, time.Duration) error
 	PullPieces(context.Context, pdp.PullRequest) (*pdp.PullResult, error)
+	PullPiecesWithAuthorization(context.Context, pdp.PullRequest, AuthorizeFunc) (*pdp.PullResult, error)
 	WaitForPullComplete(context.Context, pdp.PullRequest, time.Duration, func(*pdp.PullResult)) (*pdp.PullResult, error)
+	WaitForPullCompleteWithAuthorization(context.Context, pdp.PullRequest, time.Duration, func(*pdp.PullResult), AuthorizeFunc) (*pdp.PullResult, error)
 	AddPieces(context.Context, types.BigInt, []pdp.AddPieceInput, []byte) (*pdp.AddPiecesResult, error)
 	GetAddPiecesStatus(context.Context, string) (*pdp.AddPiecesStatus, error)
 	WaitForPiecesAdded(context.Context, string, time.Duration) (*pdp.AddPiecesStatus, error)
@@ -605,8 +607,9 @@ func (c *ProviderContext) pull(ctx context.Context, req PullRequest, failWhenQue
 // progress, because providers identify a pull by its ExtraData. A valid
 // failed status is returned without an error. See [pdp.Client.PullPieces]
 // for terminal responses missing requested pieces.
-// ExtraData must be a create-and-add authorization with default storage terms
-// and the context's CDN setting, such as one from [ProviderContext.PresignForCommit].
+// ExtraData must authorize a create-and-add with default storage terms and
+// the context's CDN setting and read mode. [ProviderContext.PresignForCommit]
+// produces such an authorization.
 // Pull and SubmitPull can use it without a local signer or payer. After every
 // piece completes, pass the same ExtraData to [ProviderContext.SubmitCreateAndAdd]
 // to create the data set.
@@ -670,7 +673,7 @@ func (c *contextCore) pull(ctx context.Context, op string, ref *DataSetRef, req 
 	waitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var statusErr error
-	res, waitErr := c.client.WaitForPullComplete(c.uploadCheck.Request(waitCtx), pdpReq, 0, func(snapshot *pdp.PullResult) {
+	onStatus := func(snapshot *pdp.PullResult) {
 		if statusErr != nil {
 			return
 		}
@@ -681,11 +684,18 @@ func (c *contextCore) pull(ctx context.Context, op string, ref *DataSetRef, req 
 			return
 		}
 		reportPullProgress(req.OnProgress, out)
-	})
+	}
+	var res *pdp.PullResult
+	waitCtx = c.uploadCheck.Request(waitCtx)
+	if pdpReq.AuthorizationRequired {
+		res, err = c.client.WaitForPullCompleteWithAuthorization(waitCtx, pdpReq, 0, onStatus, req.PullAuthorization)
+	} else {
+		res, err = c.client.WaitForPullComplete(waitCtx, pdpReq, 0, onStatus)
+	}
 	if statusErr != nil {
 		return nil, fmt.Errorf("%s: %w", op, statusErr)
 	}
-	out, err := pullResultFromPDP(res, waitErr)
+	out, err := pullResultFromPDP(res, err)
 	if err != nil {
 		return out, fmt.Errorf("%s: %w", op, err)
 	}
@@ -700,7 +710,14 @@ func (c *contextCore) submitPull(ctx context.Context, op string, ref *DataSetRef
 	if err != nil {
 		return nil, err
 	}
-	out, err := pullResultFromPDP(c.client.PullPieces(c.uploadCheck.Request(ctx), pdpReq))
+	var res *pdp.PullResult
+	ctx = c.uploadCheck.Request(ctx)
+	if pdpReq.AuthorizationRequired {
+		res, err = c.client.PullPiecesWithAuthorization(ctx, pdpReq, req.PullAuthorization)
+	} else {
+		res, err = c.client.PullPieces(ctx, pdpReq)
+	}
+	out, err := pullResultFromPDP(res, err)
 	if err != nil {
 		return out, fmt.Errorf("%s: %w", op, err)
 	}
@@ -738,10 +755,10 @@ func (c *contextCore) buildPullRequest(op string, ref *DataSetRef, req PullReque
 		return pdp.PullRequest{}, err
 	}
 	pdpReq := pdp.PullRequest{
-		ReadMode:      pdp.ReadMode(c.readMode),
-		Authorization: req.PullAuthorization,
-		ExtraData:     append([]byte(nil), req.ExtraData...),
-		RecordKeeper:  c.recordKeeper,
+		ReadMode:              pdp.ReadMode(c.readMode),
+		AuthorizationRequired: req.PullAuthorization != nil,
+		ExtraData:             append([]byte(nil), req.ExtraData...),
+		RecordKeeper:          c.recordKeeper,
 	}
 	if ref != nil {
 		id := copyBigInt(ref.dataSetID)

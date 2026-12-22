@@ -143,9 +143,9 @@ func TestIntegrationRestrictedCopies(t *testing.T) {
 				t.Fatalf("unauthenticated request for copy %d returned %d, want %d", i, resp.StatusCode, want)
 			}
 		}
-		body, err := service.Download(ctx, f.cid, &storage.DownloadOptions{
-			DataSetID: &cp.DataSetID, Authorization: authorize,
-		})
+		body, err := service.DownloadWithAuthorization(ctx, f.cid, &storage.DownloadOptions{
+			DataSetID: &cp.DataSetID, AuthorizationRequired: true,
+		}, authorize)
 		if err != nil {
 			t.Fatalf("authorized download for copy %d: %v", i, err)
 		}

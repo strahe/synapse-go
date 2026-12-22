@@ -18,5 +18,6 @@ const (
 )
 
 // ErrAuthorization matches local authorization failures, including callback
-// refusals. A provider's HTTP 401 or 403 response returns a [pdp.HTTPError].
+// refusals. HTTP 401 and 403 from authorized PDP requests return a
+// [pdp.HTTPError]. Ordinary direct URL downloads return a [DownloadError].
 var ErrAuthorization = pdp.ErrAuthorization

@@ -150,9 +150,20 @@ Prepare the encrypted CAR before uploading it. With go-keysmith, use the
 group key's `DataSetMetadata()` and set `metadata["foc/enc"] = "1"` for
 the encrypted CAR. Pass the resulting map as `DataSetMetadata`.
 
-For multiple copies, set `PullAuthorization` on the upload options. To
-download by URL, data set ID, or context, set `DownloadOptions.Authorization`.
-Both fields take an [AuthorizeFunc](https://pkg.go.dev/github.com/strahe/synapse-go/storage#AuthorizeFunc).
+For multiple copies, set `PullAuthorization` on the upload options. For
+restricted downloads by URL, data set ID, or context, set
+`AuthorizationRequired` when creating the options and pass an
+[AuthorizeFunc](https://pkg.go.dev/github.com/strahe/synapse-go/storage#AuthorizeFunc)
+to `DownloadWithAuthorization`.
+
+```go
+opts := &storage.DownloadOptions{
+    URL: result.Copies[0].RetrievalURL,
+    AuthorizationRequired: true,
+}
+reader, err := client.Storage().DownloadWithAuthorization(ctx, result.PieceCID, opts, authorize)
+```
+
 Check the operation, destination, every source URL and PieceCID before
 returning the full authorization header. Read to EOF to verify the stored
 bytes before decrypting them. The [go-keysmith example](../interop/transfer_test.go)

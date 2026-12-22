@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -99,13 +100,13 @@ func TestRestrictedPullRequiresVersionBeforeGrant(t *testing.T) {
 		w.WriteHeader(http.StatusNotFound)
 	})
 	id := testID(42)
-	_, err := client.PullPieces(t.Context(), pdp.PullRequest{
+	_, err := client.PullPiecesWithAuthorization(t.Context(), pdp.PullRequest{
 		RecordKeeper: testRecordKeeper(), ExtraData: []byte{1}, DataSetID: &id, ReadMode: pdp.ReadRestricted,
-		Pieces: []pdp.PullPieceInput{{PieceCID: pc, SourceURL: "https://source.example/download/" + pc.String()}},
-		Authorization: func(context.Context, AuthorizationRequest) (string, error) {
-			t.Fatal("authorized unsupported provider")
-			return "", nil
-		},
+		Pieces:                []pdp.PullPieceInput{{PieceCID: pc, SourceURL: "https://source.example/download/" + pc.String()}},
+		AuthorizationRequired: true,
+	}, func(context.Context, AuthorizationRequest) (string, error) {
+		t.Fatal("authorized unsupported provider")
+		return "", nil
 	})
 	if h, ok := errors.AsType[*pdp.HTTPError](err); !ok || h.StatusCode != http.StatusNotFound {
 		t.Fatalf("missing version: %v", err)
@@ -151,6 +152,95 @@ func TestRestrictedPullFromPublicSource(t *testing.T) {
 	}
 	if probes != 2 || posts != 2 {
 		t.Fatalf("probes=%d posts=%d", probes, posts)
+	}
+}
+
+func TestAuthorizedPullRestoresSignedCreation(t *testing.T) {
+	ctx := t.Context()
+	pieces := compactTestPieces(t, 2)
+	cids := []cid.Cid{pieces[0].PieceCID, pieces[1].PieceCID}
+	sources := []pdp.PullPieceInput{
+		{PieceCID: cids[0], SourceURL: "https://first.example/download/" + cids[0].String()},
+		{PieceCID: cids[1], SourceURL: "https://second.example/download/" + cids[1].String()},
+	}
+	endpoint := testProvider().ServiceURL + "/pdp/piece/pull"
+	var probes, posts, grants int
+	var extra []byte
+	serve := func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/version" {
+			probes++
+			if r.Header.Get("Authorization") != "" {
+				t.Fatal("sent grant on version check")
+			}
+			_, _ = io.WriteString(w, "1.29.5")
+			return
+		}
+		posts++
+		if r.Method != http.MethodPost || r.URL.String() != endpoint || r.Header.Get("Authorization") != fmt.Sprintf("FOC-Grant try-%d", posts) {
+			t.Fatalf("unexpected pull %d at %s", posts, r.URL)
+		}
+		var body struct {
+			RecordKeeper string
+			ExtraData    string
+			Pieces       []struct{ PieceCID, SourceURL string }
+		}
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if body.RecordKeeper != testRecordKeeper().Hex() || body.ExtraData != fmt.Sprintf("0x%x", extra) || len(body.Pieces) != len(sources) {
+			t.Fatal("pull changed creation request")
+		}
+		for i, p := range body.Pieces {
+			if p.PieceCID != sources[i].PieceCID.String() || p.SourceURL != sources[i].SourceURL {
+				t.Fatalf("changed piece %d: %+v", i, p)
+			}
+		}
+		_, _ = fmt.Fprintf(w, `{"status":"complete","pieces":[{"pieceCid":%q,"status":"complete"},{"pieceCid":%q,"status":"complete"}]}`, cids[0], cids[1])
+	}
+	target := mustWritableProviderContext(t, transferClient(t, serve), WithReadMode(ReadRestricted))
+	extra, err := target.PresignForCommit(ctx, pieces)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorize := func(_ context.Context, r AuthorizationRequest) (string, error) {
+		grants++
+		if probes != grants || r.Endpoint != endpoint || r.Operation != AuthorizePull || !slices.Equal(r.Pieces, sources) {
+			t.Fatalf("authorization request: %+v, probes=%d grants=%d", r, probes, grants)
+		}
+		return fmt.Sprintf("FOC-Grant try-%d", grants), nil
+	}
+	var resolved, progress []cid.Cid
+	req := PullRequest{
+		Pieces: cids, ExtraData: extra, PullAuthorization: authorize,
+		From: func(pc cid.Cid) string {
+			i := len(resolved)
+			if i >= len(sources) || pc != sources[i].PieceCID {
+				t.Fatalf("unexpected source lookup %d for %s", i, pc)
+			}
+			resolved = append(resolved, pc)
+			return sources[i].SourceURL
+		},
+		OnProgress: func(pc cid.Cid, _ PullStatus) { progress = append(progress, pc) },
+	}
+	if _, err := target.Pull(ctx, req); err != nil || posts != 1 || !slices.Equal(resolved, cids) || !slices.Equal(progress, cids) {
+		t.Fatalf("pull: %v, posts=%d resolved=%v progress=%v", err, posts, resolved, progress)
+	}
+
+	raw, err := json.Marshal(pdp.PullRequest{
+		RecordKeeper: testRecordKeeper(), ExtraData: extra, Pieces: sources, AuthorizationRequired: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved pdp.PullRequest
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	client := transferClient(t, serve)
+	if _, err := client.PullPiecesWithAuthorization(ctx, saved, authorize); err != nil || probes != 2 || grants != 2 || posts != 2 {
+		t.Fatalf("restore: probes=%d grants=%d posts=%d err=%v", probes, grants, posts, err)
 	}
 }
 
@@ -221,10 +311,10 @@ func TestPullRejectsConflictingAccessBeforeAuthorization(t *testing.T) {
 	}); !errors.Is(err, ErrAuthorization) {
 		t.Fatalf("authorized source into public data set: %v", err)
 	}
-	if _, err := client.PullPieces(ctx, pdp.PullRequest{
-		RecordKeeper: testRecordKeeper(), ExtraData: []byte{1}, ReadMode: pdp.ReadRestricted, Authorization: grant,
+	if _, err := client.PullPiecesWithAuthorization(ctx, pdp.PullRequest{
+		RecordKeeper: testRecordKeeper(), ExtraData: []byte{1}, ReadMode: pdp.ReadRestricted, AuthorizationRequired: true,
 		Pieces: []pdp.PullPieceInput{{PieceCID: pc, SourceURL: source}, {PieceCID: pc, SourceURL: "https://source.example/asset"}},
-	}); !errors.Is(err, pdp.ErrAuthorization) {
+	}, grant); !errors.Is(err, pdp.ErrAuthorization) {
 		t.Fatalf("mixed sources: %v", err)
 	}
 	for _, tc := range []struct {
@@ -242,10 +332,16 @@ func TestPullRejectsConflictingAccessBeforeAuthorization(t *testing.T) {
 		{"invalid mode", []byte{1}, "unknown", source, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := client.PullPieces(ctx, pdp.PullRequest{
-				RecordKeeper: testRecordKeeper(), ExtraData: tc.extra, ReadMode: tc.mode, Authorization: tc.auth,
+			req := pdp.PullRequest{
+				RecordKeeper: testRecordKeeper(), ExtraData: tc.extra, ReadMode: tc.mode, AuthorizationRequired: tc.auth != nil,
 				Pieces: []pdp.PullPieceInput{{PieceCID: pc, SourceURL: tc.source}},
-			})
+			}
+			var err error
+			if tc.auth == nil {
+				_, err = client.PullPieces(ctx, req)
+			} else {
+				_, err = client.PullPiecesWithAuthorization(ctx, req, tc.auth)
+			}
 			if !errors.Is(err, pdp.ErrAuthorization) {
 				t.Fatalf("error=%v", err)
 			}

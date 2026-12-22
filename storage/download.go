@@ -25,7 +25,7 @@ type DownloadContext interface {
 }
 
 // AuthorizedDownloadContext is the optional capability needed to use
-// [DownloadOptions.Authorization] with a download context.
+// [Service.DownloadWithAuthorization] with a download context.
 type AuthorizedDownloadContext interface {
 	DownloadContext
 	DownloadWithAuthorization(context.Context, cid.Cid, AuthorizeFunc) (io.ReadCloser, error)
@@ -44,36 +44,34 @@ type DataSetDownloader interface {
 }
 
 // AuthorizedDataSetDownloader is the optional capability needed to use
-// [DownloadOptions.Authorization] with a data set ID.
+// [Service.DownloadWithAuthorization] with a data set ID.
 type AuthorizedDataSetDownloader interface {
 	DataSetDownloader
 	DownloadDataSetWithAuthorization(context.Context, types.BigInt, cid.Cid, AuthorizeFunc) (io.ReadCloser, error)
 }
 
-// DownloadOptions configures a Service.Download call. Exactly one of Context,
-// URL, or DataSetID must be set; other combinations return an error matching
-// both [ErrInvalidDownloadOptions] and [ErrInvalidArgument].
+// DownloadOptions selects a source for [Service.Download] or
+// [Service.DownloadWithAuthorization]. Set exactly one of Context, URL, or
+// DataSetID. Other combinations return an error matching [ErrInvalidDownloadOptions]
+// and [ErrInvalidArgument].
+//
+// Decode each saved request into fresh options. To restore a custom Context
+// from JSON, prefill it with a pointer to its concrete implementation.
 type DownloadOptions struct {
 	Context DownloadContext
 	URL     string // direct HTTP or HTTPS URL; validated against pieceCID on read completion
 	// DataSetID downloads an owned data set's piece, using its CDN setting.
 	// CDN retrieval can succeed even when the provider is inactive.
 	DataSetID *types.BigInt
-	// Authorization supplies a credential for this restricted download only.
-	// Built-in contexts and data sets require restricted mode. A direct URL
-	// must be an HTTPS /download/{cid} URL for the requested PieceCIDv2.
-	// Authorized requests never follow redirects or fall back to public retrieval.
-	// JSON retains the requirement for authorization. Supply the callback
-	// again after decoding.
-	Authorization AuthorizeFunc `json:"-"`
-
-	authorizationRequired bool
+	// AuthorizationRequired marks a source that needs [Service.DownloadWithAuthorization].
+	// Set it before saving the request and supply the callback at execution time.
+	AuthorizationRequired bool `json:",omitempty"`
 }
 
 // ErrInvalidDownloadOptions is returned when [DownloadOptions] is nil, empty,
 // specifies more than one download source, or sets a zero DataSetID.
-// Service.Download wraps it together with [ErrInvalidArgument], so callers may
-// match either.
+// [Service.DownloadWithAuthorization] also returns it for a PieceCIDv1.
+// Both methods wrap it together with [ErrInvalidArgument].
 var ErrInvalidDownloadOptions = errors.New("storage: invalid download options")
 
 func invalidDownloadOptionsError(msg string) error {
@@ -105,11 +103,28 @@ func validatePieceCID(c cid.Cid) error {
 // that configured limit. Exceeding a cap returns [ErrMaxBytesExceeded] before
 // streaming when Content-Length is too large, or from Read.
 //
-// Restricted downloads require a PieceCIDv2 and [DownloadOptions.Authorization].
-// Without authorization a URL is fetched as provided. Custom contexts and data
-// set downloaders must implement [AuthorizedDownloadContext] or
-// [AuthorizedDataSetDownloader] to accept authorization.
+// URLs are fetched as provided. If [DownloadOptions.AuthorizationRequired]
+// is set, Download returns [ErrAuthorization] without contacting the source.
 func (s *Service) Download(ctx context.Context, pieceCID cid.Cid, opts *DownloadOptions) (io.ReadCloser, error) {
+	return s.download(ctx, pieceCID, opts, nil)
+}
+
+// DownloadWithAuthorization retrieves a PieceCIDv2 with a fresh authorization.
+// It returns [ErrAuthorization] if [DownloadOptions.AuthorizationRequired] is
+// false or authorize is nil. Read to EOF as with [Service.Download].
+//
+// Direct URLs must use HTTPS and end in /download/{cid}. Built-in contexts and
+// data sets require restricted mode. The SDK never follows redirects or falls
+// back to public retrieval. Custom downloaders must implement
+// [AuthorizedDownloadContext] or [AuthorizedDataSetDownloader].
+func (s *Service) DownloadWithAuthorization(ctx context.Context, pieceCID cid.Cid, opts *DownloadOptions, authorize AuthorizeFunc) (io.ReadCloser, error) {
+	if authorize == nil {
+		return nil, ErrAuthorization
+	}
+	return s.download(ctx, pieceCID, opts, authorize)
+}
+
+func (s *Service) download(ctx context.Context, pieceCID cid.Cid, opts *DownloadOptions, authorize AuthorizeFunc) (io.ReadCloser, error) {
 	if err := s.checkInit(); err != nil {
 		return io.ReadCloser(nil), err
 	}
@@ -119,10 +134,10 @@ func (s *Service) Download(ctx context.Context, pieceCID cid.Cid, opts *Download
 	if opts == nil {
 		return nil, invalidDownloadOptionsError("options must not be nil")
 	}
-	if opts.authorizationRequired && opts.Authorization == nil {
+	if opts.AuthorizationRequired != (authorize != nil) {
 		return nil, ErrAuthorization
 	}
-	if opts.Authorization != nil && pieceCID.Type() == piece.FilCommitmentUnsealed {
+	if authorize != nil && pieceCID.Type() == piece.FilCommitmentUnsealed {
 		return nil, invalidDownloadOptionsError("authorization requires a PieceCIDv2")
 	}
 	sources := 0
@@ -148,29 +163,29 @@ func (s *Service) Download(ctx context.Context, pieceCID cid.Cid, opts *Download
 		if s.dataSetDownloader == nil {
 			return nil, fmt.Errorf("storage.Service.Download: %w: DataSetDownloader not configured", ErrUninitialized)
 		}
-		if opts.Authorization == nil {
+		if authorize == nil {
 			return s.dataSetDownloader.DownloadDataSet(ctx, opts.DataSetID.Copy(), pieceCID)
 		}
 		d, ok := s.dataSetDownloader.(AuthorizedDataSetDownloader)
 		if !ok {
 			return nil, fmt.Errorf("%w: data set downloader does not support authorization", ErrAuthorization)
 		}
-		return d.DownloadDataSetWithAuthorization(ctx, opts.DataSetID.Copy(), pieceCID, opts.Authorization)
+		return d.DownloadDataSetWithAuthorization(ctx, opts.DataSetID.Copy(), pieceCID, authorize)
 	}
 	if opts.Context != nil {
 		if normalizeOptional(opts.Context) == nil {
 			return nil, invalidDownloadOptionsError("nil download context")
 		}
-		if opts.Authorization == nil {
+		if authorize == nil {
 			return opts.Context.Download(ctx, pieceCID)
 		}
 		d, ok := opts.Context.(AuthorizedDownloadContext)
 		if !ok {
 			return nil, fmt.Errorf("%w: download context does not support authorization", ErrAuthorization)
 		}
-		return d.DownloadWithAuthorization(ctx, pieceCID, opts.Authorization)
+		return d.DownloadWithAuthorization(ctx, pieceCID, authorize)
 	}
-	return s.downloadAndValidate(ctx, opts.URL, pieceCID, opts.Authorization)
+	return s.downloadAndValidate(ctx, opts.URL, pieceCID, authorize)
 }
 
 // DownloadDataSet retrieves a PieceCIDv2 from a data set owned by the resolver's

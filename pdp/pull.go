@@ -50,7 +50,9 @@ type PullPieceInput struct {
 	SourceURL string
 }
 
-// PullRequest carries all parameters for POST /pdp/piece/pull.
+// PullRequest describes a pull from one or more sources. To resume a saved
+// request, decode it into a fresh PullRequest and use a client bound to the
+// original provider. Keep the same ExtraData, piece CIDs and source URLs.
 type PullRequest struct {
 	// RecordKeeper is the record-keeper contract address (e.g. FWSS). The
 	// pull request body always carries it, even when reusing an existing dataset.
@@ -63,17 +65,17 @@ type PullRequest struct {
 	Pieces []PullPieceInput
 	// ReadMode declares the destination's policy for local validation only.
 	// The zero value uses recognized FWSS creation metadata when available.
-	// Set it explicitly for an existing restricted data set.
+	// Otherwise the policy stays unknown and the client skips the version
+	// check. Set it explicitly for an existing restricted data set.
 	ReadMode ReadMode `json:",omitempty"`
-	// Authorization supplies one header covering all restricted sources.
-	// Leave nil for public sources, including pulls into a restricted data set.
-	// JSON retains the requirement for authorization. Supply the callback again after decoding.
-	Authorization AuthorizeFunc `json:"-"`
 	// FailOnQueueFull makes WaitForPullComplete return ErrPullQueueFull
 	// immediately instead of waiting for the provider's retry delay.
 	FailOnQueueFull bool `json:",omitempty"`
-
-	authorizationRequired bool
+	// AuthorizationRequired must be set before saving a request for restricted
+	// sources. Use [Client.PullPiecesWithAuthorization] or
+	// [Client.WaitForPullCompleteWithAuthorization] for these requests.
+	// Leave false for public sources, even for a restricted destination.
+	AuthorizationRequired bool `json:",omitempty"`
 }
 
 // PullPieceStatus is the per-piece status returned by POST /pdp/piece/pull.
@@ -102,10 +104,10 @@ type pullPieceWireItem struct {
 }
 
 // PullPieces calls POST /pdp/piece/pull to request that this SP pull the
-// given pieces from the source URLs.
+// given pieces from public source URLs. It returns [ErrAuthorization] if
+// [PullRequest.AuthorizationRequired] is set.
 //
 // Repeating an accepted request with the same ExtraData returns its status.
-// A new header cannot replace the grant stored for an accepted pull.
 // Transient failures are retried. When the provider's pull queue is full,
 // the error matches ErrPullQueueFull and is returned without retrying.
 // Send the same request again after the wrapped *HTTPError's RetryAfter.
@@ -119,8 +121,24 @@ type pullPieceWireItem struct {
 // the error matches both [ErrInvalidStatus] and [ErrPullFailed]. The result
 // retains the reported entries and is nil when there are none.
 func (c *Client) PullPieces(ctx context.Context, req PullRequest) (*PullResult, error) {
+	return c.pullPieces(ctx, req, nil)
+}
+
+// PullPiecesWithAuthorization is [Client.PullPieces] for restricted sources.
+// It returns [ErrAuthorization] if [PullRequest.AuthorizationRequired] is
+// false or authorize is nil. Before each attempt, authorize must approve
+// the receiving endpoint and all sources with one header. A new header
+// cannot replace the grant stored for an accepted pull.
+func (c *Client) PullPiecesWithAuthorization(ctx context.Context, req PullRequest, authorize AuthorizeFunc) (*PullResult, error) {
+	if authorize == nil {
+		return nil, ErrAuthorization
+	}
+	return c.pullPieces(ctx, req, authorize)
+}
+
+func (c *Client) pullPieces(ctx context.Context, req PullRequest, authorize AuthorizeFunc) (*PullResult, error) {
 	ctx, check := uploadcheck.Split(ctx)
-	pull, err := c.preparePull(ctx, check, req)
+	pull, err := c.preparePull(ctx, check, req, authorize)
 	if err != nil {
 		return nil, err
 	}
@@ -155,14 +173,14 @@ func (r PullRequest) targetReadMode() (ReadMode, error) {
 			mode = signed
 		}
 	}
-	if mode == ReadPublic && r.Authorization != nil {
+	if mode == ReadPublic && r.AuthorizationRequired {
 		return "", fmt.Errorf("%w: authorized sources require a restricted destination", ErrAuthorization)
 	}
 	return mode, nil
 }
 
-func (c *Client) preparePull(ctx context.Context, check *uploadcheck.Scope, req PullRequest) (*pullOperation, error) {
-	if req.authorizationRequired && req.Authorization == nil {
+func (c *Client) preparePull(ctx context.Context, check *uploadcheck.Scope, req PullRequest, authorize AuthorizeFunc) (*pullOperation, error) {
+	if req.AuthorizationRequired != (authorize != nil) {
 		return nil, ErrAuthorization
 	}
 	if err := c.validateLegacyAddPiecesBatch("pdp.PullPieces", req.DataSetID, len(req.Pieces)); err != nil {
@@ -211,7 +229,7 @@ func (c *Client) preparePull(ctx context.Context, check *uploadcheck.Scope, req 
 		if p.SourceURL == "" {
 			return nil, errors.New("pdp.PullPieces: empty sourceURL in input")
 		}
-		if req.Authorization != nil {
+		if req.AuthorizationRequired {
 			if err := ValidateRestrictedURL(p.SourceURL, p.PieceCID); err != nil {
 				return nil, fmt.Errorf("pdp.PullPieces: invalid source for piece %d: %w", i, err)
 			}
@@ -235,8 +253,8 @@ func (c *Client) preparePull(ctx context.Context, check *uploadcheck.Scope, req 
 	if err != nil {
 		return nil, fmt.Errorf("pdp.PullPieces: marshal: %w", err)
 	}
-	pull := &pullOperation{body: body, requested: requested, authorize: req.Authorization, restricted: mode == ReadRestricted}
-	if req.Authorization != nil {
+	pull := &pullOperation{body: body, requested: requested, authorize: authorize, restricted: mode == ReadRestricted}
+	if req.AuthorizationRequired {
 		if !secureEndpoint(c.baseURL) {
 			return nil, ErrAuthorization
 		}
@@ -395,15 +413,13 @@ func pullQueueFullDelay(err error) time.Duration {
 	return min(httpErr.RetryAfter, maxPullQueueFullDelay)
 }
 
-// WaitForPullComplete polls PullPieces until the overall pull status is
+// WaitForPullComplete polls [Client.PullPieces] until the overall pull status is
 // "complete" or "failed". A valid failed status returns the result and
 // [ErrPullFailed]. Check for a non-nil result before inspecting individual
 // statuses when [Client.PullPieces] reports missing pieces.
 // When the provider's pull queue is full, it waits for Retry-After (one
 // minute when absent or under a second, at most five minutes) and sends
 // the request again until ctx ends, unless FailOnQueueFull is set.
-// Authorization runs on each attempt before acceptance. Status polls in
-// the same wait reuse the accepted header.
 // An overall "complete" result can contain failed pieces when another piece
 // completed; callers requiring every piece must inspect the per-piece statuses.
 //
@@ -415,8 +431,35 @@ func (c *Client) WaitForPullComplete(
 	pollInterval time.Duration,
 	onStatus func(*PullResult),
 ) (*PullResult, error) {
+	return c.waitForPullComplete(ctx, req, pollInterval, onStatus, nil)
+}
+
+// WaitForPullCompleteWithAuthorization is [Client.WaitForPullComplete] for
+// restricted sources. It uses the same authorization requirements as
+// [Client.PullPiecesWithAuthorization]. Each attempt before acceptance calls
+// authorize again. Subsequent polls in the same wait reuse the accepted header.
+func (c *Client) WaitForPullCompleteWithAuthorization(
+	ctx context.Context,
+	req PullRequest,
+	pollInterval time.Duration,
+	onStatus func(*PullResult),
+	authorize AuthorizeFunc,
+) (*PullResult, error) {
+	if authorize == nil {
+		return nil, ErrAuthorization
+	}
+	return c.waitForPullComplete(ctx, req, pollInterval, onStatus, authorize)
+}
+
+func (c *Client) waitForPullComplete(
+	ctx context.Context,
+	req PullRequest,
+	pollInterval time.Duration,
+	onStatus func(*PullResult),
+	authorize AuthorizeFunc,
+) (*PullResult, error) {
 	ctx, check := uploadcheck.Split(ctx)
-	pull, err := c.preparePull(ctx, check, req)
+	pull, err := c.preparePull(ctx, check, req, authorize)
 	if err != nil {
 		return nil, err
 	}

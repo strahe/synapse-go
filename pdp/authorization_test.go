@@ -200,9 +200,12 @@ func TestRestrictedPullAuthorizationLifetime(t *testing.T) {
 	})
 	var logs bytes.Buffer
 	c.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	req := PullRequest{RecordKeeper: common.HexToAddress("0xabc"), ExtraData: []byte{1}, ReadMode: ReadRestricted, Pieces: slices.Clone(want)}
+	req := PullRequest{
+		RecordKeeper: common.HexToAddress("0xabc"), ExtraData: []byte{1}, ReadMode: ReadRestricted,
+		Pieces: slices.Clone(want), AuthorizationRequired: true,
+	}
 	authCalls := 0
-	req.Authorization = func(_ context.Context, request AuthorizationRequest) (string, error) {
+	authorize := func(_ context.Context, request AuthorizationRequest) (string, error) {
 		authCalls++
 		if request.Operation != AuthorizePull || request.Endpoint != srv.URL+"/pdp/piece/pull" || !slices.Equal(request.Pieces, want) {
 			t.Fatalf("request=%+v", request)
@@ -212,7 +215,7 @@ func TestRestrictedPullAuthorizationLifetime(t *testing.T) {
 		req.ExtraData[0] = 255
 		return fmt.Sprintf("FOC-Grant try-%d", authCalls), nil
 	}
-	got, err := c.WaitForPullComplete(t.Context(), req, time.Millisecond, nil)
+	got, err := c.WaitForPullCompleteWithAuthorization(t.Context(), req, time.Millisecond, nil, authorize)
 	if err != nil || got.Status != PullStatusComplete || calls.Load() != 4 || probes.Load() != 1 || authCalls != 3 {
 		t.Fatalf("pull=%v err=%v requests=%d probes=%d auth=%d", got, err, calls.Load(), probes.Load(), authCalls)
 	}
@@ -247,10 +250,10 @@ func TestAuthorizedRequestsRejectRedirects(t *testing.T) {
 	}
 	_, _, err := c.DownloadPieceWithAuthorization(t.Context(), pc, auth)
 	check(err)
-	_, err = c.PullPieces(t.Context(), PullRequest{
-		RecordKeeper: common.HexToAddress("0xabc"), ExtraData: []byte{1},
-		Pieces: []PullPieceInput{{PieceCID: pc, SourceURL: "https://sp.example/download/" + pc.String()}}, Authorization: auth,
-	})
+	_, err = c.PullPiecesWithAuthorization(t.Context(), PullRequest{
+		RecordKeeper: common.HexToAddress("0xabc"), ExtraData: []byte{1}, AuthorizationRequired: true,
+		Pieces: []PullPieceInput{{PieceCID: pc, SourceURL: "https://sp.example/download/" + pc.String()}},
+	}, auth)
 	check(err)
 	if calls.Load() != 2 || srv.Client().CheckRedirect != nil {
 		t.Fatal("caller client changed or additional requests sent")
@@ -271,24 +274,25 @@ func TestRestrictedPullDeclinedAndFullQueue(t *testing.T) {
 	declined := errors.New("secret details")
 	req := PullRequest{
 		RecordKeeper: common.HexToAddress("0xabc"), ExtraData: []byte{1}, FailOnQueueFull: true,
-		Pieces: []PullPieceInput{{PieceCID: pc, SourceURL: "https://sp.example/public/" + pc.String()}},
-		Authorization: func(context.Context, AuthorizationRequest) (string, error) {
-			t.Fatal("invalid source was authorized")
-			return "", nil
-		},
+		Pieces:                []PullPieceInput{{PieceCID: pc, SourceURL: "https://sp.example/public/" + pc.String()}},
+		AuthorizationRequired: true,
 	}
-	if _, err := c.PullPieces(t.Context(), req); !errors.Is(err, ErrAuthorization) {
+	authorize := func(context.Context, AuthorizationRequest) (string, error) {
+		t.Fatal("invalid source was authorized")
+		return "", nil
+	}
+	if _, err := c.PullPiecesWithAuthorization(t.Context(), req, authorize); !errors.Is(err, ErrAuthorization) {
 		t.Fatalf("public source with an authorization: %v", err)
 	}
 	req.Pieces[0].SourceURL = "https://sp.example/download/" + pc.String()
-	req.Authorization = func(context.Context, AuthorizationRequest) (string, error) { return "", declined }
-	if _, err := c.PullPieces(t.Context(), req); !errors.Is(err, declined) || !errors.Is(err, ErrAuthorization) || strings.Contains(err.Error(), "secret") {
+	authorize = func(context.Context, AuthorizationRequest) (string, error) { return "", declined }
+	if _, err := c.PullPiecesWithAuthorization(t.Context(), req, authorize); !errors.Is(err, declined) || !errors.Is(err, ErrAuthorization) || strings.Contains(err.Error(), "secret") {
 		t.Fatalf("denied: %v", err)
 	}
-	req.Authorization = func(context.Context, AuthorizationRequest) (string, error) { return "FOC-Grant secret", nil }
+	authorize = func(context.Context, AuthorizationRequest) (string, error) { return "FOC-Grant secret", nil }
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	_, err := c.WaitForPullComplete(ctx, req, 0, nil)
+	_, err := c.WaitForPullCompleteWithAuthorization(ctx, req, 0, nil, authorize)
 	if !errors.Is(err, ErrPullQueueFull) || calls.Load() != 1 || strings.Contains(err.Error(), "secret") {
 		t.Fatalf("err=%v requests=%d", err, calls.Load())
 	}

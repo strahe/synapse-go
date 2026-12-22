@@ -1,10 +1,12 @@
 // Package pdp provides a Curio-compatible PDP provider HTTP client.
 //
-// State-changing calls carry EIP-712 signed extraData in their request body.
-// Restricted downloads and pulls also require an HTTP Authorization header.
-// The caller supplies a per-request [AuthorizeFunc] and decides which
-// providers are trusted. Requests carrying this header require HTTPS and
-// never follow redirects.
+// Creating a data set, adding pieces and requesting a pull require signed
+// extraData. Streaming a piece uses a separate upload session.
+//
+// Downloads and pulls from restricted sources require an HTTP Authorization
+// header. The caller supplies an [AuthorizeFunc] and decides which providers
+// are trusted. Authorized requests require HTTPS and never follow redirects.
+// [PullRequest.ReadMode] controls version checks for the destination.
 //
 // # Retry policy
 //
@@ -27,7 +29,7 @@
 // and streaming uploads do not go through the automatic retry loop.
 // A missing piece on download returns [ErrPieceNotFound]. For [HTTPError], use
 // errors.AsType[*pdp.HTTPError] to inspect status code, response body, and
-// Retry-After. Authorized requests omit response text from HTTP errors.
+// Retry-After. See [HTTPError] for when the response body is available.
 // Legacy providers reporting a full deletion queue additionally match
 // ErrTooManyPiecesQueued; the wrapped *HTTPError remains available.
 //
@@ -35,7 +37,8 @@
 // documents server-side idempotency. [Client.PullPieces] retries transient
 // failures but returns an error matching [ErrPullQueueFull] for a full queue.
 // [Client.WaitForPullComplete] waits before retrying unless
-// [PullRequest.FailOnQueueFull] is set. [Client.AddPieces] and
+// [PullRequest.FailOnQueueFull] is set. For header reuse after acceptance,
+// see [Client.WaitForPullCompleteWithAuthorization]. [Client.AddPieces] and
 // [Client.CreateDataSetAndAddPieces] never follow redirects, even when the
 // HTTP client supplied through [WithHTTPClient] allows them.
 //
