@@ -42,6 +42,12 @@ func TestDataSetCostReaderPinsOnlyCostReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	reader := NewDataSetCostReader(NewPDPVerifierReader(caller, backend, addrs.PDPVerifier, 0), ws, pay)
+	snapshots, ok := reader.(interface {
+		GetDataSetWithMetadataAt(context.Context, types.BigInt, uint64) (*warmstorage.DataSetInfo, map[string]string, error)
+	})
+	if !ok {
+		t.Fatal("missing block-pinned data set snapshots")
+	}
 	ctx, id := t.Context(), types.NewBigInt(42)
 	check := func(err error, want *big.Int) {
 		t.Helper()
@@ -59,10 +65,14 @@ func TestDataSetCostReaderPinsOnlyCostReads(t *testing.T) {
 		check(err, block)
 		_, err = reader.GetDataSetAt(ctx, id, height)
 		check(err, block)
+		_, _, err = snapshots.GetDataSetWithMetadataAt(ctx, id, height)
+		check(err, block)
 		_, err = reader.GetRailAt(ctx, id, height)
 		check(err, block)
 	}
 	_, err = ws.GetDataSet(ctx, id)
+	check(err, nil)
+	_, _, err = ws.GetDataSetWithMetadata(ctx, id)
 	check(err, nil)
 	_, err = pay.GetRail(ctx, id)
 	check(err, nil)

@@ -1473,6 +1473,22 @@ func (c *fakeUploadContext) SubmitCommit(ctx context.Context, req CommitRequest)
 func (c *fakeUploadContext) submitCommit(ctx context.Context, req commitRequest) (*CommitSubmission, error) {
 	var submission *CommitSubmission
 	var err error
+	if req.batchSigner != nil {
+		var ref *DataSetRef
+		if bound, ok := c.DataSetRef(); ok {
+			ref = &bound
+		}
+		req.ExtraData, _, err = presignCommitAuthorization(ctx, "test", commitAuthorization{
+			identity: c.ContextIdentity(), provider: c.GetProviderInfo(), signer: req.batchSigner,
+			dataSetMetadata: c.DataSetMetadata(), legacyPieceStorageIDLimit: c.legacyPieceStorageLimit(),
+		}, ref, req.Pieces, req.clientDataSetID)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 	switch {
 	case c.commitRequestFn != nil:
 		submission, err = c.commitRequestFn(ctx, req)

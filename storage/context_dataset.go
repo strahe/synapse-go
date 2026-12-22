@@ -76,40 +76,48 @@ func (c *ProviderContext) FindDataSetByClientDataSetID(
 	ctx context.Context,
 	clientDataSetID types.BigInt,
 ) (DataSetRef, bool, error) {
+	ref, info, err := c.lookupDataSetByClientDataSetID(ctx, clientDataSetID)
+	return ref, info != nil, err
+}
+
+func (c *ProviderContext) lookupDataSetByClientDataSetID(
+	ctx context.Context,
+	clientDataSetID types.BigInt,
+) (DataSetRef, *warmstorage.DataSetInfo, error) {
 	const op = "storage.ProviderContext.FindDataSetByClientDataSetID"
 	if c == nil || c.core == nil {
-		return DataSetRef{}, false, fmt.Errorf("%s: %w: nil context", op, ErrInvalidArgument)
+		return DataSetRef{}, nil, fmt.Errorf("%s: %w: nil context", op, ErrInvalidArgument)
 	}
 	if !identityComplete(c.core.identity()) {
-		return DataSetRef{}, false, fmt.Errorf("%s: %w: incomplete context identity", op, ErrInvalidArgument)
+		return DataSetRef{}, nil, fmt.Errorf("%s: %w: incomplete context identity", op, ErrInvalidArgument)
 	}
 	if c.core.dataSetReader == nil {
-		return DataSetRef{}, false, fmt.Errorf("%s: %w: no FWSSDataSetReader configured", op, ErrUninitialized)
+		return DataSetRef{}, nil, fmt.Errorf("%s: %w: no FWSSDataSetReader configured", op, ErrUninitialized)
 	}
 	if err := ctx.Err(); err != nil {
-		return DataSetRef{}, false, fmt.Errorf("%s: %w", op, err)
+		return DataSetRef{}, nil, fmt.Errorf("%s: %w", op, err)
 	}
 
 	info, err := c.core.dataSetReader.FindDataSetByClientDataSetID(ctx, c.core.payer, clientDataSetID)
 	if errors.Is(err, warmstorage.ErrNotFound) {
-		return DataSetRef{}, false, nil
+		return DataSetRef{}, nil, nil
 	}
 	if err != nil {
-		return DataSetRef{}, false, fmt.Errorf("%s: %w", op, err)
+		return DataSetRef{}, nil, fmt.Errorf("%s: %w", op, err)
 	}
 	if info == nil {
-		return c.confirmRecoveryCorrelation(ctx, clientDataSetID, nil, "reader returned no data-set record")
+		return DataSetRef{}, nil, c.confirmRecoveryCorrelation(ctx, clientDataSetID, nil, "reader returned no data-set record")
 	}
 
 	if mismatch := c.core.dataSetIdentityMismatch(info, clientDataSetID); mismatch != "" {
-		return c.confirmRecoveryCorrelation(ctx, clientDataSetID, info, mismatch)
+		return DataSetRef{}, nil, c.confirmRecoveryCorrelation(ctx, clientDataSetID, info, mismatch)
 	}
 
 	ref, err := NewDataSetRef(c.core.provider.ID, info.DataSetID, clientDataSetID)
 	if err != nil {
-		return DataSetRef{}, false, fmt.Errorf("%s: %w: invalid recovered data set", op, ErrDataSetCorrelationConflict)
+		return DataSetRef{}, nil, fmt.Errorf("%s: %w: invalid recovered data set", op, ErrDataSetCorrelationConflict)
 	}
-	return ref, true, nil
+	return ref, info, nil
 }
 
 // dataSetIdentityMismatch describes how a data-set record differs from the
@@ -144,19 +152,19 @@ func (c *ProviderContext) confirmRecoveryCorrelation(
 	clientDataSetID types.BigInt,
 	first *warmstorage.DataSetInfo,
 	detail string,
-) (DataSetRef, bool, error) {
+) error {
 	const op = "storage.ProviderContext.FindDataSetByClientDataSetID"
 	current, err := c.core.dataSetReader.FindDataSetByClientDataSetID(ctx, c.core.payer, clientDataSetID)
 	if errors.Is(err, warmstorage.ErrNotFound) {
-		return DataSetRef{}, false, nil
+		return nil
 	}
 	if err != nil {
-		return DataSetRef{}, false, fmt.Errorf("%s: confirm correlation: %w", op, err)
+		return fmt.Errorf("%s: confirm correlation: %w", op, err)
 	}
 	if !sameRecoveryCorrelation(first, current) {
-		return DataSetRef{}, false, nil
+		return nil
 	}
-	return DataSetRef{}, false, fmt.Errorf("%s: %w: %s", op, ErrDataSetCorrelationConflict, detail)
+	return fmt.Errorf("%s: %w: %s", op, ErrDataSetCorrelationConflict, detail)
 }
 
 func sameRecoveryCorrelation(left, right *warmstorage.DataSetInfo) bool {

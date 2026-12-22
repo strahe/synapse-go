@@ -3,6 +3,7 @@ package abi
 import (
 	"context"
 	"fmt"
+	"math/big"
 	"strings"
 
 	ethereum "github.com/ethereum/go-ethereum"
@@ -33,6 +34,10 @@ var (
 )
 
 func BatchCall(ctx context.Context, caller ContractCaller, calls []Call3) ([]Result3, error) {
+	return BatchCallAt(ctx, caller, calls, nil)
+}
+
+func BatchCallAt(ctx context.Context, caller ContractCaller, calls []Call3, block *big.Int) ([]Result3, error) {
 	if caller == nil {
 		return nil, fmt.Errorf("abi.BatchCall: nil caller")
 	}
@@ -46,7 +51,7 @@ func BatchCall(ctx context.Context, caller ContractCaller, calls []Call3) ([]Res
 	raw, err := caller.CallContract(ctx, ethereum.CallMsg{
 		To:   &multicall3Address,
 		Data: data,
-	}, nil)
+	}, block)
 	if err != nil {
 		return nil, fmt.Errorf("abi.BatchCall: aggregate3: %w", err)
 	}

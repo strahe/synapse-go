@@ -16,6 +16,7 @@ import (
 	"github.com/strahe/synapse-go/chain"
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/piece"
+	"github.com/strahe/synapse-go/signer"
 	"github.com/strahe/synapse-go/types"
 	"github.com/strahe/synapse-go/warmstorage"
 )
@@ -92,6 +93,7 @@ func resumeChainCheck(op, statusURL string, opts []CommitStatusOption) (check co
 
 type commitRequest struct {
 	CommitRequest
+	batchSigner     signer.StorageSigner
 	clientDataSetID *types.BigInt
 	onSubmitting    func(CommitSubmission)
 }
@@ -295,6 +297,11 @@ func (c *contextCore) submitCommit(
 	extraData := append([]byte(nil), req.ExtraData...)
 	var clientDataSetID *types.BigInt
 	if len(extraData) == 0 {
+		if req.batchSigner != nil {
+			batch := *c
+			batch.signer = req.batchSigner
+			c = &batch
+		}
 		extraData, clientDataSetID, err = c.presignForCommit(ctx, op, ref, req.Pieces, req.clientDataSetID)
 		if err != nil {
 			return nil, err

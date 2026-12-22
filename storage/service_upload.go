@@ -141,7 +141,7 @@ func (p *uploadPipeline) pullSecondary(index int) {
 	slot := &p.copies[index]
 	attemptsUsed := 1
 	for p.ctx.Err() == nil {
-		if p.pullAttempt(index) || !p.allowReplacement || p.ctx.Err() != nil {
+		if p.pullAttempt(index, attemptsUsed > 1) || !p.allowReplacement || p.ctx.Err() != nil {
 			return
 		}
 		found := false
@@ -221,20 +221,31 @@ func (p *uploadPipeline) selectReplacement() (uploadReplacement, error) {
 	return uploadReplacement{target: target, err: validationErr}, nil
 }
 
-func (p *uploadPipeline) pullAttempt(index int) bool {
+// A replacement was just checked by selectReplacement. Initial copies may
+// have waited through a store or earlier pulls before signing.
+func (p *uploadPipeline) pullAttempt(index int, replacement bool) bool {
 	slot := &p.copies[index]
 	target := slot.target
 	pullTarget := target
 	var transfer *uploadBatchTransfer
 	var extraData []byte
 	var err error
-	if p.service.uploadBatcher != nil {
+	if b := p.service.uploadBatcher; b != nil {
 		transfer, err = p.reservation.beginTransfer(target)
 		if err == nil {
-			pullTarget, extraData, err = p.service.uploadBatcher.authorizePull(p.ctx, target, p.pieces)
+			if replacement {
+				pullTarget, extraData, err = b.authorizeResolvedPull(p.ctx, target, p.pieces)
+			} else {
+				pullTarget, extraData, err = b.authorizePull(p.ctx, target, p.pieces)
+			}
 		}
 	} else {
-		extraData, err = target.presignForCommit(p.ctx, p.pieces)
+		if !replacement {
+			pullTarget, err = resolveUploadTarget(p.ctx, target, p.service.payerAddr)
+		}
+		if err == nil {
+			extraData, err = pullTarget.presignForCommit(p.ctx, p.pieces)
+		}
 	}
 	defer transfer.end()
 	if err != nil {

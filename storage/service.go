@@ -538,30 +538,37 @@ func (s *Service) validateUploadContextsWritable(ctx context.Context, contexts [
 	return nil
 }
 
-// resolveUploadTargets works on the operation's copy of the target slice.
 // A fresh snapshot already includes this reader's writable record.
+func resolveUploadTarget(ctx context.Context, target StorageContext, payer common.Address) (StorageContext, error) {
+	ref, bound := target.DataSetRef()
+	if !bound {
+		return target, nil
+	}
+	if ds, ok := target.(*DataSetContext); ok {
+		resolved, err := ds.resolveTransfer(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if ds.core.binding == nil {
+			return resolved, nil
+		}
+	}
+	if err := checkUploadDataSet(ctx, target.dataSetReader(), payer, ref); err != nil {
+		return nil, err
+	}
+	return target, nil
+}
+
+// resolveUploadTargets works on the operation's copy of the target slice.
 func (s *Service) resolveUploadTargets(ctx context.Context, op string, contexts []StorageContext, want ReadMode) (ReadMode, error) {
 	for i, target := range contexts {
-		ref, bound := target.DataSetRef()
-		if !bound {
-			continue
+		resolved, err := resolveUploadTarget(ctx, target, s.payerAddr)
+		if err != nil {
+			return "", fmt.Errorf("%s: target %d: %w", op, i, err)
 		}
-		reader := target.dataSetReader()
-		fresh := false
-		if ds, ok := target.(*DataSetContext); ok {
-			resolved, err := ds.resolveTransfer(ctx)
-			if err != nil {
-				return "", fmt.Errorf("%s: target %d: %w", op, i, err)
-			}
-			contexts[i] = resolved
-			fresh = ds.core.binding == nil
-		}
-		if !fresh {
-			if err := checkUploadDataSet(ctx, reader, s.payerAddr, ref); err != nil {
-				return "", fmt.Errorf("%s: target %d: %w", op, i, err)
-			}
-		}
-		if s.dsReader == nil || sameDataSetReader(reader, s.dsReader) {
+		contexts[i] = resolved
+		ref, bound := resolved.DataSetRef()
+		if !bound || s.dsReader == nil || sameDataSetReader(resolved.dataSetReader(), s.dsReader) {
 			continue
 		}
 		if err := checkUploadDataSet(ctx, s.dsReader, s.payerAddr, ref); err != nil {
@@ -587,12 +594,13 @@ func checkUploadDataSet(ctx context.Context, reader FWSSDataSetReader, payer com
 		}
 		return fmt.Errorf("validate data set %s: %w", id, err)
 	}
-	if info != nil {
-		if err := ref.validateIdentity(info, payer); err != nil {
-			return fmt.Errorf("validate data set %s: %w", id, err)
-		}
+	if info == nil || !info.DataSetID.Equal(id) {
+		return fmt.Errorf("FWSS reader returned no matching record for data set %s", id)
 	}
-	return validateUploadRecord(id, info)
+	if err := ref.validateIdentity(info, payer); err != nil {
+		return fmt.Errorf("validate data set %s: %w", id, err)
+	}
+	return ref.checkWriteTerms(info.PDPEndEpoch, info.HasDefaultStorageTerms())
 }
 
 func validateUploadRecord(id types.BigInt, info *warmstorage.DataSetInfo) error {

@@ -11,10 +11,11 @@ import (
 // A snapshot tracks the existing change channel without joining a batch.
 // A nil channel means the key did not exist when pricing started.
 type batchTargetSnapshot struct {
-	key      string
-	changed  <-chan struct{}
-	ref      *DataSetRef
-	lookupID *types.BigInt
+	key        string
+	changed    <-chan struct{}
+	ref        *DataSetRef
+	refVisible bool
+	lookupID   *types.BigInt
 }
 
 func (b *UploadBatcher) snapshotCostTargets(contexts []StorageContext) ([]batchTargetSnapshot, error) {
@@ -55,29 +56,38 @@ func (b *UploadBatcher) snapshotCostTargets(contexts []StorageContext) ([]batchT
 func (t *batchTargetSnapshot) captureLocked(state *uploadBatchNewTarget) {
 	t.changed = state.changed
 	t.ref = copyDataSetRefPtr(state.ref)
+	t.refVisible = state.refVisible
 	if state.needsLookup || (state.ref != nil && !state.refVisible) {
 		t.lookupID = new(state.clientDataSetID.Copy())
 	}
 }
 
 func (t batchTargetSnapshot) resolve(ctx context.Context, target uploadBatchUnboundTarget) (*DataSetRef, error) {
+	ref, _, err := t.lookup(ctx, target)
+	return ref, err
+}
+
+// A failed create can leave a consumed client ID. Only a writer allocates
+// its replacement. A matching record can also carry a write rejection.
+func (t batchTargetSnapshot) lookup(ctx context.Context, target uploadBatchUnboundTarget) (resolved *DataSetRef, consumed bool, err error) {
 	if t.lookupID == nil {
-		return t.ref, nil
+		return t.ref, false, nil
 	}
 	ref, found, err := target.findDataSetByClientDataSetID(ctx, *t.lookupID)
-	switch {
-	case errors.Is(err, ErrDataSetCorrelationConflict) && t.ref == nil:
-		// The next upload replaces a consumed ID after a failed create.
-		return nil, nil
-	case err != nil:
-		return nil, fmt.Errorf("recover shared data set: %w", err)
-	case !found:
-		return nil, nil
-	case !ref.valid() || !ref.ProviderID().Equal(target.ProviderID()) || !ref.ClientDataSetID().Equal(*t.lookupID):
-		return nil, ErrDataSetCorrelationConflict
-	default:
-		return &ref, nil
+	if !found && t.ref == nil && errors.Is(err, ErrDataSetCorrelationConflict) {
+		return nil, true, nil
 	}
+	if err != nil {
+		err = fmt.Errorf("recover shared data set: %w", err)
+	}
+	if !found {
+		return nil, false, err
+	}
+	if !ref.valid() || !ref.ProviderID().Equal(target.ProviderID()) || !ref.ClientDataSetID().Equal(*t.lookupID) ||
+		(t.refVisible && t.ref != nil && !ref.Equal(*t.ref)) {
+		return nil, false, ErrDataSetCorrelationConflict
+	}
+	return &ref, false, err
 }
 
 func (b *UploadBatcher) checkCostTargets(targets []batchTargetSnapshot) error {

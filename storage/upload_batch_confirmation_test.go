@@ -53,7 +53,9 @@ func checkSharedDataSetConfirmation(t *testing.T, order [3]int) {
 	id := types.NewBigInt(42)
 	reader := &fakeFWSSDataSetReader{
 		findFn: func(_ context.Context, _ common.Address, clientID types.BigInt) (*warmstorage.DataSetInfo, error) {
-			return matchingRecoveryDataSetInfo(testProvider(), id, clientID), nil
+			info := matchingRecoveryDataSetInfo(testProvider(), id, clientID)
+			info.StorageTermsID = new(common.Hash)
+			return info, nil
 		},
 		addedFn: recordedPieces(42, 8, 9),
 	}

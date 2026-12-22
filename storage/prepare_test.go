@@ -421,7 +421,7 @@ func TestPrepareChecksCopyModesBeforePricing(t *testing.T) {
 	}
 }
 
-func TestPrepareSingleTargetNeedsOnlyCostReader(t *testing.T) {
+func TestPrepareNeedsSnapshotReaderOnlyForUnconfirmedBindings(t *testing.T) {
 	ref := testDataSetRef(testID(42), testID(7))
 	bound, err := mustWritableProviderContext(t, &fakePDPProviderClient{}).ForDataSet(ref)
 	if err != nil {
@@ -430,9 +430,19 @@ func TestPrepareSingleTargetNeedsOnlyCostReader(t *testing.T) {
 	info := activePrepareDataSetInfo(ref.DataSetID())
 	info.ClientDataSetID = ref.ClientDataSetID()
 	svc := newTestService()
-	svc.dataSetCostReader = &prepareCostReader{info: info, leaves: new(big.Int)}
-	svc.costCalc = &stubCostCalc{out: &costs.MultiContextCosts{Ready: true}}
-	if _, err := svc.Prepare(t.Context(), &PrepareOptions{PieceSizes: []uint64{1}, Contexts: []StorageContext{bound}}); err != nil {
+	reader := &prepareCostReader{info: info, leaves: new(big.Int)}
+	calc := &stubCostCalc{out: &costs.MultiContextCosts{Ready: true}}
+	svc.dataSetCostReader, svc.costCalc = reader, calc
+	opts := &PrepareOptions{PieceSizes: []uint64{1}, Contexts: []StorageContext{bound}}
+	if result, err := svc.Prepare(t.Context(), opts); result != nil || !errors.Is(err, ErrUninitialized) || calc.gotRefs != nil {
+		t.Fatalf("unconfirmed binding: result=%v err=%v refs=%v", result, err, calc.gotRefs)
+	}
+	opts.Contexts[0] = mustWritableDataSetContext(t, &fakePDPProviderClient{}, ref)
+	if _, err := svc.Prepare(t.Context(), opts); err != nil {
+		t.Fatal(err)
+	}
+	refs := []ContextCostRef{{Provider: testProvider(), DataSetID: new(ref.DataSetID())}}
+	if _, err := svc.CalculateMultiContextCosts(t.Context(), opts.PieceSizes, refs, MultiCostOptions{}, testPayer()); err != nil {
 		t.Fatal(err)
 	}
 }

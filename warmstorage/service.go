@@ -394,7 +394,15 @@ func checkedDataSetInfo(op string, v fwss.DataSetInfoViewV2) (*DataSetInfo, erro
 // request. A missing data set returns [ErrNotFound]. A present data set with
 // no metadata returns a non-nil empty map.
 func (s *Service) GetDataSetWithMetadata(ctx context.Context, dataSetID types.BigInt) (*DataSetInfo, map[string]string, error) {
-	const op = "warmstorage.GetDataSetWithMetadata"
+	return s.getDataSetWithMetadata(ctx, "warmstorage.GetDataSetWithMetadata", dataSetID, nil)
+}
+
+// GetDataSetWithMetadataAt is [Service.GetDataSetWithMetadata] at a specific block number, including block zero.
+func (s *Service) GetDataSetWithMetadataAt(ctx context.Context, dataSetID types.BigInt, block uint64) (*DataSetInfo, map[string]string, error) {
+	return s.getDataSetWithMetadata(ctx, "warmstorage.GetDataSetWithMetadataAt", dataSetID, new(big.Int).SetUint64(block))
+}
+
+func (s *Service) getDataSetWithMetadata(ctx context.Context, op string, dataSetID types.BigInt, block *big.Int) (*DataSetInfo, map[string]string, error) {
 	if err := s.checkInit(); err != nil {
 		return nil, nil, err
 	}
@@ -402,7 +410,7 @@ func (s *Service) GetDataSetWithMetadata(ctx context.Context, dataSetID types.Bi
 		return nil, nil, fmt.Errorf("%s: %w: zero dataSetID", op, ErrInvalidArgument)
 	}
 	var metadata struct{ Keys, Values []string }
-	view, err := s.readDataSetWithView(ctx, dataSetID, "getAllDataSetMetadata", &metadata, dataSetID.Big())
+	view, err := s.readDataSetWithView(ctx, dataSetID, block, "getAllDataSetMetadata", &metadata, dataSetID.Big())
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: %w", op, err)
 	}
@@ -542,7 +550,7 @@ func (s *Service) clientNonceValue(
 }
 
 func (s *Service) readDataSetWithView(
-	ctx context.Context, dataSetID types.BigInt, method string, out any, args ...any,
+	ctx context.Context, dataSetID types.BigInt, block *big.Int, method string, out any, args ...any,
 ) (*fwss.DataSetInfoViewV2, error) {
 	viewABI, err := fwssview.FWSSViewMetaData.GetAbi()
 	if err != nil {
@@ -560,10 +568,10 @@ func (s *Service) readDataSetWithView(
 	if err != nil {
 		return nil, fmt.Errorf("pack getDataSetV2: %w", err)
 	}
-	results, err := iabi.BatchCall(ctx, s.caller, []iabi.Call3{
+	results, err := iabi.BatchCallAt(ctx, s.caller, []iabi.Call3{
 		{Target: s.viewAddr, CallData: viewCall},
 		{Target: s.fwssAddr, CallData: dataSetCall},
-	})
+	}, block)
 	if err != nil {
 		return nil, err
 	}
@@ -594,7 +602,7 @@ func (s *Service) confirmDataSetCorrelation(
 ) (*DataSetInfo, error) {
 	const op = "warmstorage.FindDataSetByClientDataSetID"
 	var rawNonce *big.Int
-	view, err := s.readDataSetWithView(ctx, dataSetID, "clientNonces", &rawNonce, payer, clientDataSetID.Big())
+	view, err := s.readDataSetWithView(ctx, dataSetID, nil, "clientNonces", &rawNonce, payer, clientDataSetID.Big())
 	if err != nil {
 		return nil, fmt.Errorf("%s: confirm correlation: %w", op, err)
 	}

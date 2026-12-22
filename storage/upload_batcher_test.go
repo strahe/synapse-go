@@ -2785,7 +2785,7 @@ func TestUploadBatcherReplacesTerminatedSharedDataSet(t *testing.T) {
 	var terminated atomic.Bool
 	commits.submitHook = func(commit sharedBatchCommit) error {
 		if !commit.create && terminated.CompareAndSwap(false, true) {
-			return fmt.Errorf("validate data set: %w", &DataSetPDPPaymentTerminatedError{DataSetID: types.NewBigInt(101), PDPEndEpoch: 10})
+			return fmt.Errorf("validate data set: %w", commits.lastDataSet().checkWriteTerms(10, true))
 		}
 		return nil
 	}

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -120,7 +121,7 @@ func (c *contextCore) checkBoundWrite(ref DataSetRef) error {
 	if c.binding == nil {
 		return fmt.Errorf("%w: unconfirmed data set %s", ErrUninitialized, ref.dataSetID)
 	}
-	return validateUploadTerms(ref.dataSetID, c.binding.endEpoch, !c.binding.unsupported)
+	return ref.checkWriteTerms(c.binding.endEpoch, !c.binding.unsupported)
 }
 
 func (c *ProviderContext) bindSnapshot(ref DataSetRef, metadata map[string]string, binding dataSetBinding) (*DataSetContext, error) {
@@ -164,15 +165,52 @@ func (c *DataSetContext) resolveReadMode(ctx context.Context) (*DataSetContext, 
 	return c.bindReadMode(info, md)
 }
 
+// Only an SDK-verified record can retire a shared target. A reader error
+// alone cannot establish ownership or identify the original client ID.
+type verifiedTerminationError struct {
+	*DataSetPDPPaymentTerminatedError
+	ref DataSetRef
+}
+
+func (e *verifiedTerminationError) Unwrap() error { return e.DataSetPDPPaymentTerminatedError }
+
+func (ref DataSetRef) checkWriteTerms(end types.Epoch, defaultTerms bool) error {
+	err := validateUploadTerms(ref.dataSetID, end, defaultTerms)
+	if ended, ok := errors.AsType[*DataSetPDPPaymentTerminatedError](err); ok {
+		return &verifiedTerminationError{DataSetPDPPaymentTerminatedError: ended, ref: ref}
+	}
+	return err
+}
+
+func (ref DataSetRef) readUploadSnapshot(ctx context.Context, reader any, payer common.Address) (*warmstorage.DataSetInfo, map[string]string, error) {
+	info, md, err := readDataSetSnapshot(ctx, reader, ref.dataSetID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := ref.validateIdentity(info, payer); err != nil {
+		return nil, nil, err
+	}
+	if err := ref.checkWriteTerms(info.PDPEndEpoch, info.HasDefaultStorageTerms()); err != nil {
+		return nil, nil, err
+	}
+	return info, md, nil
+}
+
 func (c *DataSetContext) resolveTransfer(ctx context.Context) (*DataSetContext, error) {
-	target, err := c.resolveReadMode(ctx)
+	if c == nil || c.core == nil {
+		return nil, fmt.Errorf("%w: nil data set context", ErrInvalidArgument)
+	}
+	if c.core.binding != nil {
+		if err := c.core.checkBoundWrite(c.ref); err != nil {
+			return nil, err
+		}
+		return c, nil
+	}
+	info, md, err := c.ref.readUploadSnapshot(ctx, c.core.dataSetReader, c.core.payer)
 	if err != nil {
 		return nil, err
 	}
-	if err := target.core.checkBoundWrite(target.ref); err != nil {
-		return nil, err
-	}
-	return target, nil
+	return (&ProviderContext{core: c.core}).bindSnapshot(c.ref, md, dataSetBinding{payer: info.Payer})
 }
 
 func (ref DataSetRef) validateIdentity(info *warmstorage.DataSetInfo, payer common.Address) error {
@@ -249,7 +287,7 @@ func resolveSharedTarget(ctx context.Context, parent uploadBatchUnboundTarget, r
 	if err != nil {
 		return nil, err
 	}
-	target, err = resolveTarget(ctx, target)
+	target, err = resolveUploadTarget(ctx, target, parent.ContextIdentity().Payer)
 	if err != nil {
 		return nil, err
 	}

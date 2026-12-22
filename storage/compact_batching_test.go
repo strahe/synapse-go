@@ -229,7 +229,7 @@ func TestUploadBatcherReplacementKeepsCreationBudget(t *testing.T) {
 	commits.submitHook = func(commit sharedBatchCommit) error {
 		if !commit.create && !terminated {
 			terminated = true
-			return &DataSetPDPPaymentTerminatedError{DataSetID: types.NewBigInt(101), PDPEndEpoch: 10}
+			return commits.lastDataSet().checkWriteTerms(10, true)
 		}
 		return nil
 	}
