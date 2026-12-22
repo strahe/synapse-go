@@ -369,9 +369,7 @@ func (c *DataSetContext) Store(ctx context.Context, r io.Reader, opts *StoreOpti
 }
 
 // store streams data to the provider and waits for it to be parked.
-// The reader is consumed in a single pass. If opts.PieceCID is defined,
-// the client skips inline commP calculation; otherwise commP is computed
-// during the upload via TeeReader. opts may be nil.
+// The reader is consumed in a single pass. opts may be nil.
 func (c *contextCore) store(ctx context.Context, op string, r io.Reader, opts *StoreOptions) (*StoreResult, error) {
 	if r == nil {
 		return nil, fmt.Errorf("%s: %w: nil reader", op, ErrInvalidArgument)

@@ -7,6 +7,7 @@ require (
 	github.com/filecoin-project/go-address v1.2.0
 	github.com/filecoin-project/go-commp-utils/v2 v2.1.0
 	github.com/filecoin-project/go-fil-commcid v0.4.1
+	github.com/filecoin-project/go-fil-commp-hashhash v0.5.0
 	github.com/filecoin-project/go-state-types v0.17.0
 	github.com/ipfs/go-cid v0.6.2
 	github.com/minio/blake2b-simd v0.0.0-20160723061019-3f5f724cb5b1
@@ -30,7 +31,6 @@ require (
 	github.com/deckarep/golang-set/v2 v2.6.0 // indirect
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1 // indirect
 	github.com/ethereum/c-kzg-4844/v2 v2.1.6 // indirect
-	github.com/filecoin-project/go-fil-commp-hashhash v0.5.0 // indirect
 	github.com/filecoin-project/go-padreader v0.0.1 // indirect
 	github.com/fsnotify/fsnotify v1.6.0 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect

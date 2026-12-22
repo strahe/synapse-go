@@ -31,38 +31,33 @@ type UploadPieceStreamingOptions struct {
 	// Transfer-Encoding: chunked.
 	Size int64
 	// PieceCID, when defined, is a pre-computed PieceCIDv2 of the payload.
-	// If set, the client skips incremental commP calculation during the
-	// streaming PUT. The server still verifies the uploaded bytes against
-	// this value during finalize; a mismatch yields an HTTP error.
+	// If set, the client skips local hashing. The provider verifies the
+	// uploaded bytes against this value during finalization.
 	PieceCID cid.Cid
-	// OnProgress is invoked after each non-empty Read from the data reader,
-	// with the cumulative byte count sent so far. It may be nil. It can run on
-	// the HTTP transport goroutine; a panic aborts the upload and is re-raised
-	// with the same value on the calling goroutine, after logging the original
-	// stack at Error level when a logger is configured.
+	// OnProgress reports the cumulative number of bytes the SDK has
+	// accepted for upload. This optional callback can run on the HTTP
+	// transport goroutine. A panic aborts the upload and is re-raised on
+	// the calling goroutine with the same value. A configured logger records
+	// the original stack at Error level.
 	OnProgress func(bytesUploaded int64)
 }
 
 // UploadStreamingResult is returned by UploadPieceStreaming on success.
 type UploadStreamingResult struct {
-	// PieceCID is the PieceCIDv2 of the uploaded piece — either the caller-
-	// provided value (when opts.PieceCID was set) or the value computed
-	// client-side during the streaming PUT.
+	// PieceCID is the supplied or locally computed PieceCIDv2.
 	PieceCID cid.Cid
 	// Size is the total byte count consumed from the data reader.
 	Size int64
 }
 
-// UploadPieceStreaming uploads a piece using the CommP-last 3-step
-// streaming protocol. This is the preferred upload path: data is streamed
-// to the server in a single pass while the PieceCID is computed inline
-// (either by the client via TeeReader or by the caller in advance).
+// UploadPieceStreaming reads data once using the CommP-last protocol.
+// Finalization requires source EOF and a matching byte count for every
+// known length, including the raw size encoded in a supplied PieceCID.
 //
 // Protocol:
 //
 //  1. POST /pdp/piece/uploads         — create upload session, get UUID
-//  2. PUT  /pdp/piece/uploads/{uuid}  — stream body; commP is computed in
-//     this pass (unless opts.PieceCID is pre-filled)
+//  2. PUT  /pdp/piece/uploads/{uuid}  — stream the body
 //  3. POST /pdp/piece/uploads/{uuid}  — finalize with the PieceCID;
 //     server validates that the uploaded bytes hash to the same value
 //
@@ -77,16 +72,9 @@ func (c *Client) UploadPieceStreaming(
 	if data == nil {
 		return nil, errors.New("pdp.UploadPieceStreaming: nil data reader")
 	}
-	if opts.Size > chain.MaxUploadSize {
-		return nil, fmt.Errorf("pdp.UploadPieceStreaming: payload size %d exceeds maximum %d bytes", opts.Size, uint64(chain.MaxUploadSize))
-	}
-	if _, err := uploadsize.Remaining(data); err != nil {
-		return nil, fmt.Errorf("pdp.UploadPieceStreaming: %w", err)
-	}
-	if opts.PieceCID.Defined() {
-		if err := validateUploadPieceCID("pdp.UploadPieceStreaming", 0, opts.PieceCID); err != nil {
-			return nil, err
-		}
+	expected, err := expectedUploadSize(data, opts)
+	if err != nil {
+		return nil, err
 	}
 
 	ctx, check := uploadcheck.Split(ctx)
@@ -122,13 +110,10 @@ func (c *Client) UploadPieceStreaming(
 		return nil, fmt.Errorf(`%w: Location="%s" body="%s"`, ErrLocationHeader, providerErrorText(loc), providerErrorText(string(createBody)))
 	}
 
-	// Step 2: streaming PUT with optional inline commP computation.
-	counted := &countingReader{r: data, max: chain.MaxUploadSize, onProgress: opts.OnProgress}
-	var body io.Reader = counted
-	var pw *piece.Writer
+	// Step 2: stream the body.
+	body := &countingReader{r: data, expected: expected, onProgress: opts.OnProgress}
 	if !opts.PieceCID.Defined() {
-		pw = piece.NewWriter()
-		body = io.TeeReader(counted, pw)
+		body.hasher = piece.NewWriter()
 	}
 
 	putURL, err := c.resolve(path.Join("pdp/piece/uploads", uploadUUID))
@@ -142,32 +127,33 @@ func (c *Client) UploadPieceStreaming(
 	putReq.Header.Set("Content-Type", "application/octet-stream")
 	if opts.Size > 0 {
 		putReq.ContentLength = opts.Size
+		if stream.Timeout > 0 {
+			body.probeCtx, body.stopProbe = context.WithTimeout(ctx, stream.Timeout)
+		} else {
+			body.probeCtx, body.stopProbe = context.WithCancel(ctx)
+		}
+		defer body.stopProbe()
 	}
 	_, _, putErr := c.doWithClient(stream, putReq, http.StatusNoContent)
-	uploaded, progressPanic := counted.finish()
-	if progressPanic != nil {
+	err = body.finish(putErr)
+	if progressPanic := body.panicked; progressPanic != nil {
 		if c.logger != nil {
 			c.logger.Error("pdp.UploadPieceStreaming: callback panicked",
 				"callback", "OnProgress", "panic", fmt.Sprint(progressPanic.value), "stack", string(progressPanic.stack))
 		}
 		panic(progressPanic.value) //nolint:forbidigo // re-raise the caller's own callback panic on its goroutine
 	}
-	if putErr != nil {
-		return nil, fmt.Errorf("pdp.UploadPieceStreaming: PUT: %w", putErr)
-	}
-	if uploaded == 0 {
-		return nil, fmt.Errorf("pdp.UploadPieceStreaming: %w", piece.ErrEmptyInput)
+	if err != nil {
+		return nil, fmt.Errorf("pdp.UploadPieceStreaming: PUT: %w", err)
 	}
 	// Note: if the PUT fails, the upload session is left on the server.
 	// The provider has no HTTP DELETE endpoint for sessions; orphaned sessions are
 	// cleaned up by the server's background maintenance tasks.
 
 	// Step 3: finalize with the PieceCID.
-	var pieceCID cid.Cid
-	if opts.PieceCID.Defined() {
-		pieceCID = opts.PieceCID
-	} else {
-		info, err := pw.Sum()
+	pieceCID := opts.PieceCID
+	if body.hasher != nil {
+		info, err := body.hasher.Sum()
 		if err != nil {
 			return nil, fmt.Errorf("pdp.UploadPieceStreaming: compute piece: %w", err)
 		}
@@ -189,7 +175,35 @@ func (c *Client) UploadPieceStreaming(
 		return nil, fmt.Errorf("pdp.UploadPieceStreaming: finalize: %w", err)
 	}
 
-	return &UploadStreamingResult{PieceCID: pieceCID, Size: uploaded}, nil
+	return &UploadStreamingResult{PieceCID: pieceCID, Size: body.n}, nil
+}
+
+func expectedUploadSize(data io.Reader, opts UploadPieceStreamingOptions) (int64, error) {
+	const op = "pdp.UploadPieceStreaming"
+	if opts.Size > chain.MaxUploadSize {
+		return 0, fmt.Errorf("%s: payload size %d exceeds maximum %d bytes", op, opts.Size, uint64(chain.MaxUploadSize))
+	}
+	size, err := uploadsize.Remaining(data)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %w", op, err)
+	}
+	if opts.Size > 0 {
+		if size > 0 && size != opts.Size {
+			return 0, fmt.Errorf("%s: input size %d differs from declared size %d", op, size, opts.Size)
+		}
+		size = opts.Size
+	}
+	if opts.PieceCID.Defined() {
+		rawSize, err := uploadPieceSize(op, 0, opts.PieceCID)
+		if err != nil {
+			return 0, err
+		}
+		if size > 0 && size != rawSize {
+			return 0, fmt.Errorf("%s: payload size %d differs from PieceCID raw size %d", op, size, rawSize)
+		}
+		size = rawSize
+	}
+	return size, nil
 }
 
 // errProgressCallbackPanicked aborts the request body after OnProgress panics.
@@ -201,43 +215,129 @@ type callbackPanic struct {
 	stack []byte
 }
 
-// countingReader wraps an io.Reader to track the number of bytes read and
-// optionally report progress via a callback. When max > 0, reads that push
-// the cumulative total past max return an error.
-//
-// net/http reads the body on its own goroutine, which can keep reading after
-// the response when the server replies early. A callback panic is therefore
-// recorded and ends the body, and finish stops later callbacks so no panic is
-// recorded after the caller has checked.
+// The transport may still be reading when the PUT returns. finish freezes
+// the count, hash and callback state without waiting for a blocked source.
 type countingReader struct {
 	r          io.Reader
-	max        int64 // 0 = no limit
+	expected   int64
+	hasher     *piece.Writer
 	onProgress func(int64)
+	probeCtx   context.Context
+	stopProbe  context.CancelFunc
 
 	mu       sync.Mutex
 	n        int64
+	readErr  error
 	finished bool
 	panicked *callbackPanic
 }
 
-func (cr *countingReader) Read(p []byte) (int, error) {
-	n, err := cr.r.Read(p)
-	if n <= 0 {
-		return n, err
+func (cr *countingReader) Close() error {
+	if cr.stopProbe != nil {
+		cr.stopProbe()
 	}
+	return nil
+}
+
+func (cr *countingReader) Read(p []byte) (int, error) {
+	cr.mu.Lock()
+	if cr.finished {
+		cr.mu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	if err := cr.readErr; err != nil {
+		cr.mu.Unlock()
+		return 0, err
+	}
+	cr.mu.Unlock()
+
+	n, err := cr.r.Read(p)
 	cr.mu.Lock()
 	defer cr.mu.Unlock()
-	if cr.panicked != nil {
-		return 0, errProgressCallbackPanicked
+	if cr.finished {
+		return 0, io.ErrClosedPipe
+	}
+	if n < 0 || n > len(p) {
+		cr.readErr = fmt.Errorf("invalid upload read count %d for %d-byte buffer", n, len(p))
+		return 0, cr.readErr
+	}
+	cr.readErr = err
+	if n == 0 {
+		return 0, err
+	}
+	limit := cr.expected
+	if limit == 0 {
+		limit = chain.MaxUploadSize
+	}
+	if int64(n) > limit-cr.n {
+		cr.readErr = withUploadReadError(excessUploadSize(limit), err)
+		return 0, cr.readErr
+	}
+	// HTTP/1.1 can deliver a response as soon as the last declared byte is sent.
+	if cr.probeCtx != nil && err == nil && int64(n) == cr.expected-cr.n {
+		cr.mu.Unlock()
+		err = probeUploadEOF(cr.probeCtx, cr.r, cr.expected)
+		cr.mu.Lock()
+		if cr.finished {
+			return 0, io.ErrClosedPipe
+		}
+		cr.readErr = err
+		if err != io.EOF { //nolint:errorlint // A wrapped EOF is a source failure.
+			return 0, err
+		}
+	}
+	if cr.hasher != nil {
+		if _, writeErr := cr.hasher.Write(p[:n]); writeErr != nil {
+			cr.readErr = withUploadReadError(writeErr, err)
+			return 0, cr.readErr
+		}
 	}
 	cr.n += int64(n)
-	if cr.max > 0 && cr.n > cr.max {
-		return 0, fmt.Errorf("pdp.UploadPieceStreaming: payload exceeds maximum size %d bytes", cr.max)
-	}
-	if cr.onProgress != nil && !cr.finished && !cr.reportProgress() {
-		return 0, errProgressCallbackPanicked
+	if cr.onProgress != nil && !cr.reportProgress() {
+		cr.readErr = errProgressCallbackPanicked
+		return 0, cr.readErr
 	}
 	return n, err
+}
+
+func excessUploadSize(expected int64) error {
+	if expected == chain.MaxUploadSize {
+		return fmt.Errorf("payload exceeds maximum size %d bytes", expected)
+	}
+	return fmt.Errorf("payload exceeds expected size %d bytes", expected)
+}
+
+// A blocked probe may outlive the PUT. It uses a private buffer and never
+// closes the caller's reader.
+func probeUploadEOF(ctx context.Context, src io.Reader, expected int64) error {
+	result := make(chan error, 1)
+	go func() {
+		var extra [1]byte
+		for range 100 {
+			if ctx.Err() != nil {
+				return
+			}
+			n, err := src.Read(extra[:])
+			if n != 0 {
+				result <- withUploadReadError(excessUploadSize(expected), err)
+				return
+			}
+			if err != nil {
+				result <- err
+				return
+			}
+		}
+		result <- io.ErrNoProgress
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-result:
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
 }
 
 // reportProgress calls onProgress with cr.mu held and reports false if it
@@ -253,13 +353,30 @@ func (cr *countingReader) reportProgress() (ok bool) {
 	return true
 }
 
-// finish stops further progress callbacks and returns the bytes read and any
-// recorded callback panic.
-func (cr *countingReader) finish() (int64, *callbackPanic) {
+func withUploadReadError(err, readErr error) error {
+	if readErr == nil || readErr == io.EOF || errors.Is(err, readErr) { //nolint:errorlint // Only a bare EOF signals a complete source.
+		return err
+	}
+	return errors.Join(err, readErr)
+}
+
+func (cr *countingReader) finish(putErr error) error {
 	cr.mu.Lock()
 	defer cr.mu.Unlock()
 	cr.finished = true
-	return cr.n, cr.panicked
+	if err := withUploadReadError(putErr, cr.readErr); err != nil {
+		return err
+	}
+	switch {
+	case cr.readErr == nil:
+		return fmt.Errorf("upload ended before source EOF after %d bytes: %w", cr.n, io.ErrUnexpectedEOF)
+	case cr.n == 0:
+		return piece.ErrEmptyInput
+	case cr.expected > 0 && cr.n != cr.expected:
+		return fmt.Errorf("read %d bytes, expected %d: %w", cr.n, cr.expected, io.ErrUnexpectedEOF)
+	default:
+		return nil
+	}
 }
 
 // FindPieceResult mirrors the JSON body of GET /pdp/piece?pieceCid=...

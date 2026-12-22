@@ -3,46 +3,70 @@ package piece
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"math/rand"
 	"testing"
+
+	"github.com/filecoin-project/go-commp-utils/v2/writer"
+	commcid "github.com/filecoin-project/go-fil-commcid"
 )
 
-func TestWriter_MatchesCalculate(t *testing.T) {
-	sizes := []int{1, 127, 1024, 1 << 20, 16 << 20}
+func TestWriterValueComparison(t *testing.T) {
+	a, b := NewWriter(), NewWriter()
+	if *a == (Writer{}) || *a == *b {
+		t.Fatal("initialized writers must be distinct from the zero value and each other")
+	}
+}
+
+func TestWriterMatchesParallelWriter(t *testing.T) {
+	sizes := []int{1, 127, 1024, smallPieceLimit - 1, smallPieceLimit, smallPieceLimit + 1, 16 << 20}
 	for _, size := range sizes {
-		size := size
-		t.Run("", func(t *testing.T) {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			data := make([]byte, size)
 			rng := rand.New(rand.NewSource(int64(size)))
 			if _, err := rng.Read(data); err != nil {
 				t.Fatalf("rng: %v", err)
 			}
 
-			want, err := Calculate(bytes.NewReader(data))
+			var reference writer.Writer
+			if _, err := reference.Write(data); err != nil {
+				t.Fatal(err)
+			}
+			sum, err := reference.Sum()
 			if err != nil {
-				t.Fatalf("Calculate: %v", err)
+				t.Fatal(err)
 			}
-
-			w := NewWriter()
-			if _, err := io.Copy(w, bytes.NewReader(data)); err != nil {
-				t.Fatalf("io.Copy: %v", err)
-			}
-			got, err := w.Sum()
+			v2, err := commcid.PieceCidV2FromV1(sum.PieceCID, uint64(size))
 			if err != nil {
-				t.Fatalf("Sum: %v", err)
+				t.Fatal(err)
 			}
-
-			if got.CIDv1 != want.CIDv1 {
-				t.Errorf("CIDv1 mismatch: got %s want %s", got.CIDv1, want.CIDv1)
-			}
-			if got.CIDv2 != want.CIDv2 {
-				t.Errorf("CIDv2 mismatch: got %s want %s", got.CIDv2, want.CIDv2)
-			}
-			if got.RawSize != want.RawSize {
-				t.Errorf("RawSize mismatch: got %d want %d", got.RawSize, want.RawSize)
+			want := PieceInfo{CIDv1: sum.PieceCID, CIDv2: v2, RawSize: uint64(size)}
+			for _, src := range []io.Reader{bytes.NewReader(data), struct{ io.Reader }{bytes.NewReader(data)}} {
+				w := NewWriter()
+				if _, err := io.Copy(w, src); err != nil {
+					t.Fatal(err)
+				}
+				if w.Written() != int64(size) || (w.large != nil) != (size > smallPieceLimit) {
+					t.Fatalf("%T: written=%d parallel=%v", src, w.Written(), w.large != nil)
+				}
+				if got, err := w.Sum(); err != nil || got != want {
+					t.Fatalf("%T: got %+v, %v, want %+v", src, got, err, want)
+				}
 			}
 		})
+	}
+}
+
+func TestWriterZeroPayloadVectors(t *testing.T) {
+	for size, want := range map[int]string{
+		127: "bafkzcibcaabdomn3tgwgrh3g532zopskstnbrd2n3sxfqbze7rxt7vqn7veigmy",
+		128: "bafkzcibcpybwiktap34inmaex4wbs6cghlq5i2j2yd2bb2zndn5ep7ralzphkdy",
+	} {
+		info, err := CalculateFromBytes(make([]byte, size))
+		if err != nil || info.CIDv2.String() != want {
+			t.Errorf("%d bytes: got %s, %v, want %s", size, info.CIDv2, err, want)
+		}
 	}
 }
 

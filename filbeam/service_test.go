@@ -13,7 +13,9 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ipfs/go-cid"
@@ -488,6 +490,36 @@ func TestGetDataSetStats_InvalidJSON(t *testing.T) {
 	_, err := svc.GetDataSetStats(context.Background(), types.NewBigInt(1))
 	if err == nil {
 		t.Fatal("expected error for invalid JSON")
+	}
+}
+
+func TestGetDataSetStatsRequiresCompleteResponse(t *testing.T) {
+	const valid = `{"cdnEgressQuota":"10","cacheMissEgressQuota":"0","extra":true}`
+	atLimit := valid + strings.Repeat(" ", 1<<20-len(valid))
+	for _, tc := range []struct {
+		name string
+		body io.Reader
+		ok   bool
+	}{
+		{"whitespace at limit", strings.NewReader(atLimit), true},
+		{"over limit", strings.NewReader(atLimit + " "), false},
+		{"second value", strings.NewReader(valid + "{}"), false},
+		{"trailing junk", strings.NewReader(valid + "!"), false},
+		{"truncated", strings.NewReader(valid[:len(valid)-1]), false},
+		{"read error after object", io.MultiReader(strings.NewReader(valid), iotest.ErrReader(io.ErrUnexpectedEOF)), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newTestService(t, chain.Calibration)
+			calls := 0
+			svc.httpClient = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				calls++
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(tc.body)}, nil
+			})}
+			stats, err := svc.GetDataSetStats(t.Context(), types.NewBigInt(1))
+			if calls != 1 || (err == nil) != tc.ok || (stats != nil) != tc.ok {
+				t.Fatalf("calls=%d stats=%v error=%v", calls, stats, err)
+			}
+		})
 	}
 }
 

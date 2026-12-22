@@ -272,8 +272,16 @@ func (s *Service) fetchStats(ctx context.Context, url string, dataSetID types.Bi
 		return nil, fmt.Errorf("filbeam.GetDataSetStats: HTTP %d: %s", resp.StatusCode, string(body))
 	}
 
+	const maxStatsBytes = 1 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxStatsBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("filbeam.GetDataSetStats: read response: %w", err)
+	}
+	if len(body) > maxStatsBytes {
+		return nil, fmt.Errorf("filbeam.GetDataSetStats: response exceeds %d bytes", maxStatsBytes)
+	}
 	var raw statsResponse
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&raw); err != nil {
+	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("filbeam.GetDataSetStats: decode: %w", err)
 	}
 

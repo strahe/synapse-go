@@ -9,8 +9,11 @@ var benchSizes = []struct {
 	name string
 	size int
 }{
+	{"1B", 1},
+	{"127B", 127},
 	{"1KB", 1 << 10},
 	{"1MB", 1 << 20},
+	{"1MB+1", 1<<20 + 1},
 	{"10MB", 10 << 20},
 }
 

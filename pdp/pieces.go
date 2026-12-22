@@ -291,7 +291,7 @@ func validateAddPieceInputs(op string, pieces []AddPieceInput) error {
 	}
 	seen := make(map[string]int, len(pieces))
 	for i, input := range pieces {
-		if err := validateUploadPieceCID(op, i, input.PieceCID); err != nil {
+		if _, err := uploadPieceSize(op, i, input.PieceCID); err != nil {
 			return err
 		}
 		key := canonicalPieceCIDKey(input.PieceCID)
@@ -303,23 +303,21 @@ func validateAddPieceInputs(op string, pieces []AddPieceInput) error {
 	return nil
 }
 
-// validateUploadPieceCID requires a PieceCIDv2 whose encoded raw size is within
-// the provider upload bounds; providers reject other pieces for add and pull.
-func validateUploadPieceCID(op string, index int, pieceCID cid.Cid) error {
+func uploadPieceSize(op string, index int, pieceCID cid.Cid) (int64, error) {
 	if !pieceCID.Defined() {
-		return fmt.Errorf("%s: undefined pieceCID at index %d", op, index)
+		return 0, fmt.Errorf("%s: undefined pieceCID at index %d", op, index)
 	}
 	info, err := piece.ParseV2(pieceCID)
 	if err != nil {
-		return fmt.Errorf("%s: pieceCID at index %d: %w", op, index, err)
+		return 0, fmt.Errorf("%s: pieceCID at index %d: %w", op, index, err)
 	}
 	if info.RawSize < chain.MinUploadSize || info.RawSize > chain.MaxUploadSize {
-		return fmt.Errorf(
+		return 0, fmt.Errorf(
 			"%s: pieceCID at index %d has raw size %d, want %d to %d bytes",
 			op, index, info.RawSize, chain.MinUploadSize, uint64(chain.MaxUploadSize),
 		)
 	}
-	return nil
+	return int64(info.RawSize), nil
 }
 
 func canonicalPieceCIDKey(pieceCID cid.Cid) string {

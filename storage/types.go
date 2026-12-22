@@ -81,13 +81,12 @@ const (
 // StoreOptions configures a single provider or data-set context Store call.
 type StoreOptions struct {
 	// PieceCID, when defined, is a pre-computed PieceCIDv2 of the payload.
-	// When set, the client skips inline commP calculation; the server still
-	// verifies the uploaded bytes match this value.
+	// The provider verifies the supplied CID and the client skips local hashing.
 	PieceCID cid.Cid
-	// OnProgress is invoked after each non-empty Read from the reader, with
-	// the cumulative bytes sent so far. It may be nil. It can run on the HTTP
-	// transport goroutine; a panic aborts the upload and is re-raised with the
-	// same value on the goroutine that called Store. The PDP client logs the
+	// OnProgress reports the cumulative number of bytes the SDK has accepted
+	// for upload. This optional callback can run on the HTTP transport
+	// goroutine. A panic aborts the upload and is re-raised with the same
+	// value on the goroutine that called Store. The PDP client logs the
 	// original stack at Error level when it has a logger.
 	OnProgress func(bytesUploaded int64)
 }
@@ -437,12 +436,10 @@ type UploadOptions struct {
 	//	opts := &storage.UploadOptions{WithCDN: &b}
 	WithCDN *bool
 	// PieceCID, when defined, is a pre-computed PieceCIDv2 of the payload.
-	// When set, the primary provider client skips inline commP calculation;
-	// the server still verifies the uploaded bytes match this value.
+	// The primary provider verifies the supplied CID and the client skips local hashing.
 	PieceCID cid.Cid
-	// OnProgress is invoked after each non-empty Read from the upload
-	// reader, with the cumulative bytes sent to the primary provider so
-	// far. It may be nil.
+	// OnProgress reports the cumulative number of bytes the SDK has accepted
+	// for upload to the primary provider. It may be nil.
 	OnProgress func(bytesUploaded int64)
 	// OnStored is invoked once the primary provider has confirmed storage of
 	// the piece. It may be nil.
@@ -485,11 +482,9 @@ type UploadToContextsOptions struct {
 	// event. FWSS does not persist it in contract state.
 	PieceMetadata map[string]string
 	// PieceCID, when defined, is a pre-computed PieceCIDv2 of the payload.
-	// When set, the primary provider client skips inline commP calculation;
-	// the server still verifies the uploaded bytes match this value.
+	// The primary provider verifies the supplied CID and the client skips local hashing.
 	PieceCID cid.Cid
-	// OnProgress is invoked after each non-empty Read from the upload reader,
-	// with the cumulative bytes sent to the primary provider so far. It may be nil.
+	// OnProgress has the same behavior as [UploadOptions.OnProgress].
 	OnProgress func(bytesUploaded int64)
 	// OnStored is invoked once the primary provider has confirmed storage of
 	// the piece. It may be nil.
@@ -526,11 +521,9 @@ type ContextUploadOptions struct {
 	// event. FWSS does not persist it in contract state.
 	PieceMetadata map[string]string
 	// PieceCID, when defined, is a pre-computed PieceCIDv2 of the payload.
-	// When set, the provider client skips inline commP calculation; the server
-	// still verifies the uploaded bytes match this value.
+	// The provider verifies the supplied CID and the client skips local hashing.
 	PieceCID cid.Cid
-	// OnProgress is invoked after each non-empty Read from the upload reader,
-	// with the cumulative bytes sent to the provider so far. It may be nil.
+	// OnProgress has the same behavior as [StoreOptions.OnProgress].
 	OnProgress func(bytesUploaded int64)
 	// OnStored is invoked once the provider has confirmed storage of the piece.
 	// It may be nil.
