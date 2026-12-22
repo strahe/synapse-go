@@ -31,9 +31,12 @@ type CreateDataSetResult struct {
 	StatusURL string
 }
 
-func creationReadMode(extraData []byte) (ReadMode, error) {
+func creationReadMode(extraData []byte, allowCustomRead bool) (ReadMode, error) {
 	creation, err := fwssauth.DecodeCreation(extraData)
 	if err != nil {
+		if allowCustomRead && errors.Is(err, fwssauth.ErrUnknownReadMode) {
+			return "", nil
+		}
 		return "", fmt.Errorf("%w: %w", ErrAuthorization, err)
 	}
 	if creation == nil {
@@ -43,7 +46,7 @@ func creationReadMode(extraData []byte) (ReadMode, error) {
 }
 
 func (c *Client) checkCreateSupport(ctx context.Context, check *uploadcheck.Scope, extraData []byte) (bool, error) {
-	mode, err := creationReadMode(extraData)
+	mode, err := creationReadMode(extraData, true)
 	if err != nil || mode != ReadRestricted {
 		return false, err
 	}

@@ -580,10 +580,7 @@ func checkUploadDataSet(ctx context.Context, reader FWSSDataSetReader, payer com
 	}
 	info, err := reader.GetDataSet(ctx, id)
 	if err != nil {
-		if ctx.Err() != nil {
-			err = ctx.Err()
-		}
-		return fmt.Errorf("validate data set %s: %w", id, err)
+		return fmt.Errorf("validate data set %s: %w", id, ref.uploadReadError(ctx, err))
 	}
 	return ref.verifyUploadRecord(info, payer)
 }

@@ -14,6 +14,7 @@ var (
 	CreateDataSet          = MustArguments("address", "uint256", "string[]", "string[]", "bytes")
 	CreateDataSetWithTerms = MustArguments("address", "uint256", "string[]", "string[]", "bytes", "bytes32")
 	CreateAndAdd           = MustArguments("bytes", "bytes")
+	ErrUnknownReadMode     = errors.New("read must be public or restricted")
 )
 
 func MustArguments(typeNames ...string) abi.Arguments {
@@ -35,7 +36,7 @@ func ParseReadMode(raw string) (string, error) {
 	case "restricted":
 		return "restricted", nil
 	default:
-		return "", errors.New("read must be public or restricted")
+		return "", ErrUnknownReadMode
 	}
 }
 

@@ -330,7 +330,8 @@ func (r *ServiceResolver) ResolveDataSetContext(ctx context.Context, dataSetID t
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
-	providerCtx, err := r.buildProviderContext(op, provider, ContextFactoryOptions{WithCDN: resolveBoolDefault(opts.WithCDN, false)})
+	withCDN := resolveBoolDefault(opts.WithCDN, false)
+	providerCtx, err := r.providerContextFromFactory(op, provider, ContextFactoryOptions{WithCDN: withCDN})
 	if err != nil {
 		return nil, err
 	}
@@ -338,7 +339,14 @@ func (r *ServiceResolver) ResolveDataSetContext(ctx context.Context, dataSetID t
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
-	return (&DataSetContext{core: providerCtx.core, ref: ref}).bindReadMode(dataSet, metadata)
+	target, err := (&DataSetContext{core: providerCtx.core, ref: ref}).bindReadMode(dataSet, metadata)
+	if err != nil {
+		return nil, err
+	}
+	if withCDN && target.core.readMode == ReadRestricted {
+		return nil, fmt.Errorf("%s: %w: restricted data sets cannot use CDN", op, ErrInvalidArgument)
+	}
+	return target, nil
 }
 
 // SelectProviderContext selects one approved, active, healthy provider and
@@ -480,16 +488,13 @@ func (r *ServiceResolver) selectWithRetry(ctx context.Context, opts SelectUpload
 // Discovery can span blocks. Confirm the selected record and metadata together.
 func (r *ServiceResolver) confirmSelection(ctx context.Context, target resolvedUploadContext) error {
 	ref := target.DataSet
-	info, metadata, err := readDataSetSnapshot(ctx, r.warmStorage, ref.dataSetID)
+	_, metadata, err := ref.readUploadSnapshot(ctx, r.warmStorage, r.payer)
 	if err != nil {
 		return &targetCheckError{
 			providerID: ref.ProviderID(),
 			cause:      err,
 			retryable:  !isTargetCheckError(err) && txutil.IsRetryableRPCError(err),
 		}
-	}
-	if err := ref.verifyUploadRecord(info, r.payer); err != nil {
-		return err
 	}
 	if !metadataMatches(metadata, target.DataSetMetadata) {
 		return ref.conflict(fmt.Errorf("%w: data set metadata changed during selection", ErrInvalidArgument))
@@ -498,6 +503,15 @@ func (r *ServiceResolver) confirmSelection(ctx context.Context, target resolvedU
 }
 
 func (r *ServiceResolver) buildProviderContext(op string, provider Provider, opts ContextFactoryOptions) (*ProviderContext, error) {
+	providerCtx, err := r.providerContextFromFactory(op, provider, opts)
+	if err != nil {
+		return nil, err
+	}
+	inheritCDN := providerCtx.core.cdnInherited && !opts.WithCDN
+	return providerCtx.withBindingOptions(op, opts.ReadMode, opts.DataSetMetadata, inheritCDN)
+}
+
+func (r *ServiceResolver) providerContextFromFactory(op string, provider Provider, opts ContextFactoryOptions) (*ProviderContext, error) {
 	providerCtx, err := r.newContext(provider, ContextFactoryOptions{
 		LegacyPieceStorageIDLimit: r.legacyPieceStorageIDLimit,
 		DataSetMetadata:           cloneStringMap(opts.DataSetMetadata),
@@ -516,8 +530,7 @@ func (r *ServiceResolver) buildProviderContext(op string, provider Provider, opt
 	if _, bound := providerCtx.DataSetRef(); bound {
 		return nil, fmt.Errorf("%s: %w: factory returned bound context", op, ErrInvalidArgument)
 	}
-	inheritCDN := providerCtx.core.cdnInherited && !opts.WithCDN
-	return providerCtx.withBindingOptions(op, opts.ReadMode, opts.DataSetMetadata, inheritCDN)
+	return providerCtx, nil
 }
 
 func (r *ServiceResolver) buildStorageContexts(op string, selections []resolvedUploadContext, opts SelectUploadContextsOptions) ([]StorageContext, error) {

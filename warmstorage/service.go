@@ -419,14 +419,14 @@ func (s *Service) getDataSetWithMetadata(ctx context.Context, op string, dataSet
 		return nil, nil, err
 	}
 	if !info.DataSetID.Equal(dataSetID) {
-		return nil, nil, fmt.Errorf("%s: unexpected data set ID %s, want %s", op, info.DataSetID.String(), dataSetID.String())
+		return nil, nil, fmt.Errorf("%s: %w: unexpected data set ID %s, want %s", op, iabi.ErrInconsistentSnapshot, info.DataSetID.String(), dataSetID.String())
 	}
 	entries, err := dataSetMetadataMap(metadata.Keys, metadata.Values)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%s: %w", op, err)
+		return nil, nil, fmt.Errorf("%s: %w: %w", op, iabi.ErrInconsistentSnapshot, err)
 	}
 	if len(entries) != len(metadata.Keys) {
-		return nil, nil, fmt.Errorf("%s: duplicate metadata key", op)
+		return nil, nil, fmt.Errorf("%s: %w: duplicate metadata key", op, iabi.ErrInconsistentSnapshot)
 	}
 	return info, entries, nil
 }

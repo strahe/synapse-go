@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -30,6 +31,66 @@ func transferClient(t *testing.T, serve http.HandlerFunc) *pdp.Client {
 		t.Fatal(err)
 	}
 	return client
+}
+
+func rawCreation(t *testing.T, keys, values []string) []byte {
+	t.Helper()
+	extra, err := createDataSetArgs.Pack(testPayer(), big.NewInt(17), keys, values, make([]byte, 65))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return extra
+}
+
+func TestRawPDPPreservesCustomReadMetadata(t *testing.T) {
+	ctx := t.Context()
+	pc := mustPieceInfo(t).CIDv2
+	create := rawCreation(t, []string{"read"}, []string{"true"})
+	combined, err := encodeCreateAndAddExtraData(rawCreation(t, []string{"read"}, []string{"false"}), []byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var posts int
+	want := fmt.Sprintf("0x%x", create)
+	client := transferClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		posts++
+		var body struct{ ExtraData string }
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		if body.ExtraData != want || r.Header.Get("Authorization") != "" {
+			t.Fatalf("changed authorization at %s", r.URL.Path)
+		}
+		if r.URL.Path == "/pdp/piece/pull" {
+			_, _ = fmt.Fprintf(w, `{"status":"complete","pieces":[{"pieceCid":%q,"status":"complete"}]}`, pc.String())
+			return
+		}
+		w.Header().Set("Location", "/status/"+common.HexToHash("0xabc").Hex())
+		w.WriteHeader(http.StatusCreated)
+	})
+	if _, err := client.CreateDataSet(ctx, testRecordKeeper(), create); err != nil {
+		t.Errorf("create: %v", err)
+	}
+	want = fmt.Sprintf("0x%x", combined)
+	if _, err := client.CreateDataSetAndAddPieces(ctx, testRecordKeeper(), []pdp.AddPieceInput{{PieceCID: pc}}, combined); err != nil {
+		t.Errorf("create and add: %v", err)
+	}
+	req := pdp.PullRequest{
+		RecordKeeper: testRecordKeeper(), ExtraData: combined,
+		Pieces: []pdp.PullPieceInput{{PieceCID: pc, SourceURL: "https://source.example/piece/" + pc.String()}},
+	}
+	if _, err := client.PullPieces(ctx, req); err != nil {
+		t.Errorf("pull: %v", err)
+	}
+	if _, err := client.WaitForPullComplete(ctx, req, time.Millisecond, nil); err != nil {
+		t.Errorf("wait: %v", err)
+	}
+	if posts != 4 {
+		t.Fatalf("posts=%d, want 4", posts)
+	}
 }
 
 func TestRestrictedCreationChecksSignedMetadataBeforeSubmission(t *testing.T) {
@@ -306,6 +367,7 @@ func TestPullRejectsConflictingAccessBeforeAuthorization(t *testing.T) {
 		return "", nil
 	}
 	source := "https://sp.example/download/" + pc.String()
+	custom := rawCreation(t, []string{"read"}, []string{"true"})
 	if _, err := public.SubmitPull(ctx, PullRequest{
 		Pieces: []cid.Cid{pc}, ExtraData: extra, From: func(cid.Cid) string { return source }, PullAuthorization: grant,
 	}); !errors.Is(err, ErrAuthorization) {
@@ -327,6 +389,10 @@ func TestPullRejectsConflictingAccessBeforeAuthorization(t *testing.T) {
 		{"signed public", extra, "", source, grant},
 		{"explicit public", []byte{1}, pdp.ReadPublic, source, grant},
 		{"mode mismatch", extra, pdp.ReadRestricted, source, nil},
+		{"custom read with explicit mode", custom, pdp.ReadPublic, source, nil},
+		{"custom read with grant", custom, "", source, grant},
+		{"duplicate read", rawCreation(t, []string{"read", "read"}, []string{"true", "restricted"}), "", source, nil},
+		{"restricted CDN", rawCreation(t, []string{"read", "withCDN"}, []string{"restricted", ""}), "", source, nil},
 		{"insecure source", []byte{1}, pdp.ReadRestricted, "http://sp.example/asset", nil},
 		{"embedded grant", []byte{1}, pdp.ReadRestricted, "https://user:pass@sp.example/asset", nil},
 		{"invalid mode", []byte{1}, "unknown", source, nil},

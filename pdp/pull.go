@@ -162,7 +162,7 @@ func (r PullRequest) targetReadMode() (ReadMode, error) {
 		return "", fmt.Errorf("%w: invalid destination read mode", ErrAuthorization)
 	}
 	if r.DataSetID == nil {
-		signed, err := creationReadMode(r.ExtraData)
+		signed, err := creationReadMode(r.ExtraData, mode == "" && !r.AuthorizationRequired)
 		if err != nil {
 			return "", err
 		}

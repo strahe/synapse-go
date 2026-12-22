@@ -256,13 +256,13 @@ func (r *ServiceResolver) downloadDataSet(ctx context.Context, dataSetID types.B
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, errors.Join(cdnErr, err))
 	}
-	providerCtx, err := r.buildProviderContext(op, provider, ContextFactoryOptions{})
+	providerCtx, err := r.providerContextFromFactory(op, provider, ContextFactoryOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, errors.Join(cdnErr, err))
 	}
 	target, err := (&DataSetContext{core: providerCtx.core, ref: ref}).bindReadMode(dataSet, metadata)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", op, err)
+		return nil, fmt.Errorf("%s: %w", op, errors.Join(cdnErr, err))
 	}
 	body, err := target.core.download(ctx, "storage.DataSetContext.Download", pieceCID, authorize)
 	if err != nil {

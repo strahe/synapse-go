@@ -96,6 +96,32 @@ func TestAuthorizedDownloadSources(t *testing.T) {
 	if opened.PieceURL(pc) != url || provider.PieceURL(pc) != url || bound.PieceURL(pc) != "" {
 		t.Fatal("unexpected online or offline retrieval URL")
 	}
+	t.Run("restricted factory", func(t *testing.T) {
+		r := *resolver
+		r.newContext = func(Provider, ContextFactoryOptions) (*ProviderContext, error) { return provider, nil }
+		target, err := r.ResolveDataSetContext(t.Context(), id, NewDataSetContextOptions{})
+		if err != nil {
+			t.Error(err)
+		} else if target.DataSetMetadata()["read"] != metadata["read"] {
+			t.Error("opened context lost the on-chain metadata")
+		}
+		if _, err := r.ResolveDataSetContext(t.Context(), id, NewDataSetContextOptions{WithCDN: new(true)}); !errors.Is(err, ErrInvalidArgument) {
+			t.Errorf("explicit CDN: %v, want ErrInvalidArgument", err)
+		}
+		authorize := func(context.Context, AuthorizationRequest) (string, error) { return grant, nil }
+		body, err := r.DownloadDataSetWithAuthorization(t.Context(), id, pc, authorize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(body)
+		_ = body.Close()
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("body=%q, err=%v", got, err)
+		}
+		if provider.DataSetMetadata()["read"] != string(ReadRestricted) {
+			t.Fatal("binding changed the shared provider")
+		}
+	})
 	for name, opts := range map[string]DownloadOptions{
 		"owned data set": {DataSetID: &id},
 		"bound data set": {Context: bound},

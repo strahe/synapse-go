@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	iabi "github.com/strahe/synapse-go/internal/abi"
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/spregistry"
 	"github.com/strahe/synapse-go/types"
@@ -359,8 +360,18 @@ func (r snapshotReplacementResolver) SelectReplacement(ctx context.Context, opts
 }
 
 func TestReplacementSnapshotConflictStopsCopy(t *testing.T) {
-	for _, stage := range []string{"selection", "binding", "preflight"} {
-		t.Run(stage, func(t *testing.T) {
+	for _, tc := range []struct {
+		stage   string
+		readErr error
+	}{
+		{"selection", nil},
+		{"binding", nil},
+		{"preflight", nil},
+		{"missing", fmt.Errorf("missing snapshot: %w", warmstorage.ErrNotFound)},
+		{"inconsistent", fmt.Errorf("duplicate metadata key: %w", iabi.ErrInconsistentSnapshot)},
+		{"transient", io.ErrUnexpectedEOF},
+	} {
+		t.Run(tc.stage, func(t *testing.T) {
 			targets, _ := pipelineTestTargets(t, 4)
 			pullErr := errors.New("pull failed")
 			targets[3].(*fakeUploadContext).pullFn = func(context.Context, PullRequest) (*PullResult, error) {
@@ -368,9 +379,11 @@ func TestReplacementSnapshotConflictStopsCopy(t *testing.T) {
 			}
 			fake := &fakeResolver{contexts: targets[2:], replacements: targets[:2]}
 			var resolver UploadResolver = fake
-			if stage != "preflight" {
+			wantErr := ErrInvalidArgument
+			restricted := tc.stage == "selection" || tc.stage == "binding"
+			if restricted {
 				r := newSnapshotProbeResolver(t, 1, func(context.Context, types.BigInt) error { return nil })
-				if stage == "selection" {
+				if tc.stage == "selection" {
 					catalog := r.warmStorage.(probeSnapshotCatalog)
 					// The directory advertises restricted access, the snapshot does not.
 					catalog.fixture.dataSetsByID = map[string]*warmstorage.DataSetInfo{testIDKey(1): activePrepareDataSetInfo(testID(1))}
@@ -390,9 +403,14 @@ func TestReplacementSnapshotConflictStopsCopy(t *testing.T) {
 				}
 			} else {
 				ref, _ := targets[0].DataSetRef()
-				info, _ := defaultTermsReader{ref: ref}.GetDataSet(t.Context(), ref.DataSetID())
-				info.Payer = testProvider().Payee
-				bad := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(&fakeFWSSDataSetReader{info: info}))
+				reader := &fakeFWSSDataSetReader{infoErr: tc.readErr}
+				if tc.readErr == nil {
+					reader.info, _ = defaultTermsReader{ref: ref}.GetDataSet(t.Context(), ref.DataSetID())
+					reader.info.Payer = testProvider().Payee
+				} else {
+					wantErr = tc.readErr
+				}
+				bad := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(reader))
 				target, err := bad.ForDataSet(ref)
 				if err != nil {
 					t.Fatal(err)
@@ -401,16 +419,23 @@ func TestReplacementSnapshotConflictStopsCopy(t *testing.T) {
 			}
 			svc := mustNewService(t, Options{Resolver: resolver, MaxSecondaryAttempts: 3})
 			opts := &UploadOptions{Copies: 2}
-			if stage != "preflight" {
+			if restricted {
 				opts.ReadMode = ReadRestricted
 				opts.PullAuthorization = func(context.Context, AuthorizationRequest) (string, error) { return "FOC-Grant source", nil }
 			}
 			got, err := svc.Upload(t.Context(), strings.NewReader("data"), opts)
-			if err != nil || got == nil || !got.PartialSuccess() || len(got.FailedAttempts) != 2 || fake.replacementCalls != 1 {
+			if err != nil || got == nil || len(got.FailedAttempts) != 2 {
 				t.Fatalf("result=%+v replacements=%d err=%v", got, fake.replacementCalls, err)
 			}
+			if tc.stage == "transient" {
+				if !got.Complete || fake.replacementCalls != 2 {
+					t.Fatalf("expected successful replacement after temporary failure: %+v", got)
+				}
+			} else if !got.PartialSuccess() || fake.replacementCalls != 1 {
+				t.Fatalf("expected replacement to stop after conflict: %+v", got)
+			}
 			attempt := got.FailedAttempts[1]
-			if !errors.Is(got.FailedAttempts[0].Err, pullErr) || !attempt.ProviderID.Equal(testID(1)) || !errors.Is(attempt.Err, ErrInvalidArgument) || attempt.Stage != CopyStagePresign {
+			if !errors.Is(got.FailedAttempts[0].Err, pullErr) || !attempt.ProviderID.Equal(testID(1)) || !errors.Is(attempt.Err, wantErr) || attempt.Stage != CopyStagePresign {
 				t.Fatalf("attempts=%+v", got.FailedAttempts)
 			}
 		})

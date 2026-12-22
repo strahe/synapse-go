@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
 
+	iabi "github.com/strahe/synapse-go/internal/abi"
 	fwssbind "github.com/strahe/synapse-go/internal/contracts/fwss"
 	fwssviewbind "github.com/strahe/synapse-go/internal/contracts/fwssview"
 	pdpbind "github.com/strahe/synapse-go/internal/contracts/pdpverifier"
@@ -1000,19 +1001,20 @@ func TestGetDataSetWithMetadataEmptyOrMissing(t *testing.T) {
 
 func TestGetDataSetWithMetadataRejectsIncompleteSnapshot(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		setup func(*testing.T, *mockCaller)
+		name     string
+		conflict bool
+		setup    func(*testing.T, *mockCaller)
 	}{
-		{"wrong data set", func(t *testing.T, m *mockCaller) {
+		{"wrong data set", true, func(t *testing.T, m *mockCaller) {
 			m.setFWSSReply(t, "getDataSetV2", dataSetInfoView(43))
 		}},
-		{"failed metadata read", func(_ *testing.T, m *mockCaller) {
+		{"failed metadata read", false, func(_ *testing.T, m *mockCaller) {
 			m.errs["getAllDataSetMetadata"] = errors.New("unavailable")
 		}},
-		{"mismatched metadata", func(t *testing.T, m *mockCaller) {
+		{"mismatched metadata", true, func(t *testing.T, m *mockCaller) {
 			m.setViewReply(t, "getAllDataSetMetadata", []string{"read"}, []string{})
 		}},
-		{"ambiguous metadata", func(t *testing.T, m *mockCaller) {
+		{"ambiguous metadata", true, func(t *testing.T, m *mockCaller) {
 			m.setViewReply(t, "getAllDataSetMetadata", []string{"read", "read"}, []string{"restricted", "public"})
 		}},
 	} {
@@ -1024,6 +1026,9 @@ func TestGetDataSetWithMetadataRejectsIncompleteSnapshot(t *testing.T) {
 			info, metadata, err := s.GetDataSetWithMetadata(t.Context(), types.NewBigInt(42))
 			if err == nil || errors.Is(err, ErrNotFound) || info != nil || metadata != nil {
 				t.Fatalf("info=%+v metadata=%v err=%v", info, metadata, err)
+			}
+			if errors.Is(err, iabi.ErrInconsistentSnapshot) != tc.conflict {
+				t.Fatalf("snapshot conflict = %t, err=%v", tc.conflict, err)
 			}
 		})
 	}

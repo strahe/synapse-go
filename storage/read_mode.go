@@ -7,6 +7,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
+	iabi "github.com/strahe/synapse-go/internal/abi"
 	"github.com/strahe/synapse-go/internal/fwssauth"
 	"github.com/strahe/synapse-go/internal/uploadcheck"
 	"github.com/strahe/synapse-go/types"
@@ -209,12 +210,22 @@ func (ref DataSetRef) checkWriteTerms(end types.Epoch, defaultTerms bool) error 
 func (ref DataSetRef) readUploadSnapshot(ctx context.Context, reader any, payer common.Address) (*warmstorage.DataSetInfo, map[string]string, error) {
 	info, md, err := readDataSetSnapshot(ctx, reader, ref.dataSetID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, ref.uploadReadError(ctx, err)
 	}
 	if err := ref.verifyUploadRecord(info, payer); err != nil {
 		return nil, nil, err
 	}
 	return info, md, nil
+}
+
+func (ref DataSetRef) uploadReadError(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if errors.Is(err, warmstorage.ErrNotFound) || errors.Is(err, ErrDataSetUnavailable) || errors.Is(err, iabi.ErrInconsistentSnapshot) {
+		return ref.conflict(err)
+	}
+	return err
 }
 
 func (ref DataSetRef) verifyUploadRecord(info *warmstorage.DataSetInfo, payer common.Address) error {

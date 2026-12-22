@@ -18,18 +18,23 @@ import (
 )
 
 func TestUploadSecondaryConflictAfterStore(t *testing.T) {
-	changeTerms := func(info *warmstorage.DataSetInfo) { info.StorageTermsID = nil }
-	changePayer := func(info *warmstorage.DataSetInfo) { info.Payer = testProvider().Payee }
+	changeTerms := func(r *fakeFWSSDataSetReader) { r.info.StorageTermsID = nil }
+	changePayer := func(r *fakeFWSSDataSetReader) { r.info.Payer = testProvider().Payee }
+	missing := func(r *fakeFWSSDataSetReader) {
+		r.info, r.infoErr = nil, fmt.Errorf("warmstorage.GetDataSet: %w", warmstorage.ErrNotFound)
+	}
 	for _, batched := range []bool{false, true} {
 		for _, tc := range []struct {
 			name        string
 			copies      int
-			change      func(*warmstorage.DataSetInfo)
+			change      func(*fakeFWSSDataSetReader)
 			wantErr     error
 			primaryFail bool
 			confirmed   []string
 		}{
 			{"queue-full", 3, nil, pdp.ErrPullQueueFull, false, []string{"1", "3", "4"}},
+			{"missing", 3, missing, warmstorage.ErrNotFound, false, []string{"1", "4"}},
+			{"empty-record", 3, func(r *fakeFWSSDataSetReader) { r.info = nil }, ErrDataSetUnavailable, false, []string{"1", "4"}},
 			{"terms", 3, changeTerms, ErrUnsupportedStorageTerms, false, []string{"1", "4"}},
 			{"payer", 3, changePayer, ErrInvalidArgument, true, []string{"4"}},
 			{"none-confirmed", 2, changeTerms, ErrUnsupportedStorageTerms, true, nil},
@@ -68,7 +73,7 @@ func TestUploadSecondaryConflictAfterStore(t *testing.T) {
 					Copies: tc.copies, ReadMode: ReadRestricted,
 					OnStored: func(types.BigInt, cid.Cid) {
 						if tc.change != nil {
-							tc.change(info)
+							tc.change(reader)
 						}
 					},
 					PullAuthorization: func(_ context.Context, req AuthorizationRequest) (string, error) {
