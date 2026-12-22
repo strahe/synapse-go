@@ -585,13 +585,7 @@ func checkUploadDataSet(ctx context.Context, reader FWSSDataSetReader, payer com
 		}
 		return fmt.Errorf("validate data set %s: %w", id, err)
 	}
-	if info == nil || !info.DataSetID.Equal(id) {
-		return fmt.Errorf("FWSS reader returned no matching record for data set %s", id)
-	}
-	if err := ref.validateIdentity(info, payer); err != nil {
-		return fmt.Errorf("validate data set %s: %w", id, err)
-	}
-	return ref.checkWriteTerms(info.PDPEndEpoch, info.HasDefaultStorageTerms())
+	return ref.verifyUploadRecord(info, payer)
 }
 
 func validateUploadRecord(id types.BigInt, info *warmstorage.DataSetInfo) error {

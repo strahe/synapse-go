@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync/atomic"
@@ -10,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/spregistry"
 	"github.com/strahe/synapse-go/types"
 	"github.com/strahe/synapse-go/warmstorage"
@@ -52,7 +54,8 @@ func newSnapshotProbeResolver(t *testing.T, sets int, beforeRead func(context.Co
 			}
 			return ctx.Err()
 		}}
-		return newProviderContext(p, client, nil, WithReadMode(opts.ReadMode))
+		return newProviderContext(p, client, nil, WithReadMode(opts.ReadMode),
+			WithPayer(testPayer()), WithChainID(serviceTestIdentity().ChainID), WithRecordKeeper(testRecordKeeper()))
 	}
 	return r
 }
@@ -249,4 +252,188 @@ func TestRestrictedSelectionRetriesWhenEarlierProbesCannotFillCopies(t *testing.
 			t.Fatalf("targets=%d reads=%d,%d err=%v", len(targets), firstReads, secondReads, err)
 		}
 	})
+}
+
+func TestUploadRejectsChangedSnapshotBeforeTransfer(t *testing.T) {
+	for _, mode := range []ReadMode{ReadPublic, ReadRestricted} {
+		for _, change := range []string{"unchanged", "payer", "metadata", "terminated", "terms"} {
+			t.Run(string(mode)+"/"+change, func(t *testing.T) {
+				info := activePrepareDataSetInfo(testID(11))
+				discovered := &warmstorage.EnhancedDataSetInfo{DataSetInfo: *info, IsLive: true, IsManaged: true}
+				if mode == ReadRestricted {
+					discovered.Metadata = map[string]string{"read": "restricted"}
+				}
+				md := discovered.Metadata
+				want := ErrInvalidArgument
+				switch change {
+				case "payer":
+					info.Payer = testProvider().Payee
+				case "metadata":
+					md = map[string]string{"source": "different"}
+				case "terminated":
+					info.PDPEndEpoch = 100
+				case "terms":
+					info.StorageTermsID = nil
+					want = ErrUnsupportedStorageTerms
+				}
+
+				var selections atomic.Int32
+				r := newTestServiceResolver(t, serviceResolverFixture{
+					approvedProviderIDs: []types.BigInt{testID(1), testID(2)},
+					activeProviders: []spregistry.PDPProvider{
+						testPDPProvider(testID(1), "https://timeout.example.com"),
+						testPDPProvider(testID(2), "https://backup.example.com"),
+					},
+					activeProviderCalls: &selections,
+					detailedDataSets:    []*warmstorage.EnhancedDataSetInfo{discovered},
+					dataSetsByID:        map[string]*warmstorage.DataSetInfo{testIDKey(11): info},
+					dataSetMetadata:     map[string]map[string]string{testIDKey(11): md},
+				})
+				var stored types.BigInt
+				stop := errors.New("reached store")
+				r.newContext = func(p Provider, opts ContextFactoryOptions) (*ProviderContext, error) {
+					client := &fakePDPProviderClient{
+						checkRestrictedFn: func(context.Context) error { return nil },
+						uploadStreamingFn: func(context.Context, io.Reader, pdp.UploadPieceStreamingOptions) (*pdp.UploadStreamingResult, error) {
+							stored = p.ID
+							return nil, stop
+						},
+					}
+					return newProviderContext(p, client, mustTestSigner(t), WithReadMode(opts.ReadMode),
+						WithPayer(testPayer()), WithChainID(serviceTestIdentity().ChainID), WithRecordKeeper(testRecordKeeper()),
+						WithFWSSDataSetReader(&fakeFWSSDataSetReader{info: info}))
+				}
+				s := mustNewService(t, Options{Resolver: r})
+				_, err := s.Upload(t.Context(), strings.NewReader("data"), &UploadOptions{Copies: 1, ReadMode: mode})
+				if change == "unchanged" {
+					if !errors.Is(err, stop) || !stored.Equal(info.ProviderID) {
+						t.Fatalf("control: stored=%v error=%v", stored, err)
+					}
+					return
+				}
+				if !stored.IsZero() || selections.Load() != 1 || errors.Is(err, ErrNoEndorsedProvider) {
+					t.Fatalf("stored=%v selections=%d err=%v", stored, selections.Load(), err)
+				}
+				if change == "terminated" {
+					requireDataSetPDPPaymentTerminated(t, err, info.DataSetID, info.PDPEndEpoch)
+				} else if !errors.Is(err, want) {
+					t.Fatalf("want %v, got %v", want, err)
+				}
+			})
+		}
+	}
+}
+
+func TestSnapshotFailureCannotBecomePartialSelection(t *testing.T) {
+	for _, wrapped := range []error{ErrInvalidArgument, ErrNoHealthyProviders, ErrInsufficientUploadContexts} {
+		cause := fmt.Errorf("snapshot failed: %w", wrapped)
+		r := newSnapshotProbeResolver(t, 2, func(_ context.Context, id types.BigInt) error {
+			if id.Equal(testID(2)) {
+				return cause
+			}
+			return nil
+		})
+		opts := SelectUploadContextsOptions{Copies: 1, ReadMode: ReadRestricted}
+		if got, err := r.ResolveUploadContexts(t.Context(), opts); err != nil || len(got) != 1 {
+			t.Fatalf("unneeded candidate: got=%v err=%v", got, err)
+		}
+		opts.Copies = 2
+		if got, err := r.ResolveUploadContexts(t.Context(), opts); got != nil || !errors.Is(err, cause) {
+			t.Errorf("secondary: got=%v want=%v err=%v", got, cause, err)
+		}
+		svc := mustNewService(t, Options{Resolver: r})
+		if got, err := svc.SelectUploadContexts(t.Context(), opts); got != nil || !errors.Is(err, cause) {
+			t.Errorf("service selection: got=%v want=%v err=%v", got, cause, err)
+		}
+	}
+}
+
+type snapshotReplacementResolver struct {
+	*fakeResolver
+	selectTarget *ServiceResolver
+}
+
+func (r snapshotReplacementResolver) SelectReplacement(ctx context.Context, opts SelectProviderContextOptions) (StorageContext, error) {
+	r.replacementCalls++
+	return r.selectTarget.SelectReplacement(ctx, opts)
+}
+
+func TestReplacementSnapshotConflictStopsCopy(t *testing.T) {
+	for _, stage := range []string{"selection", "binding", "preflight"} {
+		t.Run(stage, func(t *testing.T) {
+			targets, _ := pipelineTestTargets(t, 4)
+			pullErr := errors.New("pull failed")
+			targets[3].(*fakeUploadContext).pullFn = func(context.Context, PullRequest) (*PullResult, error) {
+				return nil, pullErr
+			}
+			fake := &fakeResolver{contexts: targets[2:], replacements: targets[:2]}
+			var resolver UploadResolver = fake
+			if stage != "preflight" {
+				r := newSnapshotProbeResolver(t, 1, func(context.Context, types.BigInt) error { return nil })
+				if stage == "selection" {
+					catalog := r.warmStorage.(probeSnapshotCatalog)
+					// The directory advertises restricted access, the snapshot does not.
+					catalog.fixture.dataSetsByID = map[string]*warmstorage.DataSetInfo{testIDKey(1): activePrepareDataSetInfo(testID(1))}
+				} else {
+					factory := r.newContext
+					r.newContext = func(p Provider, opts ContextFactoryOptions) (*ProviderContext, error) {
+						c, err := factory(p, opts)
+						if err == nil {
+							c.core.payer = testProvider().Payee
+						}
+						return c, err
+					}
+				}
+				resolver = snapshotReplacementResolver{fake, r}
+				for _, c := range targets[2:] {
+					c.(*fakeUploadContext).dataSetMetadata = map[string]string{"read": "restricted"}
+				}
+			} else {
+				ref, _ := targets[0].DataSetRef()
+				info, _ := defaultTermsReader{ref: ref}.GetDataSet(t.Context(), ref.DataSetID())
+				info.Payer = testProvider().Payee
+				bad := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(&fakeFWSSDataSetReader{info: info}))
+				target, err := bad.ForDataSet(ref)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fake.replacements[0] = target
+			}
+			svc := mustNewService(t, Options{Resolver: resolver, MaxSecondaryAttempts: 3})
+			opts := &UploadOptions{Copies: 2}
+			if stage != "preflight" {
+				opts.ReadMode = ReadRestricted
+				opts.PullAuthorization = func(context.Context, AuthorizationRequest) (string, error) { return "FOC-Grant source", nil }
+			}
+			got, err := svc.Upload(t.Context(), strings.NewReader("data"), opts)
+			if err != nil || got == nil || !got.PartialSuccess() || len(got.FailedAttempts) != 2 || fake.replacementCalls != 1 {
+				t.Fatalf("result=%+v replacements=%d err=%v", got, fake.replacementCalls, err)
+			}
+			attempt := got.FailedAttempts[1]
+			if !errors.Is(got.FailedAttempts[0].Err, pullErr) || !attempt.ProviderID.Equal(testID(1)) || !errors.Is(attempt.Err, ErrInvalidArgument) || attempt.Stage != CopyStagePresign {
+				t.Fatalf("attempts=%+v", got.FailedAttempts)
+			}
+		})
+	}
+}
+
+func TestConflictingReplacementIsExcludedFromOtherSlots(t *testing.T) {
+	conflict := errors.New("snapshot failed")
+	r := newSnapshotProbeResolver(t, 1, func(context.Context, types.BigInt) error { return conflict })
+	r.newContext = func(p Provider, opts ContextFactoryOptions) (*ProviderContext, error) {
+		client := &fakePDPProviderClient{checkRestrictedFn: func(context.Context) error { return nil }}
+		return newProviderContext(p, client, nil, WithReadMode(opts.ReadMode), WithPayer(testPayer()),
+			WithChainID(serviceTestIdentity().ChainID), WithRecordKeeper(testRecordKeeper()))
+	}
+	p := uploadPipeline{
+		ctx: t.Context(), service: mustNewService(t, Options{Resolver: r}), opts: &UploadOptions{ReadMode: ReadRestricted},
+		replacementGate: make(chan struct{}, 1), usedProviders: make(map[string]types.BigInt),
+	}
+	if _, err := p.selectReplacement(); !errors.Is(err, conflict) {
+		t.Fatalf("first slot: %v", err)
+	}
+	replacement, err := p.selectReplacement()
+	if err != nil || replacement.err != nil || !replacement.target.ProviderID().Equal(testID(2)) {
+		t.Fatalf("second slot: %+v err=%v", replacement, err)
+	}
 }

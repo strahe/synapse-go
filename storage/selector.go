@@ -37,9 +37,8 @@ const resolveConcurrency = 10
 
 type autoSelectCandidate struct {
 	resolvedUploadContext
-	probed         bool
-	probeErr       error
-	retrySelection bool
+	probed   bool
+	probeErr error
 }
 
 type providerProbeState uint8
@@ -65,10 +64,8 @@ func (c *autoSelectCandidate) probe(ctx context.Context, r *ServiceResolver) err
 	pingCtx, cancelPing := context.WithTimeout(ctx, providerPingTimeout)
 	err := r.providerPing(pingCtx, c.Provider.ServiceURL)
 	cancelPing()
-	var retrySelection bool
 	if err == nil && c.checkedContext != nil && c.DataSet != nil {
 		err = r.confirmSelection(ctx, c.resolvedUploadContext)
-		retrySelection = txutil.IsRetryableRPCError(err)
 	}
 	if err == nil && c.checkedContext != nil {
 		versionCtx, cancelVersion := context.WithTimeout(ctx, providerPingTimeout)
@@ -77,7 +74,7 @@ func (c *autoSelectCandidate) probe(ctx context.Context, r *ServiceResolver) err
 	}
 	// Discard a speculative result canceled by the primary selection.
 	if ctx.Err() == nil {
-		c.probed, c.probeErr, c.retrySelection = true, err, retrySelection
+		c.probed, c.probeErr = true, err
 	}
 	return err
 }
@@ -418,7 +415,7 @@ func (r *ServiceResolver) ResolveUploadContexts(ctx context.Context, opts Select
 		return nil, fmt.Errorf("storage.ServiceResolver.ResolveUploadContexts: %w: Copies must be greater than zero", ErrInvalidArgument)
 	}
 	selection, err := r.SelectUploadContexts(ctx, opts)
-	if err != nil && !errors.Is(err, ErrInsufficientUploadContexts) {
+	if err != nil && (selection == nil || !errors.Is(err, ErrInsufficientUploadContexts)) {
 		return nil, err
 	}
 	return selection.Contexts, nil
@@ -472,7 +469,10 @@ func (r *ServiceResolver) selectWithRetry(ctx context.Context, opts SelectUpload
 		retry.WithInitialDelay(selectorRetryInitialDelay),
 		retry.WithMaxDelay(2*time.Second),
 		retry.WithRetryIf(func(err error) bool {
-			return !errors.Is(err, errMissingSnapshotReader) && txutil.IsRetryableRPCError(err)
+			if check, ok := errors.AsType[*targetCheckError](err); ok {
+				return check.retryable
+			}
+			return txutil.IsRetryableRPCError(err)
 		}),
 	)
 }
@@ -482,16 +482,17 @@ func (r *ServiceResolver) confirmSelection(ctx context.Context, target resolvedU
 	ref := target.DataSet
 	info, metadata, err := readDataSetSnapshot(ctx, r.warmStorage, ref.dataSetID)
 	if err != nil {
-		return err
+		return &targetCheckError{
+			providerID: ref.ProviderID(),
+			cause:      err,
+			retryable:  !isTargetCheckError(err) && txutil.IsRetryableRPCError(err),
+		}
 	}
-	if err := validateDataSetIdentity(info, r.payer, ref.providerID, &ref.clientDataSetID); err != nil {
-		return err
-	}
-	if err := validateUploadRecord(ref.dataSetID, info); err != nil {
+	if err := ref.verifyUploadRecord(info, r.payer); err != nil {
 		return err
 	}
 	if !metadataMatches(metadata, target.DataSetMetadata) {
-		return fmt.Errorf("%w: data set metadata changed during selection", ErrInvalidArgument)
+		return ref.conflict(fmt.Errorf("%w: data set metadata changed during selection", ErrInvalidArgument))
 	}
 	return nil
 }
@@ -546,7 +547,7 @@ func (r *ServiceResolver) buildStorageContexts(op string, selections []resolvedU
 		}
 		dataSetCtx, err := providerCtx.bindSnapshot(*selection.DataSet, selection.DataSetMetadata, dataSetBinding{payer: r.payer})
 		if err != nil {
-			return nil, fmt.Errorf("%s: bind data set: %w", op, err)
+			return nil, fmt.Errorf("%s: bind data set: %w", op, selection.DataSet.conflict(err))
 		}
 		contexts = append(contexts, dataSetCtx)
 	}
@@ -700,7 +701,7 @@ func (r *ServiceResolver) autoSelect(ctx context.Context, opts SelectUploadConte
 	}
 	secondaries, err := r.selectHealthyCandidates(ctx, secondaryCandidates, count-1, ErrNoHealthyProviders, mode)
 	if err != nil {
-		if errors.Is(err, ErrNoHealthyProviders) {
+		if !isTargetCheckError(err) && errors.Is(err, ErrNoHealthyProviders) {
 			return primary, nil
 		}
 		return nil, err
@@ -785,7 +786,7 @@ func (r *ServiceResolver) selectHealthyCandidates(
 					states[result.index] = providerProbeHealthy
 				} else {
 					states[result.index] = providerProbeUnhealthy
-					if candidates[result.index].retrySelection || errors.Is(result.err, errMissingSnapshotReader) {
+					if isTargetCheckError(result.err) {
 						states[result.index] = providerProbeSelectionError
 					}
 					probeErrors[result.index] = fmt.Errorf(

@@ -79,13 +79,16 @@ func (t batchTargetSnapshot) lookup(ctx context.Context, target uploadBatchUnbou
 	}
 	if err != nil {
 		err = fmt.Errorf("recover shared data set: %w", err)
+		if t.ref != nil && errors.Is(err, ErrDataSetCorrelationConflict) {
+			err = t.ref.conflict(err)
+		}
 	}
 	if !found {
 		return nil, false, err
 	}
 	if !ref.valid() || !ref.ProviderID().Equal(target.ProviderID()) || !ref.ClientDataSetID().Equal(*t.lookupID) ||
 		(t.refVisible && t.ref != nil && !ref.Equal(*t.ref)) {
-		return nil, false, ErrDataSetCorrelationConflict
+		return nil, false, ref.conflict(ErrDataSetCorrelationConflict)
 	}
 	return &ref, false, err
 }

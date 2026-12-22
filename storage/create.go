@@ -191,7 +191,7 @@ func (s *Service) SelectUploadContexts(ctx context.Context, opts SelectUploadCon
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
 	selection, selectErr := s.contextSelector.SelectUploadContexts(ctx, resolved)
-	if selectErr != nil && !errors.Is(selectErr, ErrInsufficientUploadContexts) {
+	if selectErr != nil && (isTargetCheckError(selectErr) || !errors.Is(selectErr, ErrInsufficientUploadContexts)) {
 		return nil, fmt.Errorf("%s: %w", op, selectErr)
 	}
 	if err := s.validateUploadContextSelection(op, selection, resolved.Copies, selectErr); err != nil {

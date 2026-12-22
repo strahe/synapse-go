@@ -36,8 +36,8 @@ var ErrClosed = lifecycle.ErrClosed
 // only matches genuine caller-supplied validation failures.
 var ErrInvalidArgument = errors.New("storage: invalid argument")
 
-// ErrNoHealthyProviders is returned when every eligible automatically selected
-// provider fails its PDP health check.
+// ErrNoHealthyProviders indicates no eligible provider passed the required
+// provider checks, including version checks for restricted uploads.
 var ErrNoHealthyProviders = errors.New("storage: no healthy providers")
 
 // ErrEndorsementsNotConfigured is returned when endorsed-primary selection is
@@ -49,8 +49,9 @@ var ErrEndorsementsNotConfigured = spregistry.ErrEndorsementsNotConfigured
 // active, and healthy for the requested automatic upload selection.
 var ErrNoEndorsedProvider = errors.New("storage: no eligible endorsed provider")
 
-// ErrUploadTargetPending indicates a shared target is being created, is
-// not yet visible or changed during pricing. Retry [Service.Prepare].
+// ErrUploadTargetPending indicates that a shared target is being created,
+// is not yet visible, or changed during pricing. Wait for it to become
+// visible and retry the original preparation or upload preflight.
 var ErrUploadTargetPending = errors.New("storage: shared upload target is pending")
 
 // ErrUnsupportedStorageTerms matches data sets with unknown or non-default storage terms.
