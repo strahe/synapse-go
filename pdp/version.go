@@ -43,13 +43,17 @@ func supportsRestricted(version string) bool {
 // CheckRestrictedSupport checks for Curio 1.29.5 or later over HTTPS.
 // A successful check may be reused during the same upload.
 func (c *Client) CheckRestrictedSupport(ctx context.Context) error {
+	return c.requireRestrictedSupport(uploadcheck.Split(ctx))
+}
+
+func (c *Client) requireRestrictedSupport(ctx context.Context, check *uploadcheck.Scope) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if !secureEndpoint(c.baseURL) {
 		return ErrRestrictedUnsupported
 	}
-	return uploadcheck.Check(ctx, c.baseURL, c.checkRestrictedSupport)
+	return check.Check(ctx, c.baseURL, c.checkRestrictedSupport)
 }
 
 func (c *Client) checkRestrictedSupport(ctx context.Context) error {

@@ -316,3 +316,56 @@ func TestRestrictedUploadAuthorizationPanic(t *testing.T) {
 		t.Fatal("authorization panic was not propagated privately to the caller")
 	}
 }
+
+func TestNestedStoreChecksVersionIndependently(t *testing.T) {
+	for _, hook := range []string{"authorization", "transport"} {
+		t.Run(hook, func(t *testing.T) {
+			resolver, _ := restrictedUploadResolver(t, false)
+			target := resolver.contexts[1].(*DataSetContext)
+			input := new(readCountingReader)
+			var nestedErr error
+			var probes, sessions int
+			nested := func(ctx context.Context) {
+				_, nestedErr = target.Store(ctx, input, nil)
+			}
+			transport := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				switch r.URL.Path {
+				case "/version":
+					probes++
+					if probes == 1 {
+						_, _ = rec.WriteString("1.29.5")
+					} else {
+						_, _ = rec.WriteString("1.29.4")
+					}
+				case "/pdp/piece/pull":
+					nested(r.Context())
+					rec.WriteHeader(http.StatusBadRequest)
+				case "/pdp/piece/uploads":
+					sessions++
+					rec.WriteHeader(http.StatusBadRequest)
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+				}
+				return rec.Result(), nil
+			})
+			client, err := pdp.New(target.ServiceURL(), pdp.WithMaxRetries(0), pdp.WithHTTPClient(&http.Client{Transport: transport}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			target.core.client = client
+			opts := &UploadToContextsOptions{PullAuthorization: func(ctx context.Context, _ AuthorizationRequest) (string, error) {
+				if hook == "authorization" {
+					nested(ctx)
+					return "", ErrAuthorization
+				}
+				return "FOC-Grant outer", nil
+			}}
+			res, outerErr := mustNewService(t, Options{}).UploadToContexts(t.Context(), strings.NewReader("data"), resolver.contexts, opts)
+			if outerErr != nil || res == nil || !res.PartialSuccess() || !errors.Is(nestedErr, pdp.ErrRestrictedUnsupported) || probes != 2 || sessions != 0 || input.reads != 0 {
+				t.Logf("outer=%+v err=%v", res, outerErr)
+				t.Fatalf("nested store: err=%v probes=%d sessions=%d reads=%d", nestedErr, probes, sessions, input.reads)
+			}
+		})
+	}
+}

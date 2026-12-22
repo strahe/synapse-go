@@ -1,49 +1,50 @@
-// Package uploadcheck shares successful provider checks within one upload.
+// Package uploadcheck carries a provider check between the storage and PDP
+// layers of a single transfer.
 package uploadcheck
 
 import (
 	"context"
 	"net/url"
-	"sync"
+	"sync/atomic"
 )
 
-type contextKey struct{}
-
-type checks struct {
-	mu sync.Mutex
-	ok map[*url.URL]bool
+// Scope belongs to a private copy of one upload target.
+type Scope struct {
+	checked atomic.Pointer[url.URL]
 }
 
-// Begin creates a fresh scope even when the caller reuses a context.
-func Begin(ctx context.Context) (context.Context, func()) {
-	c := &checks{ok: make(map[*url.URL]bool)}
-	return context.WithValue(ctx, contextKey{}, c), func() {
-		c.mu.Lock()
-		c.ok = nil
-		c.mu.Unlock()
-	}
+type request struct {
+	context.Context
+	scope *Scope
 }
 
-// Check keys results by the client's private endpoint pointer. Two clients
-// for the same URL may use different transports.
-func Check(ctx context.Context, endpoint *url.URL, probe func(context.Context) error) error {
-	c, _ := ctx.Value(contextKey{}).(*checks)
-	if c == nil {
-		return probe(ctx)
+// Request wraps only the immediate call into PDP. Split removes the wrapper
+// before any application code, including the HTTP transport, receives ctx.
+func (s *Scope) Request(ctx context.Context) context.Context {
+	if s == nil {
+		return ctx
 	}
-	c.mu.Lock()
-	ok := c.ok[endpoint]
-	c.mu.Unlock()
-	if ok {
+	return request{ctx, s}
+}
+
+func Split(ctx context.Context) (context.Context, *Scope) {
+	if r, ok := ctx.(request); ok {
+		return r.Context, r.scope
+	}
+	return ctx, nil
+}
+
+// Check uses the client's private endpoint pointer. Two clients for the
+// same address may use different transports.
+func (s *Scope) Check(ctx context.Context, endpoint *url.URL, probe func(context.Context) error) error {
+	if s != nil && s.checked.Load() == endpoint {
 		return ctx.Err()
 	}
 	if err := probe(ctx); err != nil {
 		return err
 	}
-	c.mu.Lock()
-	if c.ok != nil {
-		c.ok[endpoint] = true
+	if s != nil {
+		s.checked.Store(endpoint)
 	}
-	c.mu.Unlock()
 	return ctx.Err()
 }

@@ -63,7 +63,11 @@ type DownloadOptions struct {
 	// Built-in contexts and data sets require restricted mode. A direct URL
 	// must be an HTTPS /download/{cid} URL for the requested PieceCIDv2.
 	// Authorized requests never follow redirects or fall back to public retrieval.
-	Authorization AuthorizeFunc
+	// JSON retains the requirement for authorization. Supply the callback
+	// again after decoding.
+	Authorization AuthorizeFunc `json:"-"`
+
+	authorizationRequired bool
 }
 
 // ErrInvalidDownloadOptions is returned when [DownloadOptions] is nil, empty,
@@ -114,6 +118,9 @@ func (s *Service) Download(ctx context.Context, pieceCID cid.Cid, opts *Download
 	}
 	if opts == nil {
 		return nil, invalidDownloadOptionsError("options must not be nil")
+	}
+	if opts.authorizationRequired && opts.Authorization == nil {
+		return nil, ErrAuthorization
 	}
 	if opts.Authorization != nil && pieceCID.Type() == piece.FilCommitmentUnsealed {
 		return nil, invalidDownloadOptionsError("authorization requires a PieceCIDv2")

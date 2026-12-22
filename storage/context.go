@@ -13,13 +13,14 @@ import (
 	"sort"
 	"time"
 
-	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ipfs/go-cid"
 
 	"github.com/strahe/synapse-go/chain"
+	"github.com/strahe/synapse-go/internal/fwssauth"
 	"github.com/strahe/synapse-go/internal/ifaceutil"
 	ityped "github.com/strahe/synapse-go/internal/typeddata"
+	"github.com/strahe/synapse-go/internal/uploadcheck"
 	"github.com/strahe/synapse-go/internal/uploadsize"
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/piece"
@@ -28,24 +29,13 @@ import (
 )
 
 var (
-	createDataSetWithTermsArgs = mustABIArguments("address", "uint256", "string[]", "string[]", "bytes", "bytes32")
-	createDataSetArgs          = mustABIArguments("address", "uint256", "string[]", "string[]", "bytes")
+	mustABIArguments           = fwssauth.MustArguments
+	createDataSetWithTermsArgs = fwssauth.CreateDataSetWithTerms
+	createDataSetArgs          = fwssauth.CreateDataSet
 	addPiecesArgs              = mustABIArguments("uint256", "string[][]", "string[][]", "bytes")
-	createAndAddArgs           = mustABIArguments("bytes", "bytes")
+	createAndAddArgs           = fwssauth.CreateAndAdd
 	bytesArgs                  = mustABIArguments("bytes")
 )
-
-func mustABIArguments(typeNames ...string) abi.Arguments {
-	args := make(abi.Arguments, len(typeNames))
-	for i, typeName := range typeNames {
-		t, err := abi.NewType(typeName, "", nil)
-		if err != nil {
-			panic("storage: failed to parse " + typeName + " ABI type: " + err.Error()) //nolint:forbidigo // init-time ABI parse: error implies a build/codegen bug, not a runtime condition
-		}
-		args[i] = abi.Argument{Type: t}
-	}
-	return args
-}
 
 var (
 	randReader                   io.Reader = rand.Reader
@@ -133,6 +123,7 @@ type contextCore struct {
 	readMode        ReadMode
 	readExplicit    bool
 	binding         *dataSetBinding
+	uploadCheck     *uploadcheck.Scope
 
 	// Optional read/write collaborators used by lifecycle methods that read
 	// PDP/FWSS state (GetScheduledRemovals, PieceStatus, DeletePiece by CID,
@@ -397,7 +388,7 @@ func (c *contextCore) store(ctx context.Context, op string, r io.Reader, opts *S
 		}
 		size = int64(info.RawSize)
 	}
-	res, err := c.client.UploadPieceStreaming(ctx, r, pdp.UploadPieceStreamingOptions{
+	res, err := c.client.UploadPieceStreaming(c.uploadCheck.Request(ctx), r, pdp.UploadPieceStreamingOptions{
 		ReadMode:   pdp.ReadMode(c.readMode),
 		Size:       size,
 		PieceCID:   opts.PieceCID,
@@ -679,7 +670,7 @@ func (c *contextCore) pull(ctx context.Context, op string, ref *DataSetRef, req 
 	waitCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var statusErr error
-	res, waitErr := c.client.WaitForPullComplete(waitCtx, pdpReq, 0, func(snapshot *pdp.PullResult) {
+	res, waitErr := c.client.WaitForPullComplete(c.uploadCheck.Request(waitCtx), pdpReq, 0, func(snapshot *pdp.PullResult) {
 		if statusErr != nil {
 			return
 		}
@@ -709,7 +700,7 @@ func (c *contextCore) submitPull(ctx context.Context, op string, ref *DataSetRef
 	if err != nil {
 		return nil, err
 	}
-	out, err := pullResultFromPDP(c.client.PullPieces(ctx, pdpReq))
+	out, err := pullResultFromPDP(c.client.PullPieces(c.uploadCheck.Request(ctx), pdpReq))
 	if err != nil {
 		return out, fmt.Errorf("%s: %w", op, err)
 	}
@@ -719,8 +710,8 @@ func (c *contextCore) submitPull(ctx context.Context, op string, ref *DataSetRef
 
 // buildPullRequest validates req and resolves its source URLs.
 func (c *contextCore) buildPullRequest(op string, ref *DataSetRef, req PullRequest) (pdp.PullRequest, error) {
-	if (c.readMode == ReadRestricted) != (req.PullAuthorization != nil) {
-		return pdp.PullRequest{}, fmt.Errorf("%s: %w: pull authorization must match read mode", op, ErrAuthorization)
+	if c.readMode == ReadPublic && req.PullAuthorization != nil {
+		return pdp.PullRequest{}, fmt.Errorf("%s: %w: authorized sources require a restricted destination", op, ErrAuthorization)
 	}
 	if len(req.Pieces) == 0 {
 		return pdp.PullRequest{}, fmt.Errorf("%s: %w: no pieces provided", op, ErrInvalidArgument)
@@ -747,6 +738,7 @@ func (c *contextCore) buildPullRequest(op string, ref *DataSetRef, req PullReque
 		return pdp.PullRequest{}, err
 	}
 	pdpReq := pdp.PullRequest{
+		ReadMode:      pdp.ReadMode(c.readMode),
 		Authorization: req.PullAuthorization,
 		ExtraData:     append([]byte(nil), req.ExtraData...),
 		RecordKeeper:  c.recordKeeper,

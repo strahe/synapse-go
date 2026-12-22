@@ -200,7 +200,7 @@ func TestRestrictedPullAuthorizationLifetime(t *testing.T) {
 	})
 	var logs bytes.Buffer
 	c.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	req := PullRequest{RecordKeeper: common.HexToAddress("0xabc"), ExtraData: []byte{1}, Pieces: slices.Clone(want)}
+	req := PullRequest{RecordKeeper: common.HexToAddress("0xabc"), ExtraData: []byte{1}, ReadMode: ReadRestricted, Pieces: slices.Clone(want)}
 	authCalls := 0
 	req.Authorization = func(_ context.Context, request AuthorizationRequest) (string, error) {
 		authCalls++
@@ -226,7 +226,7 @@ func TestAuthorizedRequestsRejectRedirects(t *testing.T) {
 	var calls atomic.Int32
 	c, srv := restrictedServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/version" {
-			_, _ = io.WriteString(w, "1.29.5")
+			t.Error("source authorization must not determine the destination read mode")
 			return
 		}
 		calls.Add(1)

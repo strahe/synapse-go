@@ -16,7 +16,6 @@ import (
 	"github.com/strahe/synapse-go/internal/idconv"
 	"github.com/strahe/synapse-go/internal/ifaceutil"
 	"github.com/strahe/synapse-go/internal/safehttp"
-	"github.com/strahe/synapse-go/internal/uploadcheck"
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/signer"
 	"github.com/strahe/synapse-go/types"
@@ -444,12 +443,7 @@ func (s *Service) Upload(ctx context.Context, r io.Reader, opts *UploadOptions) 
 	if err := validatePullAuthorization(opts.ReadMode, opts.Copies, opts.PullAuthorization); err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
-	if opts.ReadMode == ReadRestricted {
-		var finish func()
-		ctx, finish = uploadcheck.Begin(ctx)
-		defer finish()
-	}
-	contexts, err := s.resolver.ResolveUploadContexts(ctx, selectUploadContextsOptionsFromUpload(opts))
+	contexts, err := resolverForUpload(s.resolver).ResolveUploadContexts(ctx, selectUploadContextsOptionsFromUpload(opts))
 	if err != nil {
 		return nil, fmt.Errorf("%s: resolve contexts: %w", op, uploadBatchContextError(ctx, err))
 	}
@@ -510,11 +504,6 @@ func (s *Service) UploadToContexts(ctx context.Context, r io.Reader, contexts []
 	if err := validatePullAuthorization(mode, len(contexts), authorize); err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
-	if mode == ReadRestricted {
-		var finish func()
-		ctx, finish = uploadcheck.Begin(ctx)
-		defer finish()
-	}
 	if err := s.validateUploadContextsWritable(ctx, contexts); err != nil {
 		return nil, fmt.Errorf("%s: %w", op, uploadBatchContextError(ctx, err))
 	}
@@ -526,6 +515,8 @@ func (s *Service) UploadToContexts(ctx context.Context, r io.Reader, contexts []
 
 func (s *Service) validateUploadContextsWritable(ctx context.Context, contexts []StorageContext) error {
 	for i, target := range contexts {
+		target = uploadTarget(target)
+		contexts[i] = target
 		if err := target.checkUploadSupport(ctx); err != nil {
 			return fmt.Errorf("target %d: %w", i, err)
 		}

@@ -16,6 +16,7 @@ import (
 	"github.com/ipfs/go-cid"
 
 	"github.com/strahe/synapse-go/chain"
+	"github.com/strahe/synapse-go/internal/uploadcheck"
 	"github.com/strahe/synapse-go/internal/uploadsize"
 	"github.com/strahe/synapse-go/piece"
 )
@@ -88,12 +89,13 @@ func (c *Client) UploadPieceStreaming(
 		}
 	}
 
+	ctx, check := uploadcheck.Split(ctx)
 	control, stream := c.httpClient, c.streamingHTTPClient
 	switch opts.ReadMode {
 	case "", ReadPublic:
 		opts.ReadMode = ReadPublic
 	case ReadRestricted:
-		if err := c.CheckRestrictedSupport(ctx); err != nil {
+		if err := c.requireRestrictedSupport(ctx, check); err != nil {
 			return nil, err
 		}
 		control, stream = withoutRedirects(control), withoutRedirects(stream)

@@ -179,14 +179,15 @@ func sameRecoveryCorrelation(left, right *warmstorage.DataSetInfo) bool {
 
 func (c *ProviderContext) submitCreateDataSet(ctx context.Context, requestedClientDataSetID *types.BigInt) (CreateDataSetSubmission, error) {
 	const op = "storage.ProviderContext.CreateDataSet"
-	if err := c.core.checkUploadSupport(ctx); err != nil {
+	core := c.core.forUpload()
+	if err := core.checkUploadSupport(ctx); err != nil {
 		return CreateDataSetSubmission{}, err
 	}
 	extraData, clientDataSetID, err := c.signCreateDataSet(ctx, op, requestedClientDataSetID)
 	if err != nil {
 		return CreateDataSetSubmission{}, err
 	}
-	created, err := c.core.client.CreateDataSet(ctx, c.core.recordKeeper, extraData)
+	created, err := core.client.CreateDataSet(core.uploadCheck.Request(ctx), c.core.recordKeeper, extraData)
 	if err != nil {
 		return CreateDataSetSubmission{}, fmt.Errorf("%s: create dataset: %w", op, err)
 	}

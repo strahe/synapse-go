@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"slices"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ipfs/go-cid"
+
+	"github.com/strahe/synapse-go/internal/uploadcheck"
 	"github.com/strahe/synapse-go/piece"
 	"github.com/strahe/synapse-go/types"
 )
@@ -58,13 +61,19 @@ type PullRequest struct {
 	DataSetID *types.BigInt
 	// Pieces are the pieces to pull with their source URLs.
 	Pieces []PullPieceInput
+	// ReadMode declares the destination's policy for local validation only.
+	// The zero value uses recognized FWSS creation metadata when available.
+	// Set it explicitly for an existing restricted data set.
+	ReadMode ReadMode `json:",omitempty"`
 	// Authorization supplies one header covering all restricted sources.
-	// Leave nil for public sources. The destination's read mode comes
-	// from its data set or the signed create authorization.
-	Authorization AuthorizeFunc
+	// Leave nil for public sources, including pulls into a restricted data set.
+	// JSON retains the requirement for authorization. Supply the callback again after decoding.
+	Authorization AuthorizeFunc `json:"-"`
 	// FailOnQueueFull makes WaitForPullComplete return ErrPullQueueFull
 	// immediately instead of waiting for the provider's retry delay.
-	FailOnQueueFull bool
+	FailOnQueueFull bool `json:",omitempty"`
+
+	authorizationRequired bool
 }
 
 // PullPieceStatus is the per-piece status returned by POST /pdp/piece/pull.
@@ -110,7 +119,8 @@ type pullPieceWireItem struct {
 // the error matches both [ErrInvalidStatus] and [ErrPullFailed]. The result
 // retains the reported entries and is nil when there are none.
 func (c *Client) PullPieces(ctx context.Context, req PullRequest) (*PullResult, error) {
-	pull, err := c.preparePull(ctx, req)
+	ctx, check := uploadcheck.Split(ctx)
+	pull, err := c.preparePull(ctx, check, req)
 	if err != nil {
 		return nil, err
 	}
@@ -120,14 +130,41 @@ func (c *Client) PullPieces(ctx context.Context, req PullRequest) (*PullResult, 
 // A wait may outlive the caller's initial authorization. Freeze the body and
 // its corresponding sources together and retain acceptance only in this wait.
 type pullOperation struct {
-	body      []byte
-	requested map[cid.Cid]bool
-	authorize AuthorizeFunc
-	pieces    []PullPieceInput
-	accepted  string
+	body       []byte
+	requested  map[cid.Cid]bool
+	authorize  AuthorizeFunc
+	restricted bool
+	pieces     []PullPieceInput
+	accepted   string
 }
 
-func (c *Client) preparePull(ctx context.Context, req PullRequest) (*pullOperation, error) {
+func (r PullRequest) targetReadMode() (ReadMode, error) {
+	mode := r.ReadMode
+	if mode != "" && mode != ReadPublic && mode != ReadRestricted {
+		return "", fmt.Errorf("%w: invalid destination read mode", ErrAuthorization)
+	}
+	if r.DataSetID == nil {
+		signed, err := creationReadMode(r.ExtraData)
+		if err != nil {
+			return "", err
+		}
+		if signed != "" {
+			if mode != "" && mode != signed {
+				return "", fmt.Errorf("%w: destination read mode conflicts with extraData", ErrAuthorization)
+			}
+			mode = signed
+		}
+	}
+	if mode == ReadPublic && r.Authorization != nil {
+		return "", fmt.Errorf("%w: authorized sources require a restricted destination", ErrAuthorization)
+	}
+	return mode, nil
+}
+
+func (c *Client) preparePull(ctx context.Context, check *uploadcheck.Scope, req PullRequest) (*pullOperation, error) {
+	if req.authorizationRequired && req.Authorization == nil {
+		return nil, ErrAuthorization
+	}
 	if err := c.validateLegacyAddPiecesBatch("pdp.PullPieces", req.DataSetID, len(req.Pieces)); err != nil {
 		return nil, err
 	}
@@ -142,6 +179,10 @@ func (c *Client) preparePull(ctx context.Context, req PullRequest) (*pullOperati
 		return nil, errors.New("pdp.PullPieces: recordKeeper is required")
 	}
 
+	mode, err := req.targetReadMode()
+	if err != nil {
+		return nil, fmt.Errorf("pdp.PullPieces: %w", err)
+	}
 	wire := pullPiecesWire{
 		ExtraData:    "0x" + hex.EncodeToString(req.ExtraData),
 		RecordKeeper: req.RecordKeeper.Hex(),
@@ -174,6 +215,11 @@ func (c *Client) preparePull(ctx context.Context, req PullRequest) (*pullOperati
 			if err := ValidateRestrictedURL(p.SourceURL, p.PieceCID); err != nil {
 				return nil, fmt.Errorf("pdp.PullPieces: invalid source for piece %d: %w", i, err)
 			}
+		} else if mode != "" {
+			u, err := url.Parse(p.SourceURL)
+			if err != nil || u.User != nil || (mode == ReadRestricted && (u.Scheme != "https" || u.Hostname() == "")) {
+				return nil, fmt.Errorf("pdp.PullPieces: invalid source for piece %d: %w", i, ErrAuthorization)
+			}
 		}
 		wire.Pieces = append(wire.Pieces, pullPieceWireItem{
 			PieceCid:  p.PieceCID.String(),
@@ -189,10 +235,15 @@ func (c *Client) preparePull(ctx context.Context, req PullRequest) (*pullOperati
 	if err != nil {
 		return nil, fmt.Errorf("pdp.PullPieces: marshal: %w", err)
 	}
-	pull := &pullOperation{body: body, requested: requested, authorize: req.Authorization}
+	pull := &pullOperation{body: body, requested: requested, authorize: req.Authorization, restricted: mode == ReadRestricted}
 	if req.Authorization != nil {
+		if !secureEndpoint(c.baseURL) {
+			return nil, ErrAuthorization
+		}
 		pull.pieces = slices.Clone(req.Pieces)
-		if err := c.CheckRestrictedSupport(ctx); err != nil {
+	}
+	if pull.restricted {
+		if err := c.requireRestrictedSupport(ctx, check); err != nil {
 			return nil, err
 		}
 	}
@@ -272,7 +323,7 @@ func (c *Client) postPull(ctx context.Context, pull *pullOperation) (*PullResult
 		return nil, fmt.Errorf("pdp: resolve %s: %w", path, err)
 	}
 	client := c.httpClient
-	if pull.authorize != nil {
+	if pull.restricted || pull.authorize != nil {
 		client = withoutRedirects(client)
 	}
 	_, body, err := c.doRetryableWithExecutor(ctx, func() (*http.Request, error) {
@@ -364,7 +415,8 @@ func (c *Client) WaitForPullComplete(
 	pollInterval time.Duration,
 	onStatus func(*PullResult),
 ) (*PullResult, error) {
-	pull, err := c.preparePull(ctx, req)
+	ctx, check := uploadcheck.Split(ctx)
+	pull, err := c.preparePull(ctx, check, req)
 	if err != nil {
 		return nil, err
 	}

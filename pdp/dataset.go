@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/strahe/synapse-go/internal/fwssauth"
+	"github.com/strahe/synapse-go/internal/uploadcheck"
 	"github.com/strahe/synapse-go/types"
 )
 
@@ -29,6 +31,25 @@ type CreateDataSetResult struct {
 	StatusURL string
 }
 
+func creationReadMode(extraData []byte) (ReadMode, error) {
+	creation, err := fwssauth.DecodeCreation(extraData)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrAuthorization, err)
+	}
+	if creation == nil {
+		return "", nil
+	}
+	return ReadMode(creation.ReadMode), nil
+}
+
+func (c *Client) checkCreateSupport(ctx context.Context, check *uploadcheck.Scope, extraData []byte) (bool, error) {
+	mode, err := creationReadMode(extraData)
+	if err != nil || mode != ReadRestricted {
+		return false, err
+	}
+	return true, c.requireRestrictedSupport(ctx, check)
+}
+
 // CreateDataSet calls POST /pdp/data-sets. extraData must be an EIP-712
 // signed blob encoded as the PDP provider expects.
 func (c *Client) CreateDataSet(ctx context.Context, recordKeeper common.Address, extraData []byte) (*CreateDataSetResult, error) {
@@ -37,6 +58,16 @@ func (c *Client) CreateDataSet(ctx context.Context, recordKeeper common.Address,
 	}
 	if len(extraData) == 0 {
 		return nil, errors.New("pdp.CreateDataSet: empty extraData")
+	}
+	ctx, check := uploadcheck.Split(ctx)
+	restricted, err := c.checkCreateSupport(ctx, check, extraData)
+	if err != nil {
+		return nil, err
+	}
+	if restricted {
+		local := *c
+		local.httpClient = withoutRedirects(c.httpClient)
+		c = &local
 	}
 	payload := CreateDataSetRequest{
 		RecordKeeper: recordKeeper,

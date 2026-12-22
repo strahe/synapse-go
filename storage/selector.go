@@ -72,7 +72,7 @@ func (c *autoSelectCandidate) probe(ctx context.Context, r *ServiceResolver) err
 	}
 	if err == nil && c.checkedContext != nil {
 		versionCtx, cancelVersion := context.WithTimeout(ctx, providerPingTimeout)
-		err = c.checkedContext.core.client.CheckRestrictedSupport(versionCtx)
+		err = c.checkedContext.checkUploadSupport(versionCtx)
 		cancelVersion()
 	}
 	// Discard a speculative result canceled by the primary selection.
@@ -184,6 +184,18 @@ type ServiceResolver struct {
 	dataSetDetails            DataSetDetailsCatalog
 	providerPing              func(context.Context, string) error
 	newContext                ContextFactory
+	uploading                 bool
+}
+
+// Only automatic selection is part of an ongoing upload. Standalone selection
+// returns reusable contexts that must recheck the provider on each upload.
+func resolverForUpload(resolver UploadResolver) UploadResolver {
+	if r, ok := resolver.(*ServiceResolver); ok {
+		copy := *r
+		copy.uploading = true
+		return &copy
+	}
+	return resolver
 }
 
 var (
@@ -740,6 +752,9 @@ func (r *ServiceResolver) selectHealthyCandidates(
 					ReadMode:        mode,
 				})
 				candidate.probed = candidate.probeErr != nil
+				if r.uploading && candidate.probeErr == nil {
+					candidate.checkedContext = &ProviderContext{core: candidate.checkedContext.core.forUpload()}
+				}
 			}
 			go func() {
 				err := candidate.probe(candidateCtx, r)

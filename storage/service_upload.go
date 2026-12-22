@@ -193,7 +193,7 @@ func (p *uploadPipeline) selectReplacement() (uploadReplacement, error) {
 	if err := p.ctx.Err(); err != nil {
 		return uploadReplacement{}, uploadBatchContextError(p.ctx, err)
 	}
-	target, err := p.service.resolver.SelectReplacement(p.ctx, selectProviderContextOptionsForReplacement(p.opts, p.usedProviders))
+	target, err := resolverForUpload(p.service.resolver).SelectReplacement(p.ctx, selectProviderContextOptionsForReplacement(p.opts, p.usedProviders))
 	if err != nil {
 		return uploadReplacement{}, err
 	}
@@ -210,7 +210,10 @@ func (p *uploadPipeline) selectReplacement() (uploadReplacement, error) {
 	if validationErr == nil {
 		targets := []StorageContext{target}
 		_, validationErr = p.service.resolveUploadTargets(p.ctx, p.op, targets, mode)
-		target = targets[0]
+		if validationErr == nil {
+			target = uploadTarget(targets[0])
+			validationErr = target.checkUploadSupport(p.ctx)
+		}
 	}
 	if !isNilStorageContext(target) {
 		id := target.ProviderID()

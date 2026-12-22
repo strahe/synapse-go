@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/strahe/synapse-go/internal/fwssauth"
+	"github.com/strahe/synapse-go/internal/uploadcheck"
 	"github.com/strahe/synapse-go/types"
 	"github.com/strahe/synapse-go/warmstorage"
 )
@@ -28,14 +30,11 @@ func WithReadMode(mode ReadMode) ContextOption {
 }
 
 func parseReadMode(raw string) (ReadMode, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", string(ReadPublic):
-		return ReadPublic, nil
-	case string(ReadRestricted):
-		return ReadRestricted, nil
-	default:
-		return "", fmt.Errorf("%w: read must be public or restricted", ErrInvalidArgument)
+	mode, err := fwssauth.ParseReadMode(raw)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrInvalidArgument, err)
 	}
+	return ReadMode(mode), nil
 }
 
 func readModeFromMetadata(metadata map[string]string) (ReadMode, error) {
@@ -236,9 +235,33 @@ func resolveTarget(ctx context.Context, target StorageContext) (StorageContext, 
 	return target, nil
 }
 
+func (c *contextCore) forUpload() *contextCore {
+	if c.readMode != ReadRestricted || c.uploadCheck != nil {
+		return c
+	}
+	core := *c
+	core.uploadCheck = new(uploadcheck.Scope)
+	return &core
+}
+
+// Keep the check on the pipeline's private target, never on a caller's context.
+func uploadTarget(target StorageContext) StorageContext {
+	switch t := target.(type) {
+	case *ProviderContext:
+		if core := t.core.forUpload(); core != t.core {
+			return &ProviderContext{core: core}
+		}
+	case *DataSetContext:
+		if core := t.core.forUpload(); core != t.core {
+			return &DataSetContext{core: core, ref: t.ref}
+		}
+	}
+	return target
+}
+
 func (c *contextCore) checkUploadSupport(ctx context.Context) error {
 	if c.readMode == ReadRestricted {
-		return c.client.CheckRestrictedSupport(ctx)
+		return c.client.CheckRestrictedSupport(c.uploadCheck.Request(ctx))
 	}
 	return nil
 }
