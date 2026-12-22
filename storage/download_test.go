@@ -15,15 +15,71 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/filecoin-project/go-commp-utils/v2/writer"
 	"github.com/ipfs/go-cid"
 
 	"github.com/strahe/synapse-go/internal/idconv"
+	"github.com/strahe/synapse-go/internal/testutil"
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/piece"
 	"github.com/strahe/synapse-go/spregistry"
 	"github.com/strahe/synapse-go/types"
 	"github.com/strahe/synapse-go/warmstorage"
 )
+
+func BenchmarkDownloadValidation(b *testing.B) {
+	for _, size := range []int{1, 127, 1 << 10, 1 << 20, 1<<20 + 1, 10 << 20} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			data := make([]byte, size)
+			info, err := piece.CalculateFromBytes(data)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.SetBytes(int64(size))
+			for b.Loop() {
+				body := newValidatingReadCloser(io.NopCloser(bytes.NewReader(data)), info.CIDv2, info.RawSize)
+				_, err := io.Copy(io.Discard, body)
+				_ = body.Close()
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestDownloadValidationAcrossWriterBoundary(t *testing.T) {
+	for _, size := range []int{1<<20 - 1, 1 << 20, 1<<20 + 1} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			data := bytes.Repeat([]byte{0x42}, size)
+			var reference writer.Writer
+			if _, err := reference.Write(data); err != nil {
+				t.Fatal(err)
+			}
+			sum, err := reference.Sum()
+			if err != nil {
+				t.Fatal(err)
+			}
+			pc := testutil.PieceCIDv2WithRawSize(t, sum.PieceCID, uint64(size))
+			validate := func(payload []byte) error {
+				body := newValidatingReadCloser(io.NopCloser(bytes.NewReader(payload)), pc, uint64(size))
+				_, err := io.Copy(io.Discard, body)
+				_ = body.Close()
+				return err
+			}
+			if err := validate(data); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := errors.AsType[*CIDMismatchError](validate(data[:size-1])); !ok {
+				t.Error("truncated data should fail CID verification")
+			}
+			data[size-1] ^= 1
+			if _, ok := errors.AsType[*CIDMismatchError](validate(data)); !ok {
+				t.Error("modified data should fail CID verification")
+			}
+		})
+	}
+}
 
 func TestContextDownload_UsesPDPProviderClientAndValidatesPiece(t *testing.T) {
 	data := []byte{0x42}
@@ -316,6 +372,16 @@ func TestContextDownload_WithCDNUsesRetrieverFirst(t *testing.T) {
 }
 
 func TestContextDownload_WithCDNFallbacksToPDPOnRetrieverError(t *testing.T) {
+	for name, err := range map[string]error{
+		"miss":    errors.New("cdn miss"),
+		"timeout": &url.Error{Op: "Head", URL: "https://cdn.example", Err: context.DeadlineExceeded},
+	} {
+		t.Run(name, func(t *testing.T) { checkCDNFallback(t, err) })
+	}
+}
+
+func checkCDNFallback(t *testing.T, cdnErr error) {
+	t.Helper()
 	data := bytes.Repeat([]byte("fallback"), 128)
 	info, err := piece.CalculateFromBytes(data)
 	if err != nil {
@@ -328,7 +394,7 @@ func TestContextDownload_WithCDNFallbacksToPDPOnRetrieverError(t *testing.T) {
 	cdn := fakeCDNRetriever{
 		downloadPieceFn: func(context.Context, cid.Cid) (io.ReadCloser, error) {
 			cdnCalls++
-			return cdnBody, errors.New("cdn miss")
+			return cdnBody, cdnErr
 		},
 	}
 	fake := &fakePDPProviderClient{
@@ -377,13 +443,17 @@ func TestContextDownload_WithCDNContextCancellationDoesNotFallback(t *testing.T)
 		wantErr   error
 	}{
 		{name: "retriever canceled", cdnErr: context.Canceled, wantErr: context.Canceled},
-		{name: "retriever deadline", cdnErr: context.DeadlineExceeded, wantErr: context.DeadlineExceeded},
+		{name: "caller deadline", cdnErr: context.DeadlineExceeded, wantErr: context.DeadlineExceeded},
 		{name: "caller canceled with another CDN error", cdnErr: cdnFailure, cancelCtx: true, wantErr: context.Canceled},
 		{name: "caller canceled with nil CDN body", cancelCtx: true, wantErr: context.Canceled},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			callCtx, cancel := context.WithCancel(context.Background())
+			callCtx, cancel := context.WithCancel(t.Context())
+			if errors.Is(tt.wantErr, context.DeadlineExceeded) {
+				cancel()
+				callCtx, cancel = context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+			}
 			defer cancel()
 			body := &trackingReadCloser{Reader: strings.NewReader("rejected"), closeErr: errors.New("close failed")}
 			cdn := fakeCDNRetriever{downloadPieceFn: func(context.Context, cid.Cid) (io.ReadCloser, error) {
@@ -1194,7 +1264,9 @@ func TestManagerDownload_DataSetID(t *testing.T) {
 		{name: "active provider without CDN", active: true, wantPDPCalls: 1},
 		{name: "nil CDN body falls back", active: true, withCDN: true, cdnNilBody: true, wantCDNCalls: 1, wantPDPCalls: 1},
 		{name: "CDN canceled", active: true, withCDN: true, cdnErr: context.Canceled, wantErr: context.Canceled, wantCDNCalls: 1},
-		{name: "CDN deadline", active: true, withCDN: true, cdnErr: context.DeadlineExceeded, wantErr: context.DeadlineExceeded, wantCDNCalls: 1},
+		{name: "CDN deadline", active: true, withCDN: true, cdnErr: context.DeadlineExceeded, wantCDNCalls: 1, wantPDPCalls: 1},
+		{name: "CDN deadline and inactive provider", withCDN: true, cdnErr: context.DeadlineExceeded, wantErr: spregistry.ErrNotFound, wantCDNCalls: 1},
+		{name: "caller canceled during CDN timeout", active: true, withCDN: true, cdnErr: context.DeadlineExceeded, cancelCtx: true, wantErr: context.Canceled, wantCDNCalls: 1},
 		{name: "caller canceled after CDN miss", active: true, withCDN: true, cdnErr: cdnMiss, cancelCtx: true, wantErr: context.Canceled, wantCDNCalls: 1},
 		{name: "oversized CDN response", withCDN: true, oversized: true, wantCDNCalls: 1, wantReadErr: ErrMaxBytesExceeded},
 		{name: "different payer", withCDN: true, wrongPayer: true, wantErr: ErrInvalidArgument},

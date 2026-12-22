@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"sync"
 
-	commpwriter "github.com/filecoin-project/go-commp-utils/v2/writer"
 	"github.com/ipfs/go-cid"
 
 	"github.com/strahe/synapse-go/internal/redact"
@@ -34,6 +33,23 @@ type AuthorizedDownloadContext interface {
 // CDNRetriever retrieves pieces through an optional CDN for storage contexts.
 type CDNRetriever interface {
 	DownloadPiece(context.Context, cid.Cid) (io.ReadCloser, error)
+}
+
+func tryCDN(ctx context.Context, retriever CDNRetriever, info piece.PieceInfo) (body io.ReadCloser, fallback bool, err error) {
+	body, err = retriever.DownloadPiece(ctx, info.CIDv2)
+	if err == nil && body != nil {
+		return newValidatingReadCloser(body, info.CIDv2, info.RawSize), false, nil
+	}
+	if body != nil {
+		_ = body.Close()
+	}
+	if err == nil {
+		err = errors.New("CDN retriever returned nil body")
+	}
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		return nil, false, fmt.Errorf("CDN: %w", errors.Join(err, ctx.Err()))
+	}
+	return nil, true, err
 }
 
 // DataSetDownloader downloads a piece from a data set identified by ID. The
@@ -237,20 +253,14 @@ func (r *ServiceResolver) downloadDataSet(ctx context.Context, dataSetID types.B
 	}
 	var cdnErr error
 	if _, withCDN := metadata[cdnMetadataKey]; mode == ReadPublic && withCDN && r.cdnRetriever != nil {
-		var body io.ReadCloser
-		body, cdnErr = r.cdnRetriever.DownloadPiece(ctx, pieceCID)
-		if cdnErr == nil && body != nil {
-			return newValidatingReadCloser(body, pieceCID, info.RawSize), nil
+		body, fallback, err := tryCDN(ctx, r.cdnRetriever, info)
+		if err == nil {
+			return body, nil
 		}
-		if body != nil {
-			_ = body.Close()
+		if !fallback {
+			return nil, fmt.Errorf("%s: %w", op, err)
 		}
-		if cdnErr == nil {
-			cdnErr = errors.New("CDN retriever returned nil body")
-		}
-		if errors.Is(cdnErr, context.Canceled) || errors.Is(cdnErr, context.DeadlineExceeded) || ctx.Err() != nil {
-			return nil, fmt.Errorf("%s: CDN: %w", op, errors.Join(cdnErr, ctx.Err()))
-		}
+		cdnErr = err
 	}
 	provider, err := r.ResolveProvider(ctx, dataSet.ProviderID)
 	if err != nil {
@@ -339,18 +349,12 @@ func (c *contextCore) download(ctx context.Context, op string, pieceCID cid.Cid,
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
 	if authorize == nil && c.withCDN && c.cdnRetriever != nil {
-		body, err := c.cdnRetriever.DownloadPiece(ctx, pieceCID)
-		if err == nil && body != nil {
-			return newValidatingReadCloser(body, pieceCID, info.RawSize), nil
-		}
-		if body != nil {
-			_ = body.Close()
-		}
+		body, fallback, err := tryCDN(ctx, c.cdnRetriever, info)
 		if err == nil {
-			err = errors.New("CDN retriever returned nil body")
+			return body, nil
 		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
-			return nil, fmt.Errorf("%s: CDN: %w", op, errors.Join(err, ctx.Err()))
+		if !fallback {
+			return nil, fmt.Errorf("%s: %w", op, err)
 		}
 	}
 	var body io.ReadCloser
@@ -427,7 +431,7 @@ func (s *Service) downloadAndValidate(ctx context.Context, rawURL string, pieceC
 type validatingReadCloser struct {
 	mu       sync.Mutex
 	reader   io.ReadCloser
-	hasher   *commpwriter.Writer
+	hasher   *piece.Writer
 	expected cid.Cid
 	maxBytes uint64
 	read     uint64
@@ -438,7 +442,7 @@ type validatingReadCloser struct {
 func newValidatingReadCloser(reader io.ReadCloser, expected cid.Cid, maxBytes uint64) io.ReadCloser {
 	return &validatingReadCloser{
 		reader:   reader,
-		hasher:   &commpwriter.Writer{},
+		hasher:   piece.NewWriter(),
 		expected: expected,
 		maxBytes: maxBytes,
 	}
@@ -540,11 +544,7 @@ func (r *validatingReadCloser) Close() error {
 }
 
 func (r *validatingReadCloser) validate() error {
-	sum, err := r.hasher.Sum()
-	if err != nil {
-		return fmt.Errorf("storage: validate download piece: %w", err)
-	}
-	info, err := piece.PieceInfoFromV1(sum.PieceCID, uint64(sum.PayloadSize))
+	info, err := r.hasher.Sum()
 	if err != nil {
 		return fmt.Errorf("storage: validate download piece: %w", err)
 	}

@@ -219,7 +219,7 @@ func (c *Client) preparePull(ctx context.Context, check *uploadcheck.Scope, req 
 	// A validated PieceCIDv2 identifies both the commitment and its raw size.
 	requested := make(map[cid.Cid]bool, min(len(req.Pieces), MaxPullPieces))
 	for i, p := range req.Pieces {
-		if err := validateUploadPieceCID("pdp.PullPieces", i, p.PieceCID); err != nil {
+		if _, err := uploadPieceSize("pdp.PullPieces", i, p.PieceCID); err != nil {
 			return nil, err
 		}
 		requested[p.PieceCID] = false

@@ -381,24 +381,21 @@ func TestUploadPieceStreaming_RejectsEmptyInput(t *testing.T) {
 	}
 }
 
-func TestUploadPieceStreaming_PrefilledPieceCIDSkipsTee(t *testing.T) {
-	payload := bytes.Repeat([]byte{0xab}, 512)
+func TestUploadPieceStreaming_ForwardsPrefilledCIDToProvider(t *testing.T) {
+	payload := bytes.Repeat([]byte{0xcd}, 512)
 	want := testPieceInfoV2(t).CIDv2
 
-	h := &streamingUploadHandler{t: t}
+	h := &streamingUploadHandler{t: t, finalizeStatus: http.StatusUnprocessableEntity}
 	c, _ := newTestClient(t, h)
 	res, err := c.UploadPieceStreaming(context.Background(), bytes.NewReader(payload), UploadPieceStreamingOptions{
 		Size:     int64(len(payload)),
 		PieceCID: want,
 	})
-	if err != nil {
-		t.Fatalf("UploadPieceStreaming: %v", err)
-	}
-	if res.PieceCID != want {
-		t.Errorf("PieceCID=%s want %s", res.PieceCID, want)
+	if httpErr, ok := errors.AsType[*HTTPError](err); res != nil || !ok || httpErr.StatusCode != h.finalizeStatus {
+		t.Fatalf("upload=%v err=%v, want provider rejection", res, err)
 	}
 	if !bytes.Equal(h.receivedBody, payload) {
-		t.Error("body mismatch (tee branch corruption?)")
+		t.Error("body mismatch")
 	}
 	if h.finalizePieceCID != want.String() {
 		t.Errorf("finalize pieceCid=%q want %s", h.finalizePieceCID, want)
@@ -1273,12 +1270,12 @@ func TestUploadPieceStreamingLargeContentLength(t *testing.T) {
 }
 
 func TestCountingReaderMaximumPieceBoundary(t *testing.T) {
-	reader := &countingReader{r: strings.NewReader("xx"), max: chain.MaxUploadSize, n: chain.MaxUploadSize - 1}
+	reader := &countingReader{r: strings.NewReader("xx"), n: chain.MaxUploadSize - 1}
 	var buf [1]byte
 	if n, err := reader.Read(buf[:]); n != 1 || err != nil {
 		t.Fatalf("last allowed byte: n=%d error=%v", n, err)
 	}
-	if n, err := reader.Read(buf[:]); n != 0 || err == nil {
+	if n, err := reader.Read(buf[:]); n != 0 || err == nil || !strings.Contains(err.Error(), "maximum size") {
 		t.Fatalf("first excessive byte: n=%d error=%v", n, err)
 	}
 }

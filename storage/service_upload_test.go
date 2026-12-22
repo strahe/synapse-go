@@ -21,6 +21,57 @@ import (
 	"github.com/strahe/synapse-go/types"
 )
 
+func TestUploadToContextsStopsOnIncompletePUT(t *testing.T) {
+	for _, mode := range []ReadMode{ReadPublic, ReadRestricted} {
+		t.Run(string(mode), func(t *testing.T) {
+			var puts int
+			client := transferClient(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/version":
+					_, _ = io.WriteString(w, "1.29.5")
+				case r.URL.Path == "/pdp/piece/uploads":
+					w.Header().Set("Location", "/pdp/piece/uploads/id")
+					w.WriteHeader(http.StatusCreated)
+				case r.Method == http.MethodPut:
+					puts++
+					if _, err := io.CopyN(io.Discard, r.Body, 254); err != nil {
+						t.Fatal(err)
+					}
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					t.Errorf("unexpected request after incomplete upload: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			})
+			var targets []StorageContext
+			for _, id := range []uint64{1, 2} {
+				provider := testProvider()
+				provider.ID = testID(id)
+				target, err := NewProviderContext(provider, client, mustTestSigner(t), WithReadMode(mode),
+					WithPayer(testPayer()), WithChainID(serviceTestIdentity().ChainID), WithRecordKeeper(testRecordKeeper()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				targets = append(targets, target)
+			}
+			opts := &UploadToContextsOptions{
+				OnStored: func(types.BigInt, cid.Cid) { t.Error("incomplete upload reported as stored") },
+			}
+			if mode == ReadRestricted {
+				opts.PullAuthorization = func(context.Context, AuthorizationRequest) (string, error) {
+					t.Error("unexpected pull authorization")
+					return "", ErrAuthorization
+				}
+			}
+			src := struct{ io.Reader }{bytes.NewReader(make([]byte, 508))}
+			result, err := newTestService().UploadToContexts(t.Context(), src, targets, opts)
+			if puts != 1 || result != nil || !errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("PUTs=%d result=%v err=%v", puts, result, err)
+			}
+		})
+	}
+}
+
 func pipelineTestTargets(t *testing.T, count int) ([]StorageContext, PieceInput) {
 	t.Helper()
 	piece := batchTestPiece(t, "pipeline")
