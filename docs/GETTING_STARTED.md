@@ -158,6 +158,11 @@ returning the full authorization header. Read to EOF to verify the stored
 bytes before decrypting them. The [go-keysmith example](../interop/transfer_test.go)
 uses a grant for a single PieceCID.
 
+For a manual [Pull](https://pkg.go.dev/github.com/strahe/synapse-go/storage#PullRequest),
+provide a grant only when the source requires one. A public HTTPS source
+can supply encrypted bytes to a restricted destination. An authorized
+source requires a restricted destination.
+
 ### Commit Batching
 
 The root client batches commits from concurrent uploads to the same target.
@@ -350,8 +355,15 @@ result, err := dataSetCtx.Upload(ctx, file, &storage.ContextUploadOptions{
 
 `NewDataSetContext` opens only data sets owned by your account. Use
 `NewProviderContext` to open a provider by ID, or `SelectProviderContext` to
-pick a healthy approved one. Contexts never change target; use
-`providerCtx.ForDataSet(ref)` to get a `DataSetContext` for a created data set.
+pick a healthy approved one.
+
+After creation, `providerCtx.ForDataSet(ref)` binds the IDs offline.
+To use the data set as a copy source, open it with `NewDataSetContext`
+and set `NewDataSetContextOptions.ProviderID` to the expected provider ID.
+Check the returned reference with `DataSetRef.Equal` before calling
+[PieceURL](https://pkg.go.dev/github.com/strahe/synapse-go/storage#DataSetContext.PieceURL).
+If the data set is not yet visible, retry opening it. A completed upload
+also provides a `RetrievalURL` for each successful copy.
 
 Low-level `CreateAndAdd`, `Commit`, and `Pull` requests are sent as one
 request and are not split. A request must fit 65,248 bytes of encoded

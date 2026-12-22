@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -58,10 +59,15 @@ func (r *registry) GetDataSetWithMetadata(_ context.Context, id types.BigInt) (*
 
 type provider struct {
 	*httptest.Server
-	files sync.Map
+	files  sync.Map
+	public sync.Map
+	probes atomic.Int32
 }
 
 func (p *provider) downloadURL(pc cid.Cid) string {
+	if _, ok := p.public.Load(pc.String()); ok {
+		return p.URL + "/public/" + pc.String()
+	}
 	return p.URL + "/download/" + pc.String()
 }
 
@@ -71,7 +77,16 @@ func newProvider(t *testing.T, f *fixture, id uint64, primary *provider) *provid
 	p := &provider{Server: httptest.NewTLSServer(mux)}
 	t.Cleanup(p.Close)
 	mux.HandleFunc("GET /version", func(w http.ResponseWriter, _ *http.Request) {
+		p.probes.Add(1)
 		_, _ = fmt.Fprint(w, "1.29.5+calibnet+git_test")
+	})
+	mux.HandleFunc("GET /public/{cid}", func(w http.ResponseWriter, r *http.Request) {
+		value, ok := p.public.Load(r.PathValue("cid"))
+		if !ok || r.Header.Values("Authorization") != nil {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		_, _ = w.Write(value.(object).piece)
 	})
 	mux.HandleFunc("GET /download/{cid}", func(w http.ResponseWriter, r *http.Request) {
 		value, ok := p.files.Load(r.PathValue("cid"))
@@ -126,6 +141,9 @@ func newProvider(t *testing.T, f *fixture, id uint64, primary *provider) *provid
 			result := pdp.PullResult{Status: pdp.PullStatusComplete}
 			for _, item := range req.Pieces {
 				value, ok := primary.files.Load(item.PieceCID)
+				if !ok {
+					value, ok = primary.public.Load(item.PieceCID)
+				}
 				if !ok || item.SourceURL != primary.downloadURL(value.(object).cid) {
 					w.WriteHeader(http.StatusBadRequest)
 					return
@@ -145,8 +163,16 @@ func newProvider(t *testing.T, f *fixture, id uint64, primary *provider) *provid
 	status := "/pdp/data-sets/created/" + tx
 	added := fmt.Sprintf("/pdp/data-sets/%d/pieces/added/%s", id, tx)
 	commit := func(location string) http.HandlerFunc {
-		return func(w http.ResponseWriter, _ *http.Request) {
-			if _, ok := p.files.Load(f.cid.String()); !ok {
+		return func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Pieces []struct{ PieceCID string }
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Pieces) != 1 {
+				t.Error("invalid commit request")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if _, ok := p.files.Load(req.Pieces[0].PieceCID); !ok {
 				t.Error("commit before store")
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -171,7 +197,9 @@ func (p *provider) copyTo(ctx context.Context, file object, header string, targe
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", header)
+	if header != "" {
+		req.Header.Set("Authorization", header)
+	}
 	resp, err := p.Client().Do(req)
 	if err != nil {
 		return err
@@ -313,7 +341,14 @@ func testRestrictedCopies(t *testing.T, batched, existing bool) {
 	if !upload.Complete || len(upload.Copies) != 2 || !upload.PieceCID.Equals(f.cid) {
 		t.Fatalf("incomplete restricted upload: %d/2", len(upload.Copies))
 	}
+	wantProbes := int32(1)
+	if batched {
+		wantProbes++ // The batch owns its submission independently of the transfer.
+	}
 	for i, s := range []*provider{a, b} {
+		if got := s.probes.Load(); got != wantProbes {
+			t.Fatalf("provider %d: got %d version probes, want %d", i, got, wantProbes)
+		}
 		if upload.Copies[i].IsNewDataSet == existing || !upload.Copies[i].DataSetID.Equal(types.NewBigInt(uint64(i+1))) {
 			t.Fatalf("unexpected data set for copy %d", i)
 		}
@@ -342,6 +377,45 @@ func testRestrictedCopies(t *testing.T, batched, existing bool) {
 	if existing || batched {
 		return
 	}
+	t.Run("public source to restricted destination", func(t *testing.T) {
+		file := *f
+		file.object = f.seal(t)
+		a.public.Store(file.cid.String(), file.object)
+		target, err := service.NewDataSetContext(ctx, upload.Copies[1].DataSetID, storage.NewDataSetContextOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pieces := []storage.PieceInput{{PieceCID: file.cid}}
+		extra, err := target.PresignForCommit(ctx, pieces)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sourceProbes, targetProbes := a.probes.Load(), b.probes.Load()
+		if _, err := target.Pull(ctx, storage.PullRequest{
+			Pieces: []cid.Cid{file.cid}, From: a.downloadURL, ExtraData: extra,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if a.probes.Load() != sourceProbes || b.probes.Load() != targetProbes+1 {
+			t.Fatal("expected one version check on the destination only")
+		}
+		result, err := target.Commit(ctx, storage.CommitRequest{Pieces: pieces, ExtraData: extra})
+		if err != nil || result.IsNewDataSet || !result.DataSet.DataSetID().Equal(upload.Copies[1].DataSetID) || len(result.PieceIDs) != 1 {
+			t.Fatalf("append pulled piece: %+v, %v", result, err)
+		}
+		if body, err := target.Download(ctx, file.cid); !errors.Is(err, storage.ErrAuthorization) {
+			if body != nil {
+				_ = body.Close()
+			}
+			t.Fatalf("download without grant: %v", err)
+		}
+		_, authorize := file.authorizer(t, targets)
+		body, err := target.DownloadWithAuthorization(ctx, file.cid, authorize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file.check(t, readAll(t, body))
+	})
 	t.Run("explicit scope for two pieces", func(t *testing.T) {
 		other := f.seal(t)
 		a.files.Store(other.cid.String(), other)

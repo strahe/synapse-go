@@ -70,28 +70,10 @@ so concurrent uploads can share a transaction; see
 
 ## Testing
 
-Integration tests require `INTEGRATION_PRIVATE_KEY` in `.env` (needs **tFIL** for gas + **5 USDFC**).
-
-`INTEGRATION_RPC_URL` is optional.
-
-Local test commands (integration targets use Calibration):
-
-```bash
-make test                      # seconds; normal development loop
-make test-interop              # local restricted transfers with go-keysmith and go-fee
-make test-integration-readonly # 30-60s; read-only Calibration checks
-make test-integration-fast     # 5-10m; upload/download smoke with cleanup
-make test-integration-cross    # standard cross-package tests; 90m timeout
-make test-integration-one-byte # public one-byte round trip
-INTEGRATION_RESTRICTED=1 make test-integration-restricted # two restricted copies
-make test-integration          # ~30m; final validation before merge
-```
-
-## Development
-
-```bash
-make check   # build + vet + lint + test
-```
+See the [Makefile](Makefile) for local checks, interoperability tests and
+Calibration integration targets. For transaction tests, set
+`INTEGRATION_PRIVATE_KEY` in `.env` for a wallet funded with tFIL for gas and
+5 USDFC. Set `INTEGRATION_RPC_URL` to override the default RPC endpoint.
 
 ## License
 

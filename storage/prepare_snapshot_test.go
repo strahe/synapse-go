@@ -242,3 +242,21 @@ func TestSharedTargetRejectsUnverifiedTermination(t *testing.T) {
 		t.Fatalf("preflight=%v ref=%v", err, state.ref)
 	}
 }
+
+func TestPrepareRejectsExplicitCDNForRestrictedTarget(t *testing.T) {
+	for _, ready := range []bool{false, true} {
+		svc, _, _, _, ref := prepareSharedFixture(t)
+		calc := &stubCostCalc{out: &costs.MultiContextCosts{Ready: ready, DepositNeeded: big.NewInt(1)}}
+		svc.costCalc, svc.funder = calc, &mutatingFunder{}
+		provider := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithCDN(true),
+			WithFWSSDataSetReader(restrictedSnapshot{defaultTermsReader{ref: ref}}))
+		target, err := provider.ForDataSet(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := svc.Prepare(t.Context(), &PrepareOptions{PieceSizes: []uint64{1}, Contexts: []StorageContext{target}})
+		if result != nil || !errors.Is(err, ErrInvalidArgument) || calc.gotRefs != nil {
+			t.Fatalf("ready=%v prepare=%v error=%v refs=%v", ready, result, err, calc.gotRefs)
+		}
+	}
+}

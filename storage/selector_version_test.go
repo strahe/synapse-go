@@ -221,3 +221,39 @@ func TestExplicitCopiesCheckAllTargetsBeforeStore(t *testing.T) {
 		})
 	}
 }
+
+func TestAutomaticUploadKeepsVersionCheckPrivate(t *testing.T) {
+	provider := testProvider()
+	resolver := newTestServiceResolver(t, serviceResolverFixture{
+		approvedProviderIDs: []types.BigInt{provider.ID},
+		activeProviders:     []spregistry.PDPProvider{testPDPProvider(provider.ID, provider.ServiceURL)},
+	})
+	var probes, sessions int
+	client := transferClient(t, func(w http.ResponseWriter, req *http.Request) {
+		switch req.URL.Path {
+		case "/version":
+			probes++
+			if probes == 1 {
+				_, _ = io.WriteString(w, "1.29.5")
+				return
+			}
+			_, _ = io.WriteString(w, "1.29.4")
+		case "/pdp/piece/uploads":
+			sessions++
+			w.WriteHeader(http.StatusBadRequest)
+		default:
+			t.Errorf("unexpected path %s", req.URL.Path)
+		}
+	})
+	target := mustWritableProviderContext(t, client, WithReadMode(ReadRestricted))
+	resolver.newContext = func(Provider, ContextFactoryOptions) (*ProviderContext, error) { return target, nil }
+	service := mustNewService(t, Options{Resolver: resolver})
+	opts := &UploadOptions{Copies: 1, ReadMode: ReadRestricted, AllowUnendorsedPrimary: true}
+	input := new(readCountingReader)
+	if _, err := service.Upload(t.Context(), input, opts); err == nil || probes != 1 || sessions != 1 {
+		t.Fatalf("automatic upload: probes=%d sessions=%d err=%v", probes, sessions, err)
+	}
+	if _, err := target.Store(t.Context(), input, nil); !errors.Is(err, pdp.ErrRestrictedUnsupported) || probes != 2 || sessions != 1 || input.reads != 0 {
+		t.Fatalf("independent store: probes=%d sessions=%d reads=%d err=%v", probes, sessions, input.reads, err)
+	}
+}

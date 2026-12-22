@@ -141,8 +141,9 @@ type PullRequest struct {
 	// chain.MinUploadSize and chain.MaxUploadSize.
 	Pieces []cid.Cid
 	From   func(cid.Cid) string // returns the HTTPS URL for a given piece CID
-	// PullAuthorization approves the receiving provider and every source in
-	// a restricted pull. Leave nil for public pulls.
+	// PullAuthorization approves the receiving provider and every source.
+	// Leave nil for public sources, including copies into restricted data sets.
+	// Authorized sources require a restricted destination.
 	PullAuthorization AuthorizeFunc
 	// ExtraData is the required EIP-712 signed payload authorising the pull,
 	// usually from PresignForCommit. Oversized payloads are rejected before

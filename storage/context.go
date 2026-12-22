@@ -237,8 +237,8 @@ func newDataSetContext(provider Provider, client pdpProviderClient, storageSigne
 	return dataSetCtx, nil
 }
 
-// ForDataSet returns a new immutable context bound to ref. The receiver is not
-// modified and may continue to create independent data sets.
+// ForDataSet binds ref offline. Use [Service.NewDataSetContext] to open a
+// verified source for [DataSetContext.PieceURL]. The receiver remains unbound.
 func (c *ProviderContext) ForDataSet(ref DataSetRef) (*DataSetContext, error) {
 	if c == nil || c.core == nil {
 		return nil, fmt.Errorf("storage.ProviderContext.ForDataSet: %w: nil context", ErrInvalidArgument)
