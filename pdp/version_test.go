@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/strahe/synapse-go/internal/uploadcheck"
 )
 
 func TestRestrictedSupportVersion(t *testing.T) {
@@ -101,5 +103,36 @@ func TestRestrictedSupportCancellation(t *testing.T) {
 	}
 	if err := client.CheckRestrictedSupport(ctx); !errors.Is(err, context.Canceled) {
 		t.Fatalf("version probe: err=%v want context.Canceled", err)
+	}
+}
+
+func TestRestrictedSupportIsScopedToClient(t *testing.T) {
+	var probes int
+	newClient := func(version string) *Client {
+		t.Helper()
+		transport := roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			probes++
+			rec := httptest.NewRecorder()
+			_, _ = rec.WriteString(version)
+			return rec.Result(), nil
+		})
+		client, err := New("https://provider.example", WithHTTPClient(&http.Client{Transport: transport}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return client
+	}
+	first, second := newClient("1.29.5"), newClient("1.29.4")
+	var scope uploadcheck.Scope
+	for range 2 {
+		if err := first.CheckRestrictedSupport(scope.Request(t.Context())); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if probes != 1 {
+		t.Fatalf("first client: %d version probes", probes)
+	}
+	if err := second.CheckRestrictedSupport(scope.Request(t.Context())); !errors.Is(err, ErrRestrictedUnsupported) || probes != 2 {
+		t.Fatalf("second client: %d version probes, error=%v", probes, err)
 	}
 }

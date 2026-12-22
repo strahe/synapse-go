@@ -62,7 +62,6 @@ Inspect Filecoin piece commitment information without RPC or a private key:
 go run ./examples/piece-info --file ./payload.bin
 ```
 
-This prints PieceCIDv1, PieceCIDv2 when the payload is large enough, raw size,
-padded size, and the commitment root.
+This prints PieceCIDv1, PieceCIDv2, raw size, padded size, and the commitment root.
 
 Full API documentation: <https://pkg.go.dev/github.com/strahe/synapse-go>.

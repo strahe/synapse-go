@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,6 +22,11 @@ import (
 )
 
 func restrictedUploadResolver(t *testing.T, allowPull bool) (*fakeResolver, cid.Cid) {
+	t.Helper()
+	return restrictedUploadCandidates(t, allowPull, 1, nil)
+}
+
+func restrictedUploadCandidates(t *testing.T, allowPull bool, slots int, onProbe func(uint64)) (*fakeResolver, cid.Cid) {
 	t.Helper()
 	targets, piece := pipelineTestTargets(t, 1)
 	primary := targets[0].(*fakeUploadContext)
@@ -45,6 +51,9 @@ func restrictedUploadResolver(t *testing.T, allowPull bool) (*fakeResolver, cid.
 			}
 			switch r.URL.Path {
 			case "/version":
+				if onProbe != nil {
+					onProbe(id)
+				}
 				_, _ = resp.WriteString("1.29.5")
 			case "/pdp/piece/pull":
 				if !allowPull {
@@ -53,7 +62,7 @@ func restrictedUploadResolver(t *testing.T, allowPull bool) (*fakeResolver, cid.
 				if r.Header.Get("Authorization") != fmt.Sprintf("FOC-Grant for-%d", id) {
 					t.Errorf("wrong authorization for provider %d", id)
 				}
-				if id == 2 {
+				if id%2 == 0 {
 					resp.WriteHeader(http.StatusTooManyRequests)
 				} else {
 					_, _ = fmt.Fprintf(resp, `{"status":"complete","pieces":[{"pieceCid":%q,"status":"complete"}]}`, piece.PieceCID.String())
@@ -81,10 +90,50 @@ func restrictedUploadResolver(t *testing.T, allowPull bool) (*fakeResolver, cid.
 		}
 		return target
 	}
-	return &fakeResolver{
-		contexts:     []StorageContext{primary, secondary(2)},
-		replacements: []StorageContext{secondary(3)},
-	}, piece.PieceCID
+	r := &fakeResolver{contexts: []StorageContext{primary}}
+	for i := range uint64(slots) {
+		r.contexts = append(r.contexts, secondary(2*i+2))
+		r.replacements = append(r.replacements, secondary(2*i+3))
+	}
+	return r, piece.PieceCID
+}
+
+func TestConcurrentRestrictedReplacementsProbeEachClient(t *testing.T) {
+	var probes [6]atomic.Int32
+	resolver, _ := restrictedUploadCandidates(t, true, 2, func(id uint64) { probes[id].Add(1) })
+	service := mustNewService(t, Options{Resolver: resolver, PullConcurrency: 2})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ready := make(chan struct{})
+	var replacements atomic.Int32
+	got, err := service.Upload(ctx, strings.NewReader("data"), &UploadOptions{
+		Copies: 3, ReadMode: ReadRestricted,
+		PullAuthorization: func(ctx context.Context, req AuthorizationRequest) (string, error) {
+			var id int
+			if _, err := fmt.Sscanf(req.Endpoint, "https://sp-%d.example.com/pdp/piece/pull", &id); err != nil {
+				return "", err
+			}
+			if id%2 == 1 {
+				if replacements.Add(1) == 2 {
+					close(ready)
+				}
+				select {
+				case <-ready:
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+			}
+			return fmt.Sprintf("FOC-Grant for-%d", id), nil
+		},
+	})
+	if err != nil || !got.Complete || len(got.FailedAttempts) != 2 || replacements.Load() != 2 {
+		t.Fatalf("upload=%+v err=%v", got, err)
+	}
+	for id := 2; id <= 5; id++ {
+		if n := probes[id].Load(); n != 1 {
+			t.Errorf("provider %d: %d probes, want 1", id, n)
+		}
+	}
 }
 
 func TestRestrictedPullResumeKeepsAcceptedGrant(t *testing.T) {
