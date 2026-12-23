@@ -273,6 +273,69 @@ func TestGetProvider_FoundAndMissing(t *testing.T) {
 	}
 }
 
+type registryRevertError struct {
+	code int
+	msg  string
+	data any
+}
+
+func (e registryRevertError) Error() string  { return e.msg }
+func (e registryRevertError) ErrorCode() int { return e.code }
+func (e registryRevertError) ErrorData() any { return e.data }
+
+func TestProviderLookupReverts(t *testing.T) {
+	stringType, err := abi.NewType("string", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revert := func(code int, msg, reason string) error {
+		data, err := (abi.Arguments{{Type: stringType}}).Pack(reason)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return registryRevertError{code, msg, fmt.Sprintf("0x08c379a0%x", data)}
+	}
+	const notFound = "execution reverted: Provider not found"
+	for _, tc := range []struct {
+		name    string
+		err     error
+		missing bool
+	}{
+		{"geth", errors.New("execution reverted: Provider does not exist"), true},
+		{"lotus", errors.New("message execution failed (exit=[33], revert reason=[Error(Provider not found)], vm error=[reverted])"), true},
+		{"data", revert(3, "execution reverted", "Provider not found"), true},
+		{"conflict", revert(3, notFound, "Provider is not active"), false},
+		{"gateway data", revert(-32000, "execution reverted", "Provider not found"), true},
+		{"gateway conflict", revert(-32000, notFound, "Provider is not active"), false},
+		{"empty data", registryRevertError{-32000, notFound, "0x"}, true},
+		{"malformed data", registryRevertError{-32000, notFound, "0xzz"}, false},
+		{"unknown data", registryRevertError{-32000, notFound, 42}, false},
+		{"rpc", errors.New("rpc gateway: Provider not found"), false},
+		{"other reason", errors.New("execution reverted: Provider not found in cache"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, mc := newTestService(t)
+			for _, method := range []string{"getProvider", "getProviderWithProduct", "isProviderActive"} {
+				mc.errs[method] = tc.err
+			}
+			want, wantActive := tc.err, tc.err
+			if tc.missing {
+				want, wantActive = ErrNotFound, nil
+			}
+			id := types.NewBigInt(99)
+			if p, err := s.GetProvider(t.Context(), id); p != nil || !errors.Is(err, want) || errors.Is(err, ErrNotFound) != tc.missing {
+				t.Errorf("GetProvider = (%v, %v), want (nil, %v)", p, err, want)
+			}
+			if p, err := s.GetPDPProvider(t.Context(), id); p != nil || !errors.Is(err, want) || errors.Is(err, ErrNotFound) != tc.missing {
+				t.Errorf("GetPDPProvider = (%v, %v), want (nil, %v)", p, err, want)
+			}
+			if active, err := s.IsProviderActive(t.Context(), id); active || !errors.Is(err, wantActive) {
+				t.Errorf("IsProviderActive = (%v, %v), want (false, %v)", active, err, wantActive)
+			}
+		})
+	}
+}
+
 func TestGetProvider_ZeroProviderID(t *testing.T) {
 	s, _ := newTestService(t)
 	_, err := s.GetProvider(context.Background(), types.NewBigInt(0))
@@ -597,6 +660,79 @@ func TestGetPDPProviders(t *testing.T) {
 	}
 	if !out.HasMore || len(out.Providers) != 1 {
 		t.Fatalf("out=%+v", out)
+	}
+}
+
+func TestIteratePDPProvidersSkipsEmptySlots(t *testing.T) {
+	s, mc := newTestService(t)
+	empty := sprbind.ServiceProviderRegistryStorageProviderWithProduct{ProviderId: new(big.Int)}
+	inactive := pdpProviderFixture(5, common.HexToAddress("0x05"), "inactive")
+	inactive.ProviderInfo.IsActive = false
+	const method = "getProvidersByProductType"
+	var offsets []uint64
+	mc.setHandler(t, method, func(args []any) ([]byte, error) {
+		offsets = append(offsets, args[2].(*big.Int).Uint64())
+		page := sprbind.ServiceProviderRegistryStoragePaginatedProviders{
+			Providers: []sprbind.ServiceProviderRegistryStorageProviderWithProduct{empty},
+		}
+		if len(offsets) == 1 {
+			page.HasMore = true
+		} else {
+			page.Providers = append(page.Providers, inactive)
+		}
+		return mc.pack(t, method, page), nil
+	})
+	var ids []string
+	for p, err := range s.IterateAllPDPProviders(t.Context(), false) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, p.Info.ID.String())
+	}
+	if !slices.Equal(offsets, []uint64{0, defaultIteratePageSize}) || !slices.Equal(ids, []string{"5"}) {
+		t.Fatalf("offsets = %v, IDs = %v", offsets, ids)
+	}
+}
+
+func TestPDPProvidersRejectMalformedPage(t *testing.T) {
+	for _, field := range []string{"address", "product"} {
+		t.Run(field, func(t *testing.T) {
+			s, mc := newTestService(t)
+			bad := sprbind.ServiceProviderRegistryStorageProviderWithProduct{ProviderId: new(big.Int)}
+			if field == "address" {
+				bad.ProviderInfo.ServiceProvider = common.HexToAddress("0x01")
+			} else {
+				bad.Product.IsActive = true
+			}
+			keys, vals := pdpCapsFixture()
+			page := buildPaginatedRaw(2, 1, keys, vals, false)
+			page.Providers = append(page.Providers, bad)
+			const method = "getProvidersByProductType"
+			mc.set(t, method, page)
+			if got, err := s.GetPDPProviders(t.Context(), false, types.ListOptions{Limit: 2}); got != nil || err == nil {
+				t.Errorf("GetPDPProviders = (%v, %v), want nil and error", got, err)
+			}
+			if got, err := s.SelectActivePDPProviders(t.Context(), ProviderFilter{}); got != nil || err == nil {
+				t.Errorf("SelectActivePDPProviders = (%v, %v), want nil and error", got, err)
+			}
+			mc.setHandler(t, method, func(args []any) ([]byte, error) {
+				if args[2].(*big.Int).Sign() == 0 {
+					return mc.pack(t, method, buildPaginatedRaw(1, 1, keys, vals, true)), nil
+				}
+				return mc.pack(t, method, page), nil
+			})
+			var results []string
+			for p, err := range s.IterateAllPDPProviders(t.Context(), false) {
+				if err != nil {
+					results = append(results, "error")
+				} else {
+					results = append(results, p.Info.ID.String())
+				}
+			}
+			if !slices.Equal(results, []string{"1", "error"}) {
+				t.Fatalf("iterator = %v, want [1 error]", results)
+			}
+		})
 	}
 }
 

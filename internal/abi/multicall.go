@@ -33,8 +33,33 @@ var (
 	ErrInconsistentSnapshot = errors.New("inconsistent multicall snapshot")
 
 	multicall3Address = chain.Mainnet.Addresses().Multicall3
-	multicall3ABI     = mustParseABI(`[{"inputs":[{"components":[{"internalType":"address","name":"target","type":"address"},{"internalType":"bool","name":"allowFailure","type":"bool"},{"internalType":"bytes","name":"callData","type":"bytes"}],"internalType":"struct Multicall3.Call3[]","name":"calls","type":"tuple[]"}],"name":"aggregate3","outputs":[{"components":[{"internalType":"bool","name":"success","type":"bool"},{"internalType":"bytes","name":"returnData","type":"bytes"}],"internalType":"struct Multicall3.Result[]","name":"returnData","type":"tuple[]"}],"stateMutability":"payable","type":"function"}]`)
+	multicall3ABI     = mustParseABI(`[
+		{"inputs":[{"components":[{"internalType":"address","name":"target","type":"address"},{"internalType":"bool","name":"allowFailure","type":"bool"},{"internalType":"bytes","name":"callData","type":"bytes"}],"internalType":"struct Multicall3.Call3[]","name":"calls","type":"tuple[]"}],"name":"aggregate3","outputs":[{"components":[{"internalType":"bool","name":"success","type":"bool"},{"internalType":"bytes","name":"returnData","type":"bytes"}],"internalType":"struct Multicall3.Result[]","name":"returnData","type":"tuple[]"}],"stateMutability":"payable","type":"function"},
+		{"name":"getBlockNumber","type":"function","stateMutability":"view","inputs":[],"outputs":[{"name":"blockNumber","type":"uint256"}]}
+	]`)
 )
+
+func MulticallBlockNumber(ctx context.Context, caller ContractCaller) (uint64, error) {
+	if caller == nil {
+		return 0, fmt.Errorf("abi.MulticallBlockNumber: nil caller")
+	}
+	data, err := multicall3ABI.Pack("getBlockNumber")
+	if err != nil {
+		return 0, fmt.Errorf("pack getBlockNumber: %w", err)
+	}
+	raw, err := caller.CallContract(ctx, ethereum.CallMsg{To: &multicall3Address, Data: data}, nil)
+	if err != nil {
+		return 0, fmt.Errorf("getBlockNumber: %w", err)
+	}
+	if len(raw) != 32 {
+		return 0, fmt.Errorf("getBlockNumber: expected 32 bytes, got %d", len(raw))
+	}
+	block := new(big.Int).SetBytes(raw)
+	if !block.IsUint64() {
+		return 0, fmt.Errorf("getBlockNumber: height exceeds uint64")
+	}
+	return block.Uint64(), nil
+}
 
 func BatchCall(ctx context.Context, caller ContractCaller, calls []Call3) ([]Result3, error) {
 	return BatchCallAt(ctx, caller, calls, nil)

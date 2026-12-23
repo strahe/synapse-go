@@ -192,22 +192,19 @@ func ValidatePDPOffering(o PDPOffering) error {
 // expected by the ServiceProviderRegistry contract's registerProvider,
 // addProduct, and updateProduct methods.
 //
-// Canonical layout (positions 1-9):
+// Canonical layout:
 //
 //  1. serviceURL               (UTF-8 bytes)
 //  2. minPieceSizeInBytes      (big-endian minimal; zero encodes as 0x00)
 //  3. maxPieceSizeInBytes
 //  4. (optional) ipniPiece     (single byte 0x01, omitted when false)
 //  5. (optional) ipniIpfs      (single byte 0x01, omitted when false)
-//  6. storagePricePerTibPerDay
-//  7. minProvingPeriodInEpochs
-//  8. location                 (required UTF-8 bytes)
-//  9. paymentTokenAddress      (20 bytes)
-//
-// 10. any entries in extras, sorted by key for deterministic output.
-//
-// Note: ipniPeerId is intentionally NOT emitted even though the decoder
-// accepts it for backwards compatibility.
+//  6. (optional) ipniPeerId    (raw bytes, omitted when empty)
+//  7. storagePricePerTibPerDay
+//  8. minProvingPeriodInEpochs
+//  9. location                 (required UTF-8 bytes)
+//  10. paymentTokenAddress     (20 bytes)
+//  11. entries in extras
 //
 // For extras values:
 //   - a "0x"-prefixed string is hex-decoded;
@@ -233,8 +230,8 @@ func EncodePDPCapabilities(o PDPOffering, extras map[string]string) (keys []stri
 		}
 	}
 
-	keys = make([]string, 0, 9+len(extras))
-	values = make([][]byte, 0, 9+len(extras))
+	keys = make([]string, 0, 10+len(extras))
+	values = make([][]byte, 0, 10+len(extras))
 
 	push := func(k string, v []byte) {
 		keys = append(keys, k)
@@ -249,6 +246,13 @@ func EncodePDPCapabilities(o PDPOffering, extras map[string]string) (keys []stri
 	}
 	if o.IPNIIPFS {
 		push(CapIPNIIPFS, []byte{0x01})
+	}
+	if o.IPNIPeerID != "" {
+		encoding, peerID, err := multibase.Decode(o.IPNIPeerID)
+		if err != nil || encoding != multibase.Base58BTC || len(peerID) == 0 {
+			return nil, nil, fmt.Errorf("%w: ipniPeerId must be a non-empty base58btc multibase string", ErrInvalidOffering)
+		}
+		push(CapIPNIPeerID, peerID)
 	}
 	push(CapStoragePrice, bigIntBytes(o.StoragePricePerTiBPerDay))
 	push(CapMinProvingPeriod, bigIntBytes(o.MinProvingPeriodInEpochs))

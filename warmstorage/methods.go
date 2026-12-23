@@ -94,10 +94,19 @@ func (s *Service) ValidateDataSet(ctx context.Context, dataSetID sdktypes.BigInt
 	return nil
 }
 
-// GetActivePieceCount returns the exact number of live (non-removed) pieces in
-// the given data set. It traverses bounded cursor pages, so its cost grows with
-// the number of pieces. Prefer [Service.HasActivePieces] when only presence is
-// needed. Missing or non-live data sets return [ErrDataSetUnavailable].
+func (s *Service) blockNumber(ctx context.Context) (uint64, error) {
+	if client, ok := s.caller.(interface {
+		BlockNumber(context.Context) (uint64, error)
+	}); ok {
+		return client.BlockNumber(ctx)
+	}
+	return iabi.MulticallBlockNumber(ctx, s.caller)
+}
+
+// GetActivePieceCount counts live pieces across cursor pages at one block
+// height. It reads the height from the client's BlockNumber method or, if
+// absent, from Multicall3. Missing or non-live data sets return
+// [ErrDataSetUnavailable]. Prefer [Service.HasActivePieces] for presence checks.
 func (s *Service) GetActivePieceCount(ctx context.Context, dataSetID sdktypes.BigInt) (*big.Int, error) {
 	if err := s.checkInit(); err != nil {
 		return nil, err
@@ -108,17 +117,17 @@ func (s *Service) GetActivePieceCount(ctx context.Context, dataSetID sdktypes.Bi
 	if s.pdpBind == nil {
 		return nil, fmt.Errorf("warmstorage.GetActivePieceCount: %w", ErrPDPVerifierNotConfigured)
 	}
+	height, err := s.blockNumber(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("warmstorage.GetActivePieceCount: block number: %w", err)
+	}
+	opts := &bind.CallOpts{Context: ctx, BlockNumber: new(big.Int).SetUint64(height)}
 	const pageSize = 100
 	count := new(big.Int)
 	cursor := new(big.Int)
 	limit := big.NewInt(pageSize)
 	for {
-		page, err := s.pdpBind.GetActivePiecesByCursor(
-			&bind.CallOpts{Context: ctx},
-			dataSetID.Big(),
-			cursor,
-			limit,
-		)
+		page, err := s.pdpBind.GetActivePiecesByCursor(opts, dataSetID.Big(), cursor, limit)
 		if err != nil {
 			if pdpverifier.IsDataSetUnavailable(err) {
 				return nil, fmt.Errorf("warmstorage.GetActivePieceCount: %w", errors.Join(ErrDataSetUnavailable, err))
