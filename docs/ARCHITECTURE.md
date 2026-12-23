@@ -27,8 +27,9 @@ Each package below may import others on this list only from lower-numbered layer
 
 ## Upload flow
 
-1. `Upload` selects providers and data sets. It can replace a failed secondary
-   provider. `UploadToContexts` keeps the caller's targets and their order.
+1. `Service.Upload` selects providers and data sets and can replace a failed
+   secondary provider before commit. `Service.UploadToContexts` keeps the
+   caller's targets and their order.
 2. The SDK streams the piece to the primary provider. Secondary providers
    pull it from the primary. These pulls can overlap the primary commit.
 3. The SDK queues each copy for commit as it becomes ready. The
@@ -36,12 +37,12 @@ Each package below may import others on this list only from lower-numbered layer
    into one on-chain transaction.
 4. [The upload pipeline](../storage/service_upload.go) returns confirmed
    copies and failed attempts. One confirmed copy suffices for a nil error.
-   Check `UploadResult.Complete` for full replication.
+   `UploadResult.Complete` reports whether all copies requested by this call
+   were confirmed.
 
-To check funding first, pass the same contexts from `SelectUploadContexts`
-to [`Prepare`](../storage/prepare.go) and `UploadToContexts`. `Prepare` uses
-`costs` to estimate the shortfall. The caller decides whether to execute
-the proposed funding step through `payments` before uploading.
+[`Prepare`](../storage/prepare.go) uses `costs` to check deposit and FWSS
+approval requirements. The caller decides whether to execute the proposed
+funding transaction.
 
 ## Design rules
 
@@ -49,15 +50,16 @@ the proposed funding step through `payments` before uploading.
   TypeScript SDK workflows and behavior as a reference. Design Go APIs independently.
 - **Services.** Each service owns validation, authorization and errors.
   The root client or application assembling services coordinates shared state
-  such as transaction nonces. [Delegating storage signing](threat-model.md#spending-and-delegation)
+  such as transaction nonces. In `synapse.Client`,
+  [delegating storage signing](threat-model.md#spending-and-delegation)
   leaves the root account as payer and transaction signer.
 - **Reuse.** Call the owning package when layering permits. Extract shared
   internals only for a concrete reuse or dependency need. Use
   [adapters](../internal/adapters) to translate calls or combine services.
 - **Interfaces.** Pass SDK clients such as `*pdp.Client` directly by default.
-  Define a small public interface in the consuming package only when callers
-  need their own implementation. Keep each package's `Backend` and
-  `NonceManager` separate, even when their methods match.
+  Define small interfaces in the consuming package when layering requires
+  them or callers need to supply an implementation. Keep each package's
+  `Backend` and `NonceManager` separate, even when their methods match.
 - **Automation.** High-level methods automate only delegated choices. Respect
   targets, access restrictions and spending limits even during fallback.
   Low-level methods handle protocol details such as bounded read retries
