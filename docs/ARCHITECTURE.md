@@ -64,9 +64,11 @@ funding transaction.
   targets, access restrictions and spending limits even during fallback.
   Low-level methods handle protocol details such as bounded read retries
   but stop at the requested step. `Store` never commits a piece.
-- **Estimates.** Pricing and upload resolve targets the same way. The batcher
-  can reuse a data set without changing the original context. Precomputed
-  costs bypass target resolution in `Prepare`. Funding must honor the deposit,
+- **Estimates.** When given upload contexts, `Prepare` accounts for data sets
+  the batcher reuses without changing the original contexts. While a shared
+  data set is being created, `Prepare` returns `ErrUploadTargetPending` for
+  that target, but uploads can wait for confirmation. Precomputed costs
+  bypass target resolution in `Prepare`. Funding must honor the deposit,
   approval decision and lockup period fixed by `Prepare`. Estimates neither
   reserve targets nor cap future charges.
 - **Partial success.** Preserve completed results and distinguish partial
