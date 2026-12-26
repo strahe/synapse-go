@@ -30,6 +30,7 @@ import (
 	"github.com/strahe/synapse-go/costs"
 	"github.com/strahe/synapse-go/filbeam"
 	filpaybind "github.com/strahe/synapse-go/internal/contracts/filpay"
+	"github.com/strahe/synapse-go/internal/contracts/fwss"
 	"github.com/strahe/synapse-go/internal/idconv"
 	"github.com/strahe/synapse-go/internal/integrationtest"
 	"github.com/strahe/synapse-go/internal/retry"
@@ -155,8 +156,9 @@ func sameMultiContextCosts(a, b *costs.MultiContextCosts) bool {
 
 type recordedFilBeamRequest struct {
 	Method string
-	Host   string
-	Path   string
+	URL    string
+	Status int
+	Err    error
 }
 
 type filbeamRecordingTransport struct {
@@ -167,16 +169,17 @@ type filbeamRecordingTransport struct {
 }
 
 func (rt *filbeamRecordingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if strings.HasSuffix(strings.ToLower(req.URL.Hostname()), "filbeam.io") {
+	resp, err := rt.inner.RoundTrip(req)
+	if strings.HasSuffix(strings.ToLower(req.URL.Hostname()), ".filbeam.io") {
+		record := recordedFilBeamRequest{Method: req.Method, URL: req.URL.String(), Err: err}
+		if resp != nil {
+			record.Status = resp.StatusCode
+		}
 		rt.mu.Lock()
-		rt.requests = append(rt.requests, recordedFilBeamRequest{
-			Method: req.Method,
-			Host:   req.URL.Host,
-			Path:   req.URL.Path,
-		})
+		rt.requests = append(rt.requests, record)
 		rt.mu.Unlock()
 	}
-	return rt.inner.RoundTrip(req)
+	return resp, err
 }
 
 func (rt *filbeamRecordingTransport) Reset() {
@@ -193,13 +196,8 @@ func (rt *filbeamRecordingTransport) Snapshot() []recordedFilBeamRequest {
 	return out
 }
 
-func hasFilBeamMethod(requests []recordedFilBeamRequest, method string) bool {
-	for _, req := range requests {
-		if req.Method == method {
-			return true
-		}
-	}
-	return false
+func (r recordedFilBeamRequest) succeeded(method, url string) bool {
+	return r.Method == method && r.URL == url && r.Err == nil && r.Status >= 200 && r.Status < 300
 }
 
 func tracedContextUploadOptions(t *testing.T, label string, opts *storage.ContextUploadOptions) *storage.ContextUploadOptions {
@@ -274,55 +272,40 @@ func tracedUploadOptions(t *testing.T, label string, opts *storage.UploadOptions
 }
 
 func TestIntegration_CDNContextDownload(t *testing.T) {
-	ctx := context.Background()
-	recorder := &filbeamRecordingTransport{inner: http.DefaultTransport}
-	httpClient := &http.Client{
-		Transport: recorder,
-		Timeout:   5 * time.Minute,
-	}
-	client, err := synapse.New(ctx,
-		synapse.WithPrivateKeyHex(integrationtest.RequirePrivateKey(t)),
-		synapse.WithRPCURL(integrationtest.RPCURL()),
-		synapse.WithHTTPClient(httpClient),
-		synapse.WithCDN(true),
-		synapse.WithoutUploadBatching(),
-	)
-	if err != nil {
-		t.Fatalf("synapse.New: %v", err)
-	}
-	t.Cleanup(func() { _ = client.Close() })
-
-	cctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Minute)
 	defer cancel()
-
+	setup, stop := context.WithTimeout(ctx, 6*time.Minute)
+	defer stop()
+	recorder := &filbeamRecordingTransport{inner: http.DefaultTransport}
+	client := integrationtest.NewDefaultClient(t, setup,
+		synapse.WithChain(chain.Calibration),
+		synapse.WithHTTPClient(&http.Client{Transport: recorder, Timeout: 5 * time.Minute}),
+		synapse.WithCDN(true),
+	)
 	data := make([]byte, testDataSize)
 	if _, err := crypto_rand.Read(data); err != nil {
 		t.Fatalf("generate CDN test data: %v", err)
 	}
 
-	withCDN := true
-	metadata := map[string]string{
-		"source": "integration-cdn-context-download",
-		"run":    fmt.Sprintf("%d", time.Now().UnixNano()),
-	}
-	t.Log("start CDNContextDownload SelectUploadContexts")
-	selection, err := client.Storage().SelectUploadContexts(cctx, storage.SelectUploadContextsOptions{
+	run := fmt.Sprintf("%d", time.Now().UnixNano())
+	selection, err := client.Storage().SelectUploadContexts(setup, storage.SelectUploadContextsOptions{
 		Copies:          1,
-		DataSetMetadata: metadata,
-		WithCDN:         &withCDN,
+		DataSetMetadata: map[string]string{"source": "integration-cdn-context-download", "run": run},
+		WithCDN:         new(true),
 	})
 	if err != nil {
 		t.Fatalf("SelectUploadContexts: %v", err)
 	}
-	if selection == nil || len(selection.Contexts) != 1 || selection.Contexts[0] == nil {
+	if selection == nil || len(selection.Contexts) != 1 {
 		t.Fatalf("SelectUploadContexts returned %+v", selection)
 	}
-	uploadCtx := selection.Contexts[0]
-
-	t.Log("start CDNContextDownload Prepare")
-	prep, err := client.Storage().Prepare(cctx, &storage.PrepareOptions{
+	target, ok := selection.Contexts[0].(*storage.ProviderContext)
+	if !ok || target == nil || !target.CDNEnabled() {
+		t.Fatal("expected a new CDN-enabled upload target")
+	}
+	prep, err := client.Storage().Prepare(setup, &storage.PrepareOptions{
 		PieceSizes:        []uint64{uint64(len(data))},
-		Contexts:          []storage.StorageContext{uploadCtx},
+		Contexts:          selection.Contexts,
 		ExtraRunwayEpochs: integrationtest.FundingExtraRunwayEpochs,
 		BufferEpochs:      new(int64(integrationtest.FundingBufferEpochs)),
 	})
@@ -330,148 +313,178 @@ func TestIntegration_CDNContextDownload(t *testing.T) {
 		t.Fatalf("Prepare: %v", err)
 	}
 	if prep.Transaction != nil {
-		t.Log("start CDNContextDownload Prepare.Execute")
-		res, err := prep.Transaction.Execute(cctx, payments.WithWait(txWaitTimeout))
+		res, err := prep.Transaction.Execute(setup, payments.WithWait(txWaitTimeout))
 		if err != nil {
 			if errors.Is(err, payments.ErrPermitUnsupported) {
 				t.Skip("needs-usdfc-permit-support: CDN integration funding requires permit support")
 			}
 			t.Fatalf("Prepare.Execute: %v", err)
 		}
-		if res.Receipt == nil || res.Receipt.Status != 1 {
-			t.Fatalf("Prepare.Execute receipt = %+v", res.Receipt)
+		if res == nil || res.Receipt == nil || res.Receipt.Status != 1 {
+			t.Fatalf("Prepare.Execute result = %+v", res)
 		}
 	}
 
-	start := time.Now()
-	t.Log("start CDNContextDownload Upload")
-	var result *storage.UploadResult
-	switch concrete := uploadCtx.(type) {
-	case *storage.ProviderContext:
-		result, err = concrete.Upload(cctx, bytes.NewReader(data), tracedContextUploadOptions(t, "CDNContextDownload", nil))
-	case *storage.DataSetContext:
-		result, err = concrete.Upload(cctx, bytes.NewReader(data), tracedContextUploadOptions(t, "CDNContextDownload", nil))
-	default:
-		t.Fatalf("selected context has unsupported type %T", uploadCtx)
+	var id types.BigInt
+	var pending *storage.CommitSubmission
+	ws := client.WarmStorage()
+	loadFixture := func(ctx context.Context) (*warmstorage.DataSetInfo, error) {
+		return retry.Do(ctx, func(ctx context.Context) (*warmstorage.DataSetInfo, error) {
+			info, metadata, err := ws.GetDataSetWithMetadata(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			if info == nil || info.Payer != client.Address() || metadata["run"] != run {
+				return nil, fmt.Errorf("data set %s does not match payer and run %s", id, run)
+			}
+			return info, nil
+		}, retry.WithRetryIf(func(err error) bool {
+			return errors.Is(err, warmstorage.ErrNotFound) || isIntegrationReadTransient(err)
+		}))
 	}
-	t.Logf("done CDNContextDownload Upload elapsed=%s", time.Since(start).Round(time.Second))
+	t.Cleanup(func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		if id.IsZero() {
+			if pending == nil || pending.ClientDataSetID == nil {
+				return
+			}
+			wait, stop := context.WithTimeout(cleanup, 2*time.Minute)
+			recovered, err := target.WaitForCreateAndAdd(wait, pending.StatusURL, *pending.ClientDataSetID)
+			stop()
+			if err != nil || recovered == nil {
+				t.Errorf("cannot reconcile CDN submission %s for run %s: %v", pending.TransactionID, run, err)
+				return
+			}
+			id = recovered.DataSet.DataSetID()
+		}
+		if _, err := loadFixture(cleanup); err != nil {
+			t.Errorf("cannot verify CDN data set %s for cleanup: %v", id, err)
+			return
+		}
+		tx, err := ws.TerminateDataSet(cleanup, id, warmstorage.WithWait(txWaitTimeout))
+		if err != nil || tx == nil || tx.Receipt == nil || tx.Receipt.Status != 1 {
+			t.Errorf("terminate CDN data set %s: result=%+v err=%v", id, tx, err)
+			return
+		}
+		t.Logf("terminated CDN data set %s: tx=%s", id, tx.Hash)
+	})
+
+	result, err := target.Upload(setup, bytes.NewReader(data), tracedContextUploadOptions(t, "CDNContextDownload", nil))
 	if err != nil {
+		if commit, ok := errors.AsType[*storage.CommitError](err); ok && len(commit.FailedAttempts) == 1 {
+			pending = commit.FailedAttempts[0].Submission
+		}
 		t.Fatalf("Upload: %v", err)
 	}
-	if len(result.Copies) == 0 {
-		t.Fatal("Upload returned no copies")
+	if result == nil || len(result.Copies) != 1 || !result.Copies[0].IsNewDataSet || result.Copies[0].DataSetID.IsZero() {
+		t.Fatalf("expected one new CDN data set, got %+v", result)
 	}
-	cleanupDataSetID := result.Copies[0].DataSetID
-	terminated := false
-	if !cleanupDataSetID.IsZero() {
-		t.Cleanup(func() {
-			if terminated {
-				return
-			}
-			cctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-			defer cancel()
-
-			t.Logf("start CDNContextDownload cleanup TerminateDataSet(%s)", cleanupDataSetID)
-			termRes, err := client.WarmStorage().TerminateDataSet(cctx, cleanupDataSetID, warmstorage.WithWait(txWaitTimeout))
-			if err != nil {
-				t.Logf("cleanup TerminateDataSet(%s): %v", cleanupDataSetID, err)
-				return
-			}
-			if termRes == nil {
-				t.Logf("cleanup TerminateDataSet(%s) returned nil result", cleanupDataSetID)
-				return
-			}
-			if termRes.Receipt != nil && termRes.Receipt.Status != 1 {
-				t.Logf("cleanup TerminateDataSet(%s) receipt = %+v", cleanupDataSetID, termRes.Receipt)
-			}
-			t.Logf("done CDNContextDownload cleanup TerminateDataSet(%s) tx=%s", cleanupDataSetID, termRes.Hash)
-		})
-	}
+	id = result.Copies[0].DataSetID
 	if !result.PieceCID.Defined() {
 		t.Fatal("Upload returned undefined PieceCID")
 	}
 
-	downloadDataSetID := result.Copies[0].DataSetID
-	uctx, err := client.Storage().NewDataSetContext(cctx, downloadDataSetID, storage.NewDataSetContextOptions{
-		WithCDN: &withCDN,
+	t.Run("TopUpCDNPaymentRails", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+		defer cancel()
+		info, err := loadFixture(ctx)
+		if err != nil || info.CDNRailID.IsZero() || info.CacheMissRailID.IsZero() {
+			t.Fatalf("cannot verify CDN rails for data set %s: info=%+v err=%v", id, info, err)
+		}
+		events, err := fwss.NewFWSSFilterer(ws.FWSSAddress(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cdn, cacheMiss := big.NewInt(1), big.NewInt(2)
+		tx, err := ws.TopUpCDNPaymentRails(ctx, id, cdn, cacheMiss, warmstorage.WithWait(txWaitTimeout))
+		if err != nil || tx == nil || tx.Receipt == nil || tx.Receipt.Status != 1 {
+			t.Fatalf("TopUpCDNPaymentRails: result=%+v err=%v", tx, err)
+		}
+		for _, log := range tx.Receipt.Logs {
+			if log.Address != ws.FWSSAddress() {
+				continue
+			}
+			event, err := events.ParseCDNPaymentRailsToppedUp(*log)
+			if err != nil {
+				continue
+			}
+			if event.DataSetId.Cmp(id.Big()) != 0 || event.CdnAmountAdded.Cmp(cdn) != 0 || event.CacheMissAmountAdded.Cmp(cacheMiss) != 0 {
+				t.Fatalf("unexpected CDNPaymentRailsToppedUp: %+v", event)
+			}
+			t.Logf("verified CDN top-up: dataset=%s tx=%s", id, tx.Hash)
+			return
+		}
+		t.Fatalf("missing CDNPaymentRailsToppedUp in %s", tx.Hash)
 	})
-	if err != nil {
-		t.Fatalf("NewDataSetContext: %v", err)
-	}
-	if !uctx.CDNEnabled() {
-		t.Fatal("created context has WithCDN=false")
-	}
 
-	var lastErr error
-	for attempt := 1; attempt <= 10; attempt++ {
-		if attempt > 1 {
-			delay := 30 * time.Second
-			t.Logf("CDN context download attempt %d retrying in %s: %v", attempt, delay, lastErr)
-			select {
-			case <-time.After(delay):
-			case <-cctx.Done():
-				t.Fatalf("context expired waiting for CDN download: %v", cctx.Err())
+	wantURL := fmt.Sprintf("https://%s.calibration.filbeam.io/%s", strings.ToLower(client.Address().Hex()), result.PieceCID)
+	t.Run("Context", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		target, err := client.Storage().NewDataSetContext(ctx, id, storage.NewDataSetContextOptions{WithCDN: new(true)})
+		if err != nil {
+			t.Fatalf("NewDataSetContext: %v", err)
+		}
+		if !target.CDNEnabled() {
+			t.Fatal("data set context has CDN disabled")
+		}
+		verifyFilBeamDownload(t, ctx, recorder, wantURL, data, func(ctx context.Context) (io.ReadCloser, error) {
+			return target.Download(ctx, result.PieceCID)
+		})
+	})
+	t.Run("ByDataSetID", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		verifyFilBeamDownload(t, ctx, recorder, wantURL, data, func(ctx context.Context) (io.ReadCloser, error) {
+			return client.Storage().Download(ctx, result.PieceCID, &storage.DownloadOptions{DataSetID: &id})
+		})
+	})
+	t.Run("FilBeam", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(ctx, time.Minute)
+		defer cancel()
+		stats, err := retry.Do(ctx, func(ctx context.Context) (*filbeam.DataSetStats, error) {
+			return client.FilBeam().GetDataSetStats(ctx, id)
+		}, retry.WithRetryIf(func(err error) bool { return errors.Is(err, filbeam.ErrDataSetNotFound) }),
+			retry.WithInitialDelay(10*time.Second), retry.WithMaxDelay(15*time.Second))
+		if err != nil {
+			t.Fatalf("GetDataSetStats(%s): %v", id, err)
+		}
+		if stats == nil || stats.CDNEgressQuota == nil || stats.CacheMissEgressQuota == nil {
+			t.Fatalf("missing FilBeam quotas for data set %s: %+v", id, stats)
+		}
+		t.Logf("FilBeam stats for data set %s: %+v", id, stats)
+	})
+}
+
+func verifyFilBeamDownload(t *testing.T, ctx context.Context, recorder *filbeamRecordingTransport, wantURL string, data []byte, download func(context.Context) (io.ReadCloser, error)) {
+	t.Helper()
+	for attempt := 1; ; attempt++ {
+		recorder.Reset()
+		attemptCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		body, err := download(attemptCtx)
+		if err == nil {
+			var got []byte
+			got, err = io.ReadAll(body)
+			_ = body.Close()
+			if err == nil && !bytes.Equal(got, data) {
+				cancel()
+				t.Fatal("downloaded data mismatch")
 			}
 		}
-
-		recorder.Reset()
-		start = time.Now()
-		t.Logf("start CDNContextDownload StorageContext.Download attempt %d", attempt)
-		rc, err := uctx.Download(cctx, result.PieceCID)
-		if err != nil {
-			lastErr = err
-			t.Logf("done CDNContextDownload StorageContext.Download attempt %d elapsed=%s requests=%+v err=%v",
-				attempt, time.Since(start).Round(time.Second), recorder.Snapshot(), err)
-			continue
-		}
-		got, readErr := io.ReadAll(rc)
-		_ = rc.Close()
+		cancel()
 		requests := recorder.Snapshot()
-		t.Logf("done CDNContextDownload StorageContext.Download attempt %d elapsed=%s requests=%+v",
-			attempt, time.Since(start).Round(time.Second), requests)
-		if readErr != nil {
-			lastErr = readErr
-			continue
+		if err == nil && len(requests) == 2 && requests[0].succeeded(http.MethodHead, wantURL) && requests[1].succeeded(http.MethodGet, wantURL) {
+			t.Logf("verified FilBeam HEAD and GET for %s", wantURL)
+			return
 		}
-		if !bytes.Equal(got, data) {
-			lastErr = errors.New("downloaded data mismatch")
-			continue
+		t.Logf("FilBeam attempt %d: requests=%+v download error=%v", attempt, requests, err)
+		select {
+		case <-ctx.Done():
+			t.Fatalf("no successful FilBeam HEAD and GET for %s: %v", wantURL, ctx.Err())
+		case <-time.After(15 * time.Second):
 		}
-		if !hasFilBeamMethod(requests, http.MethodHead) || !hasFilBeamMethod(requests, http.MethodGet) {
-			lastErr = fmt.Errorf("download succeeded without observed FilBeam HEAD+GET: %+v", requests)
-			continue
-		}
-		t.Logf("CDN context download verified through FilBeam: cid=%s dataset=%s", result.PieceCID, result.Copies[0].DataSetID)
-
-		recorder.Reset()
-		byID, err := client.Storage().Download(cctx, result.PieceCID, &storage.DownloadOptions{DataSetID: &downloadDataSetID})
-		if err != nil {
-			t.Fatalf("data-set-ID download: %v", err)
-		}
-		got, readErr = io.ReadAll(byID)
-		_ = byID.Close()
-		requests = recorder.Snapshot()
-		if readErr != nil || !bytes.Equal(got, data) {
-			t.Fatalf("data-set-ID download bytes=%d error=%v", len(got), readErr)
-		}
-		if !hasFilBeamMethod(requests, http.MethodHead) || !hasFilBeamMethod(requests, http.MethodGet) {
-			t.Fatalf("data-set-ID download did not use FilBeam HEAD+GET: %+v", requests)
-		}
-		t.Logf("data-set-ID CDN download verified: dataset=%s", downloadDataSetID)
-
-		t.Logf("start CDNContextDownload TerminateDataSet(%s)", cleanupDataSetID)
-		termRes, err := client.WarmStorage().TerminateDataSet(cctx, cleanupDataSetID, warmstorage.WithWait(txWaitTimeout))
-		if err != nil {
-			t.Fatalf("TerminateDataSet(%s): %v", cleanupDataSetID, err)
-		}
-		if termRes == nil || termRes.Receipt == nil || termRes.Receipt.Status != 1 {
-			t.Fatalf("TerminateDataSet(%s) receipt = %+v", cleanupDataSetID, termRes)
-		}
-		terminated = true
-		t.Logf("done CDNContextDownload TerminateDataSet(%s) tx=%s", cleanupDataSetID, termRes.Hash)
-		return
 	}
-	t.Fatalf("CDN context download did not complete through FilBeam: %v", lastErr)
 }
 
 func TestIntegration_LargePieceStreaming(t *testing.T) {
@@ -641,11 +654,6 @@ func TestIntegration_LargePieceStreaming(t *testing.T) {
 	t.Logf("verified large-piece upload and both downloads: cid=%s rawBytes=%d elapsed=%s", result.PieceCID, rawSize, time.Since(start).Round(time.Second))
 }
 
-// TestIntegration classifies network coverage as follows: service and context
-// methods called below are direct coverage; PDP create/add/pull/delete/
-// terminate writes reached through storage are real delegated coverage; SP
-// owner writes, CDN rail debt and destructive permit scenarios remain explicit
-// external-condition coverage in their dedicated subtests.
 func TestIntegration(t *testing.T) {
 	ctx := context.Background()
 	client := integrationtest.NewDefaultClient(t, ctx)
@@ -2480,32 +2488,6 @@ func TestIntegration(t *testing.T) {
 		})
 	})
 
-	// --- FilBeam: stats endpoint for the uploaded dataset. ---
-	t.Run("FilBeam", func(t *testing.T) {
-		if uploadedDataSetID.IsZero() {
-			t.Skip("no uploaded dataset id; skipping FilBeam")
-		}
-		cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-		defer cancel()
-
-		stats, err := client.FilBeam().GetDataSetStats(cctx, uploadedDataSetID)
-		if err != nil {
-			// FilBeam aggregator may not have indexed brand-new uploads yet;
-			// log but do not fail the suite.
-			if errors.Is(err, filbeam.ErrDataSetNotFound) {
-				t.Skipf("FilBeam has no stats yet for dataset %s (eventual consistency)", uploadedDataSetID)
-			}
-			if errors.Is(err, retry.ErrMaxRetries) {
-				t.Skipf("FilBeam stats endpoint transient failure after retries for dataset %s: %v", uploadedDataSetID, err)
-			}
-			t.Fatalf("GetDataSetStats: %v", err)
-		}
-		if stats == nil {
-			t.Fatal("GetDataSetStats returned nil")
-		}
-		t.Logf("filbeam stats: %+v", stats)
-	})
-
 	// --- StorageLifecycle: DeletePiece + storage.Service.TerminateService. ---
 	t.Run("StorageLifecycle", func(t *testing.T) {
 		if uploadedDataSetID.IsZero() || !uploadedCID.Defined() {
@@ -2632,16 +2614,9 @@ func terminateDataSetOnCleanup(t *testing.T, client *synapse.Client, dataSetID t
 		defer cancel()
 		t.Logf("start %s cleanup TerminateDataSet(%s)", label, dataSetID)
 		termRes, err := client.WarmStorage().TerminateDataSet(cleanupCtx, dataSetID, warmstorage.WithWait(txWaitTimeout))
-		if err != nil {
-			t.Logf("cleanup TerminateDataSet(%s): %v", dataSetID, err)
+		if err != nil || termRes == nil || termRes.Receipt == nil || termRes.Receipt.Status != 1 {
+			t.Errorf("%s cleanup TerminateDataSet(%s): result=%+v err=%v", label, dataSetID, termRes, err)
 			return
-		}
-		if termRes == nil {
-			t.Logf("cleanup TerminateDataSet(%s) returned nil result", dataSetID)
-			return
-		}
-		if termRes.Receipt != nil && termRes.Receipt.Status != 1 {
-			t.Logf("cleanup TerminateDataSet(%s) receipt = %+v", dataSetID, termRes.Receipt)
 		}
 		t.Logf("done %s cleanup TerminateDataSet(%s) tx=%s", label, dataSetID, termRes.Hash)
 	})

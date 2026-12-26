@@ -276,19 +276,17 @@ func TestIntegration_Payments(t *testing.T) {
 		if err != nil || !hasZeroApproval(approval, false) {
 			t.Fatalf("ServiceApproval(test operator before): value=%+v error=%v", approval, err)
 		}
-		var backgroundHashes []common.Hash
 		t.Cleanup(func() {
 			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 3*time.Minute)
 			defer cleanupCancel()
-			cleanupCtx = context.WithValue(cleanupCtx, permitForegroundContextKey{}, true)
+			_, sent := lostResponse.snapshot()
 			defer func() {
-				for _, hash := range backgroundHashes {
-					if err := lostResponse.waitBackgroundReceipt(cleanupCtx, hash); err != nil {
-						t.Errorf("cleanup permit receipt watcher %s: %v", hash, err)
+				for _, tx := range sent {
+					if err := lostResponse.waitBackgroundReceipt(cleanupCtx, tx.Hash()); err != nil {
+						t.Errorf("cleanup permit receipt watcher %s: %v", tx.Hash(), err)
 					}
 				}
 			}()
-			_, sent := lostResponse.snapshot()
 			for _, tx := range sent {
 				if _, err := bind.WaitMined(cleanupCtx, rpc, tx); err != nil {
 					t.Errorf("cleanup could not determine original transaction %s outcome: %v", tx.Hash(), err)
@@ -354,13 +352,9 @@ func TestIntegration_Payments(t *testing.T) {
 			}
 		})
 
-		writeCtx := context.WithValue(ctx, permitForegroundContextKey{}, true)
-		first, err := writer.DepositWithPermit(writeCtx, addrs.USDFC, common.Address{}, one, nil)
+		first, err := writer.DepositWithPermit(ctx, addrs.USDFC, common.Address{}, one, nil)
 		broadcast, ok := errors.AsType[*payments.BroadcastError](err)
 		accepted, sent := lostResponse.snapshot()
-		if len(sent) > 0 {
-			backgroundHashes = append(backgroundHashes, sent[0].Hash())
-		}
 		if first != nil || !ok || !errors.Is(err, io.ErrUnexpectedEOF) || accepted == nil || len(sent) != 1 {
 			t.Fatalf("lost permit response: result=%v error=%v sends=%d", first, err, len(sent))
 		}
@@ -368,20 +362,18 @@ func TestIntegration_Payments(t *testing.T) {
 			t.Fatal("broadcast error lost the original permit transaction identity")
 		}
 		zero := new(big.Int)
-		second, err := writer.DepositWithPermitAndApproveOperator(writeCtx, addrs.USDFC, client.Address(), one, nil,
-			operator, zero, zero, zero, payments.WithWait(90*time.Second))
-		if err != nil {
-			if broadcast, ok := errors.AsType[*payments.BroadcastError](err); ok {
-				backgroundHashes = append(backgroundHashes, broadcast.Transaction.Hash())
-			} else if second != nil && second.Receipt == nil {
-				backgroundHashes = append(backgroundHashes, second.Hash)
-			}
-		}
+		submitted, err := writer.DepositWithPermitAndApproveOperator(ctx, addrs.USDFC, client.Address(), one, nil,
+			operator, zero, zero, zero)
 		if err != nil {
 			t.Fatalf("DepositWithPermitAndApproveOperator after EOF: %v", err)
 		}
-		if second == nil || second.Receipt == nil || second.Receipt.Status != ethtypes.ReceiptStatusSuccessful {
-			t.Fatalf("second permit receipt = %+v", second)
+		_, sent = lostResponse.snapshot()
+		if submitted == nil || len(sent) != 2 || submitted.Hash != sent[1].Hash() {
+			t.Fatalf("second permit submission = %+v, sends = %d", submitted, len(sent))
+		}
+		second, err := p.WaitForTransaction(ctx, submitted.Hash, payments.WithWait(90*time.Second))
+		if err != nil || second == nil || second.Receipt == nil || second.Receipt.Status != ethtypes.ReceiptStatusSuccessful {
+			t.Fatalf("second permit receipt = %+v, error = %v", second, err)
 		}
 		receipt, err := bind.WaitMined(ctx, rpc, accepted)
 		if err != nil || receipt == nil || receipt.Status != ethtypes.ReceiptStatusSuccessful {
@@ -391,7 +383,10 @@ func TestIntegration_Payments(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, receipt := range []*ethtypes.Receipt{receipt, second.Receipt} {
+		for i, receipt := range []*ethtypes.Receipt{receipt, second.Receipt} {
+			if receipt.TxHash != sent[i].Hash() {
+				t.Fatalf("permit receipt hash = %s, want %s", receipt.TxHash, sent[i].Hash())
+			}
 			deposits := 0
 			for _, log := range receipt.Logs {
 				if log.Address != addrs.Payments {
@@ -663,8 +658,6 @@ type lostBroadcastResponseBackend struct {
 	backgroundDone    map[common.Hash]<-chan struct{}
 }
 
-type permitForegroundContextKey struct{}
-
 func (b *lostBroadcastResponseBackend) SendTransaction(ctx context.Context, tx *ethtypes.Transaction) error {
 	b.mu.Lock()
 	b.sent = append(b.sent, tx)
@@ -690,7 +683,7 @@ func (b *lostBroadcastResponseBackend) SendTransaction(ctx context.Context, tx *
 
 func (b *lostBroadcastResponseBackend) TransactionReceipt(ctx context.Context, txHash common.Hash) (*ethtypes.Receipt, error) {
 	b.mu.Lock()
-	if ctx.Value(permitForegroundContextKey{}) == nil && b.backgroundStarted[txHash] != nil && b.backgroundDone[txHash] == nil {
+	if b.backgroundStarted[txHash] != nil && b.backgroundDone[txHash] == nil {
 		b.backgroundDone[txHash] = ctx.Done()
 		close(b.backgroundStarted[txHash])
 	}

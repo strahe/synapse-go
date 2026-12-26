@@ -17,8 +17,7 @@ import (
 
 // TestIntegration_WarmStorage covers the package's provider-independent reads.
 // Dataset reads, active-piece checks, termination and event parsing are covered
-// by the cross-package and staged storage flows. TopUpCDNPaymentRails remains
-// conditional on a real CDN rail debt.
+// by the cross-package and staged storage flows.
 func TestIntegration_WarmStorage(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
@@ -207,8 +206,4 @@ func TestIntegration_WarmStorage(t *testing.T) {
 	if _, err := ws.GetClientDataSets(ctx, common.Address{}, types.ListOptions{Limit: 1}); !errors.Is(err, warmstorage.ErrInvalidArgument) {
 		t.Errorf("GetClientDataSets(zero-addr): want ErrInvalidArgument, got %v", err)
 	}
-
-	t.Run("TopUpCDNPaymentRails", func(t *testing.T) {
-		t.Skip("needs-cdn-rail-debt")
-	})
 }

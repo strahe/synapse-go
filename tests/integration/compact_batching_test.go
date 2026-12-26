@@ -30,7 +30,7 @@ import (
 )
 
 func TestIntegration_CompactDataSetBatching(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Minute)
+	ctx, cancel := context.WithTimeout(t.Context(), 35*time.Minute)
 	defer cancel()
 	client := integrationtest.NewDefaultClient(t, ctx, synapse.WithUploadBatching(storage.WithoutUploadIdleWait(), storage.WithoutUploadMaxWait()))
 	cutoff := chain.Calibration.LegacyPieceStorageIDLimit()
@@ -60,7 +60,8 @@ func TestIntegration_CompactDataSetBatching(t *testing.T) {
 			t.Logf("fixture %d validation: %v", candidate, err)
 			continue
 		}
-		opened, err := client.Storage().NewDataSetContext(ctx, id, storage.NewDataSetContextOptions{})
+		_, withCDN := meta["withCDN"]
+		opened, err := client.Storage().NewDataSetContext(ctx, id, storage.NewDataSetContextOptions{WithCDN: &withCDN})
 		if err != nil {
 			t.Logf("fixture %d context: %v", candidate, err)
 			continue
@@ -91,8 +92,13 @@ func TestIntegration_CompactDataSetBatching(t *testing.T) {
 			excluded = append(excluded, provider.Info.ID)
 		}
 	}
+	withCDN := legacy.CDNEnabled()
 	selectTarget := func() storage.StorageContext {
-		selection, err := client.Storage().SelectUploadContexts(ctx, storage.SelectUploadContextsOptions{Copies: 1, DataSetMetadata: metadata, ExcludeProviderIDs: excluded, AllowUnendorsedPrimary: true})
+		t.Helper()
+		selection, err := client.Storage().SelectUploadContexts(ctx, storage.SelectUploadContextsOptions{
+			Copies: 1, DataSetMetadata: metadata, WithCDN: &withCDN,
+			ExcludeProviderIDs: excluded, AllowUnendorsedPrimary: true,
+		})
 		if err != nil || !selection.Complete || len(selection.Contexts) != 1 {
 			t.Fatalf("controlled selection=%+v err=%v", selection, err)
 		}
@@ -103,21 +109,14 @@ func TestIntegration_CompactDataSetBatching(t *testing.T) {
 	if !bound || !fallbackRef.Equal(legacyRef) {
 		t.Fatalf("legacy fallback=%+v want=%+v", fallbackRef, legacyRef)
 	}
-	withCDN := false
-	if _, ok := metadata["withCDN"]; ok {
-		withCDN = true
-		delete(metadata, "withCDN")
-	}
 	provider, err := client.Storage().NewProviderContext(ctx, legacy.ProviderID(), storage.NewProviderContextOptions{DataSetMetadata: metadata, WithCDN: &withCDN})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Preserve the full matching metadata for subsequent directory selection.
-	metadata = provider.DataSetMetadata()
-	if withCDN {
-		metadata["withCDN"] = ""
-	}
-	const payloadSize = 127
+	const (
+		payloadSize      = 127
+		storeConcurrency = 2
+	)
 	prepare := func(target storage.StorageContext, count int) {
 		sizes := make([]uint64, count)
 		for i := range sizes {
@@ -147,7 +146,7 @@ func TestIntegration_CompactDataSetBatching(t *testing.T) {
 	store := func(target storage.StorageContext, data [][]byte) []storage.PieceInput {
 		pieces := make([]storage.PieceInput, len(data))
 		var wg sync.WaitGroup
-		sem := make(chan struct{}, 6)
+		sem := make(chan struct{}, storeConcurrency)
 		errs := make(chan error, len(data))
 		for i, content := range data {
 			wg.Go(func() {
@@ -242,7 +241,7 @@ func TestIntegration_CompactDataSetBatching(t *testing.T) {
 		!slices.EqualFunc(recorded.PieceIDs, created.PieceIDs, func(a, b types.BigInt) bool { return a.Equal(b) }) {
 		t.Fatalf("on-chain record=%+v err=%v, want data set %s and piece IDs %v", recorded, err, created.DataSet.DataSetID(), created.PieceIDs)
 	}
-	compact, err := client.Storage().NewDataSetContext(ctx, created.DataSet.DataSetID(), storage.NewDataSetContextOptions{})
+	compact, err := client.Storage().NewDataSetContext(ctx, created.DataSet.DataSetID(), storage.NewDataSetContextOptions{WithCDN: &withCDN})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -261,17 +260,30 @@ func TestIntegration_CompactDataSetBatching(t *testing.T) {
 			err    error
 		}
 		outcomes := make(chan outcome, count)
-		sem := make(chan struct{}, 6)
+		sem := make(chan struct{}, storeConcurrency)
+		ctx, cancel := context.WithCancel(ctx)
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		defer cancel()
 		for _, content := range data {
-			go func() {
-				sem <- struct{}{}
-				var released sync.Once
-				release := func() { released.Do(func() { <-sem }) }
+			wg.Go(func() {
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				release := sync.OnceFunc(func() { <-sem })
 				defer release()
 				var tx string
-				result, err := target.Upload(ctx, bytes.NewReader(content), &storage.ContextUploadOptions{OnStored: func(types.BigInt, cid.Cid) { stored <- struct{}{}; release() }, OnPiecesAdded: func(hash string, _ types.BigInt, _ []storage.SubmittedPiece) { tx = hash }})
+				result, err := target.Upload(ctx, bytes.NewReader(content), &storage.ContextUploadOptions{
+					OnStored: func(types.BigInt, cid.Cid) {
+						stored <- struct{}{}
+						release()
+					},
+					OnPiecesAdded: func(hash string, _ types.BigInt, _ []storage.SubmittedPiece) { tx = hash },
+				})
 				outcomes <- outcome{result, tx, err}
-			}()
+			})
 		}
 		finished := make([]outcome, 0, count)
 		for ready := 0; ready < count; {
@@ -300,7 +312,7 @@ func TestIntegration_CompactDataSetBatching(t *testing.T) {
 		}
 		byTx := make(map[string][]types.BigInt)
 		for _, out := range finished {
-			if out.err != nil || len(out.result.Copies) != 1 || out.tx == "" {
+			if out.err != nil || out.result == nil || len(out.result.Copies) != 1 || out.tx == "" {
 				t.Fatalf("upload result=%+v tx=%s err=%v", out.result, out.tx, out.err)
 			}
 			copy := out.result.Copies[0]
