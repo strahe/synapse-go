@@ -12,7 +12,8 @@ Go SDK for Filecoin Onchain Cloud (FOC).
 
 **Docs:** [getting started](docs/GETTING_STARTED.md) |
 [API reference](https://pkg.go.dev/github.com/strahe/synapse-go) |
-[examples](examples/)
+[examples](examples/) |
+[architecture](docs/ARCHITECTURE.md)
 
 ## Install
 
@@ -49,24 +50,6 @@ Load the key from your config or secret manager. Mainnet and Calibration are
 detected from the RPC endpoint. Uploads wait about 3 seconds before committing
 so concurrent uploads can share a transaction; see
 [Commit Batching](docs/GETTING_STARTED.md#commit-batching) to change this.
-
-## Package Map
-
-| Package | Purpose |
-|---------|---------|
-| `synapse` | Root client that initializes chain config, contract addresses, and services |
-| `storage` | Multi-provider upload/download orchestration, dataset discovery, and prepare flows |
-| `payments` | USDFC balances, deposits, withdrawals, approvals, and Filecoin Pay rails |
-| `costs` | Storage pricing, lockup, runway, and funding cost calculations |
-| `warmstorage` | FWSS datasets, pricing, approved-provider discovery, and termination |
-| `spregistry` | Storage provider registry discovery and provider/product management |
-| `sessionkey` | Delegated session key authorization for FWSS EIP-712 operations |
-| `chain` | Filecoin chain IDs, contract addresses, epochs, and token units |
-| `signer` | Signing interfaces and the secp256k1 signer |
-| `signer/bls` | BLS signer for native Filecoin messages; requires cgo |
-| `piece` | PieceCID v1/v2 calculation, parsing, and validation |
-| `filbeam` | FilBeam egress quota, usage stats, and CDN retrieval for FWSS datasets |
-| `pdp` | Low-level Curio-compatible PDP provider HTTP client |
 
 ## Testing
 
