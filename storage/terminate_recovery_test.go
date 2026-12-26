@@ -158,7 +158,12 @@ func TestWaitForTerminateService_RecoversBroadcastErrorWithoutSending(t *testing
 	term := &fakeFWSSTerminator{terminateFn: func(context.Context, types.BigInt, FWSSTerminationOptions) (*types.WriteResult, error) {
 		return nil, sendErr
 	}}
-	c := terminationRecoveryContext(t, &fakePDPProviderClient{}, WithFWSSTerminator(term))
+	reader := terminationDataSetReader(types.NewBigInt(7), testPayer())
+	c := terminationRecoveryContext(t, &fakePDPProviderClient{},
+		WithPayer(testPayer()),
+		WithFWSSDataSetReader(reader),
+		WithFWSSTerminator(term),
+	)
 	_, err := c.SubmitTerminateService(context.Background(), &TerminateServiceOptions{SkipProvider: true})
 	var staged *TerminateServiceError
 	if !errors.As(err, &staged) || !errors.Is(err, context.DeadlineExceeded) || staged.Stage != TerminateServiceStageSubmit || staged.Submission == nil || staged.Submission.Accepted || staged.Submission.TransactionID != tx.Hash().Hex() {
@@ -186,6 +191,9 @@ func TestWaitForTerminateService_RecoversBroadcastErrorWithoutSending(t *testing
 	}
 	if saved.Accepted || saved.ConfirmedTransactionID != "" || term.called || term.waitCalls != 1 {
 		t.Fatalf("recovery modified input or sent again: saved=%+v terminator=%+v", saved, term)
+	}
+	if reader.calls != 1 {
+		t.Fatalf("GetDataSet calls=%d, want one for submission only", reader.calls)
 	}
 }
 

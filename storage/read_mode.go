@@ -229,9 +229,6 @@ func (ref DataSetRef) uploadReadError(ctx context.Context, err error) error {
 }
 
 func (ref DataSetRef) verifyUploadRecord(info *warmstorage.DataSetInfo, payer common.Address) error {
-	if info == nil || !info.DataSetID.Equal(ref.dataSetID) {
-		return ref.conflict(fmt.Errorf("%w: no matching record for data set %s", ErrDataSetUnavailable, ref.dataSetID))
-	}
 	if err := ref.validateIdentity(info, payer); err != nil {
 		return ref.conflict(fmt.Errorf("validate data set %s: %w", ref.dataSetID, err))
 	}
@@ -260,6 +257,9 @@ func (c *DataSetContext) resolveTransfer(ctx context.Context) (*DataSetContext, 
 }
 
 func (ref DataSetRef) validateIdentity(info *warmstorage.DataSetInfo, payer common.Address) error {
+	if info == nil || !info.DataSetID.Equal(ref.dataSetID) {
+		return fmt.Errorf("%w: no matching record", ErrDataSetUnavailable)
+	}
 	if payer == (common.Address{}) {
 		payer = info.Payer
 	}
