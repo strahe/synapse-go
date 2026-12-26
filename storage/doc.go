@@ -408,6 +408,15 @@
 // cooperation; service and payments continue until EndEpoch. Neither path waits
 // until EndEpoch or deletes the remaining data-set state.
 //
+// Before each new termination, [DataSetContext] reads the current FWSS record
+// and checks the payer, provider ID, data set ID and client data set ID.
+// Standalone contexts need [WithFWSSDataSetReader] and an expected payer.
+// Set [WithPayer] when constructing a context for offline binding or
+// provider-relayed termination, even if the resolver has a payer.
+// If verification fails, the call returns a Prepare error before signing or
+// submitting. [DataSetContext.WaitForTerminateService] resumes an existing
+// submission without this check.
+//
 // [TerminateServiceError] reports where the call failed:
 //
 //   - Prepare: this invocation sent no termination authorization or transaction.
