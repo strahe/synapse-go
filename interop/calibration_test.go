@@ -48,7 +48,7 @@ func TestIntegrationRestrictedCopies(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Minute)
 	defer cancel()
-	client := integrationtest.NewClient(t, ctx, privateKey, synapse.WithChain(chain.Calibration), synapse.WithAllowPrivateNetworks(false))
+	client := integrationtest.NewClient(t, ctx, privateKey, synapse.WithChain(chain.Calibration))
 	if client.Chain() != chain.Calibration || client.Address() != wallet.EVMAddress() {
 		t.Fatal("unexpected network or payer")
 	}
@@ -118,7 +118,7 @@ func TestIntegrationRestrictedCopies(t *testing.T) {
 		t.Fatal("expected two new restricted copies of the encrypted CAR")
 	}
 
-	unauthenticated := safehttp.NewClient(time.Minute, false)
+	unauthenticated := safehttp.NewClient(time.Minute, true)
 	defer unauthenticated.CloseIdleConnections()
 	unauthenticated.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	for i, cp := range upload.Copies {

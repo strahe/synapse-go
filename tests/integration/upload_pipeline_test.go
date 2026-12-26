@@ -30,6 +30,7 @@ import (
 	"github.com/ipfs/go-cid"
 
 	synapse "github.com/strahe/synapse-go"
+	"github.com/strahe/synapse-go/costs"
 	"github.com/strahe/synapse-go/internal/contracts/pdpverifier"
 	"github.com/strahe/synapse-go/internal/integrationtest"
 	"github.com/strahe/synapse-go/payments"
@@ -85,121 +86,153 @@ func (tr *pipelineGateTransport) arm(t *testing.T, baseURL string) (<-chan struc
 	return entered, sync.OnceFunc(func() { close(release) })
 }
 
+type pipelineFixture struct {
+	client    *synapse.Client
+	transport *pipelineGateTransport
+	contexts  []storage.StorageContext
+	created   map[string]types.BigInt
+}
+
+func newPipelineFixture(t *testing.T, ctx context.Context, batched bool, copies int) *pipelineFixture {
+	t.Helper()
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.Proxy = nil
+	t.Cleanup(base.CloseIdleConnections)
+	transport := &pipelineGateTransport{base: base}
+	opts := []synapse.ClientOption{
+		synapse.WithHTTPClient(&http.Client{Transport: transport, Timeout: 10 * time.Minute}),
+		synapse.WithUploadPullConcurrency(2),
+	}
+	if batched {
+		opts = append(opts, synapse.WithUploadBatching(storage.WithUploadIdleWait(0)))
+	}
+	client := integrationtest.NewDefaultClient(t, ctx, opts...)
+	if client.Chain().ChainID() != calibrationChainID {
+		t.Fatal("upload pipeline acceptance requires calibration")
+	}
+	run := fmt.Sprintf("pipeline-%d", time.Now().UnixNano())
+	metadata := map[string]string{"source": "integration-upload-pipeline", "run": run}
+	selection, err := client.Storage().SelectUploadContexts(ctx, storage.SelectUploadContextsOptions{
+		Copies: copies, DataSetMetadata: metadata, AllowUnendorsedPrimary: true,
+	})
+	if err != nil {
+		t.Fatalf("%d healthy providers required for pipeline acceptance: %v", copies, err)
+	}
+	if selection == nil || !selection.Complete || len(selection.Contexts) != copies {
+		t.Fatalf("selection=%+v, want %d contexts", selection, copies)
+	}
+	for _, target := range selection.Contexts {
+		if _, bound := target.DataSetRef(); bound {
+			t.Fatal("unique pipeline metadata unexpectedly reused a dataset")
+		}
+		t.Logf("selected provider=%s endpoint=%s", target.ProviderID(), target.ServiceURL())
+	}
+	created := make(map[string]types.BigInt)
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cleanupCancel()
+		if err := client.Storage().Flush(cleanupCtx); err != nil {
+			t.Logf("pipeline cleanup Flush: %v", err)
+		}
+		if len(created) < copies {
+			dataSets, err := client.Storage().FindDataSets(cleanupCtx, &storage.FindDataSetsOptions{OnlyManaged: true})
+			if err != nil {
+				t.Errorf("reconcile pipeline datasets: %v", err)
+			}
+			for _, ds := range dataSets {
+				if ds != nil && ds.Payer == client.Address() && ds.Metadata["run"] == run {
+					created[ds.DataSetID.String()] = ds.DataSetID
+				}
+			}
+		}
+		for _, id := range created {
+			info, meta, err := client.WarmStorage().GetDataSetWithMetadata(cleanupCtx, id)
+			if err != nil || info == nil || info.Payer != client.Address() || meta["run"] != run {
+				t.Errorf("cannot verify pipeline data set %s for cleanup: %v", id, err)
+				continue
+			}
+			terminateDataSetOnCleanup(t, client, id, "UploadPipeline")
+		}
+	})
+	return &pipelineFixture{client: client, transport: transport, contexts: selection.Contexts, created: created}
+}
+
+func (f *pipelineFixture) remember(result *storage.UploadResult) {
+	if result != nil {
+		for _, cp := range result.Copies {
+			if cp.IsNewDataSet && !cp.DataSetID.IsZero() {
+				f.created[cp.DataSetID.String()] = cp.DataSetID
+			}
+		}
+	}
+}
+
+const pipelinePieceSize = 128 * 1024
+
+func pipelinePayload(t *testing.T) []byte {
+	t.Helper()
+	payload := make([]byte, pipelinePieceSize)
+	if _, err := crypto_rand.Read(payload); err != nil {
+		t.Fatal(err)
+	}
+	return payload
+}
+
+func (f *pipelineFixture) prepare(t *testing.T, ctx context.Context, sizes ...uint64) {
+	t.Helper()
+	prep, err := f.client.Storage().Prepare(ctx, &storage.PrepareOptions{
+		Contexts: f.contexts, PieceSizes: sizes,
+		ExtraRunwayEpochs: integrationtest.FundingExtraRunwayEpochs,
+		BufferEpochs:      new(int64(integrationtest.FundingBufferEpochs)),
+	})
+	if err != nil {
+		t.Fatalf("Prepare: %v", err)
+	}
+	if prep.Transaction != nil {
+		result, err := prep.Transaction.Execute(ctx, payments.WithWait(txWaitTimeout))
+		if err != nil {
+			t.Fatalf("Prepare.Execute: %v", err)
+		}
+		if result.Receipt == nil || result.Receipt.Status != 1 {
+			t.Fatalf("funding receipt=%+v", result.Receipt)
+		}
+	}
+}
+
+func (f *pipelineFixture) bind(t *testing.T, ctx context.Context, result *storage.UploadResult) {
+	t.Helper()
+	if result == nil || !result.Complete || len(result.Copies) != len(f.contexts) {
+		t.Fatalf("result=%+v, want %d confirmed copies", result, len(f.contexts))
+	}
+	for i, cp := range result.Copies {
+		if !cp.ProviderID.Equal(f.contexts[i].ProviderID()) {
+			t.Fatalf("result order changed at slot %d", i)
+		}
+		bound, err := f.client.Storage().NewDataSetContext(ctx, cp.DataSetID, storage.NewDataSetContextOptions{})
+		if err != nil {
+			t.Fatalf("open confirmed pipeline dataset: %v", err)
+		}
+		f.contexts[i] = bound
+	}
+}
+
 func TestIntegration_UploadPipelines(t *testing.T) {
 	for _, batched := range []bool{false, true} {
 		t.Run(fmt.Sprintf("batched=%t", batched), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Minute)
 			defer cancel()
-			base := http.DefaultTransport.(*http.Transport).Clone()
-			base.Proxy = nil
-			t.Cleanup(base.CloseIdleConnections)
-			transport := &pipelineGateTransport{base: base}
-			opts := []synapse.ClientOption{
-				synapse.WithHTTPClient(&http.Client{Transport: transport, Timeout: 10 * time.Minute}),
-				synapse.WithUploadPullConcurrency(2),
-			}
-			if batched {
-				opts = append(opts, synapse.WithUploadBatching(storage.WithUploadIdleWait(0)))
-			}
-			client := integrationtest.NewDefaultClient(t, ctx, opts...)
-			if client.Chain().ChainID() != calibrationChainID {
-				t.Fatal("upload pipeline acceptance requires calibration")
-			}
-			run := fmt.Sprintf("pipeline-%d", time.Now().UnixNano())
-			metadata := map[string]string{"source": "integration-upload-pipeline", "run": run}
-			selection, err := client.Storage().SelectUploadContexts(ctx, storage.SelectUploadContextsOptions{
-				Copies: 3, DataSetMetadata: metadata, AllowUnendorsedPrimary: true,
-			})
-			if err != nil {
-				t.Fatalf("three healthy providers required for P0 pipeline acceptance: %v", err)
-			}
-			if selection == nil || len(selection.Contexts) != 3 {
-				t.Fatalf("selection=%+v, want three contexts", selection)
-			}
-			for _, target := range selection.Contexts {
-				if _, bound := target.DataSetRef(); bound {
-					t.Fatal("unique pipeline metadata unexpectedly reused a dataset")
-				}
-				t.Logf("selected provider=%s endpoint=%s", target.ProviderID(), target.ServiceURL())
-			}
-			if selection.Contexts[1].ServiceURL() == selection.Contexts[2].ServiceURL() {
+			f := newPipelineFixture(t, ctx, batched, 3)
+			if f.contexts[1].ServiceURL() == f.contexts[2].ServiceURL() {
 				t.Fatal("pipeline gate requires distinct secondary endpoints")
 			}
-			created := make(map[string]types.BigInt)
-			remember := func(result *storage.UploadResult) {
-				if result != nil {
-					for _, cp := range result.Copies {
-						created[cp.DataSetID.String()] = cp.DataSetID
-					}
-				}
-			}
-			t.Cleanup(func() {
-				cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Minute)
-				defer cleanupCancel()
-				if err := client.Storage().Flush(cleanupCtx); err != nil {
-					t.Logf("pipeline cleanup Flush: %v", err)
-				}
-				if len(created) < 3 {
-					dataSets, err := client.Storage().FindDataSets(cleanupCtx, &storage.FindDataSetsOptions{OnlyManaged: true})
-					if err != nil {
-						t.Logf("reconcile pipeline datasets: %v", err)
-					}
-					for _, ds := range dataSets {
-						if ds == nil {
-							continue
-						}
-						meta, err := client.WarmStorage().GetAllDataSetMetadata(cleanupCtx, ds.DataSetID)
-						if err == nil && meta["run"] == run {
-							created[ds.DataSetID.String()] = ds.DataSetID
-						}
-					}
-				}
-				for _, id := range created {
-					terminateDataSetOnCleanup(t, client, id, "UploadPipeline")
-				}
-			})
-			contexts := selection.Contexts
 			for _, stage := range []string{"new-data-sets", "existing-data-sets"} {
-				payload := make([]byte, 128*1024)
-				if _, err := crypto_rand.Read(payload); err != nil {
-					t.Fatal(err)
-				}
-				prep, err := client.Storage().Prepare(ctx, &storage.PrepareOptions{
-					Contexts: contexts, PieceSizes: []uint64{uint64(len(payload))},
-					ExtraRunwayEpochs: integrationtest.FundingExtraRunwayEpochs,
-					BufferEpochs:      new(int64(integrationtest.FundingBufferEpochs)),
-				})
-				if err != nil {
-					t.Fatalf("%s Prepare: %v", stage, err)
-				}
-				if prep.Transaction != nil {
-					result, err := prep.Transaction.Execute(ctx, payments.WithWait(txWaitTimeout))
-					if err != nil {
-						t.Fatalf("%s Prepare.Execute: %v", stage, err)
-					}
-					if result.Receipt == nil || result.Receipt.Status != 1 {
-						t.Fatalf("%s funding receipt=%+v", stage, result.Receipt)
-					}
-				}
-				result := uploadPipelineWithGate(t, ctx, client, transport, contexts, payload, stage, remember)
-				remember(result)
-				if result == nil || !result.Complete || len(result.Copies) != 3 {
-					t.Fatalf("%s result=%+v, want three confirmed copies", stage, result)
-				}
-				for i, cp := range result.Copies {
-					if !cp.ProviderID.Equal(contexts[i].ProviderID()) {
-						t.Fatalf("%s result order changed at slot %d", stage, i)
-					}
-					bound, err := client.Storage().NewDataSetContext(ctx, cp.DataSetID, storage.NewDataSetContextOptions{})
-					if err != nil {
-						t.Fatalf("open confirmed pipeline dataset: %v", err)
-					}
-					contexts[i] = bound
-				}
+				f.prepare(t, ctx, pipelinePieceSize)
+				result := f.uploadWithGate(t, ctx, pipelinePayload(t), stage)
+				f.bind(t, ctx, result)
 			}
-			transport.mu.Lock()
-			putDeadlines := slices.Clone(transport.putDeadlines)
-			transport.mu.Unlock()
+			f.transport.mu.Lock()
+			putDeadlines := slices.Clone(f.transport.putDeadlines)
+			f.transport.mu.Unlock()
 			if len(putDeadlines) == 0 {
 				t.Fatal("no streaming PUT observed")
 			}
@@ -208,68 +241,81 @@ func TestIntegration_UploadPipelines(t *testing.T) {
 					t.Fatalf("streaming PUT deadline remaining=%s, want within custom HTTP timeout of 10m", remaining)
 				}
 			}
-			t.Run("cancel-after-completed-pull", func(t *testing.T) {
-				payload := make([]byte, 128*1024)
-				if _, err := crypto_rand.Read(payload); err != nil {
-					t.Fatal(err)
-				}
-				uploadCtx, cancelUpload := context.WithCancel(ctx)
-				defer cancelUpload()
-				var completedPulls, completedCallbacks int
-				result, err := client.Storage().UploadToContexts(uploadCtx, bytes.NewReader(payload), contexts[:2], &storage.UploadToContextsOptions{
-					OnPullProgress: func(_ types.BigInt, _ cid.Cid, status storage.PullStatus) {
-						if status == storage.PullStatusComplete {
-							completedPulls++
-							cancelUpload()
-						}
-					},
-					OnCopyComplete: func(types.BigInt, cid.Cid) { completedCallbacks++ },
-				})
-				remember(result)
-				var failures []storage.FailedAttempt
-				switch {
-				case err == nil && result != nil:
-					if result.Complete {
-						t.Fatalf("result=%+v, want incomplete upload after cancellation", result)
-					}
-					failures = result.FailedAttempts
-				case errors.Is(err, context.Canceled):
-					commitErr, ok := errors.AsType[*storage.CommitError](err)
-					if !ok {
-						t.Fatalf("error=%v, want CommitError", err)
-					}
-					failures = commitErr.FailedAttempts
-				default:
-					t.Fatalf("result=%+v error=%v, want cancellation diagnostics", result, err)
-				}
-				if completedPulls != 1 || completedCallbacks != 0 {
-					t.Fatalf("completed pulls=%d copy callbacks=%d, want completed pull and suppressed callback", completedPulls, completedCallbacks)
-				}
-				if !slices.ContainsFunc(failures, func(failure storage.FailedAttempt) bool {
-					return failure.ProviderID.Equal(contexts[1].ProviderID()) && failure.Stage == storage.CopyStageCommit &&
-						errors.Is(failure.Err, context.Canceled)
-				}) {
-					t.Fatalf("failures=%+v, want cancellation recorded for completed secondary pull", failures)
-				}
-			})
 		})
 	}
 }
 
-func uploadPipelineWithGate(t *testing.T, ctx context.Context, client *synapse.Client, transport *pipelineGateTransport, contexts []storage.StorageContext, payload []byte, stage string, remember func(*storage.UploadResult)) *storage.UploadResult {
+func TestIntegration_CancelAfterCompletedPull(t *testing.T) {
+	for _, batched := range []bool{false, true} {
+		t.Run(fmt.Sprintf("batched=%t", batched), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Minute)
+			defer cancel()
+			f := newPipelineFixture(t, ctx, batched, 2)
+			f.prepare(t, ctx, pipelinePieceSize, pipelinePieceSize)
+			service := f.client.Storage()
+			seed, err := service.UploadToContexts(ctx, bytes.NewReader(pipelinePayload(t)), f.contexts, nil)
+			f.remember(seed)
+			if err != nil {
+				t.Fatalf("create pipeline data sets: %v", err)
+			}
+			f.bind(t, ctx, seed)
+
+			uploadCtx, cancelUpload := context.WithCancel(ctx)
+			defer cancelUpload()
+			var completedPulls, completedCallbacks int
+			result, err := service.UploadToContexts(uploadCtx, bytes.NewReader(pipelinePayload(t)), f.contexts, &storage.UploadToContextsOptions{
+				OnPullProgress: func(_ types.BigInt, _ cid.Cid, status storage.PullStatus) {
+					if status == storage.PullStatusComplete {
+						completedPulls++
+						cancelUpload()
+					}
+				},
+				OnCopyComplete: func(types.BigInt, cid.Cid) { completedCallbacks++ },
+			})
+			f.remember(result)
+			var failures []storage.FailedAttempt
+			switch {
+			case err == nil && result != nil:
+				if result.Complete {
+					t.Fatalf("result=%+v, want incomplete upload after cancellation", result)
+				}
+				failures = result.FailedAttempts
+			case errors.Is(err, context.Canceled):
+				commitErr, ok := errors.AsType[*storage.CommitError](err)
+				if !ok {
+					t.Fatalf("error=%v, want CommitError", err)
+				}
+				failures = commitErr.FailedAttempts
+			default:
+				t.Fatalf("result=%+v error=%v, want cancellation diagnostics", result, err)
+			}
+			if completedPulls != 1 || completedCallbacks != 0 {
+				t.Fatalf("completed pulls=%d copy callbacks=%d, want completed pull and suppressed callback", completedPulls, completedCallbacks)
+			}
+			if !slices.ContainsFunc(failures, func(failure storage.FailedAttempt) bool {
+				return failure.ProviderID.Equal(f.contexts[1].ProviderID()) && failure.Stage == storage.CopyStageCommit &&
+					errors.Is(failure.Err, context.Canceled)
+			}) {
+				t.Fatalf("failures=%+v, want cancellation recorded for completed secondary pull", failures)
+			}
+		})
+	}
+}
+
+func (f *pipelineFixture) uploadWithGate(t *testing.T, ctx context.Context, payload []byte, stage string) *storage.UploadResult {
 	t.Helper()
 	uploadCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	entered, release := transport.arm(t, contexts[1].ServiceURL())
+	entered, release := f.transport.arm(t, f.contexts[1].ServiceURL())
 	defer release()
-	added := make(chan types.BigInt, len(contexts))
+	added := make(chan types.BigInt, len(f.contexts))
 	type outcome struct {
 		result *storage.UploadResult
 		err    error
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		result, err := client.Storage().UploadToContexts(uploadCtx, bytes.NewReader(payload), contexts, &storage.UploadToContextsOptions{
+		result, err := f.client.Storage().UploadToContexts(uploadCtx, bytes.NewReader(payload), f.contexts, &storage.UploadToContextsOptions{
 			OnPiecesAdded: func(txHash string, providerID types.BigInt, _ []storage.SubmittedPiece) {
 				t.Logf("%s submitted provider=%s tx=%s", stage, providerID, txHash)
 				added <- providerID
@@ -286,7 +332,7 @@ func uploadPipelineWithGate(t *testing.T, ctx context.Context, client *synapse.C
 		cancel()
 		select {
 		case got := <-done:
-			remember(got.result)
+			f.remember(got.result)
 		case <-time.After(10 * time.Second):
 			t.Error("pipeline upload did not stop after cancellation")
 		}
@@ -295,7 +341,7 @@ func uploadPipelineWithGate(t *testing.T, ctx context.Context, client *synapse.C
 	defer proofCancel()
 	seen := make(map[string]bool)
 	blocked := false
-	for !blocked || !seen[contexts[0].ProviderID().String()] || !seen[contexts[2].ProviderID().String()] {
+	for !blocked || !seen[f.contexts[0].ProviderID().String()] || !seen[f.contexts[2].ProviderID().String()] {
 		select {
 		case <-entered:
 			blocked = true
@@ -304,18 +350,18 @@ func uploadPipelineWithGate(t *testing.T, ctx context.Context, client *synapse.C
 			seen[id.String()] = true
 		case got := <-done:
 			consumed = true
-			remember(got.result)
+			f.remember(got.result)
 			t.Fatalf("%s upload ended before independent submission proof: result=%+v error=%v", stage, got.result, got.err)
 		case <-proofCtx.Done():
 			t.Fatalf("%s ready copies did not submit while slow pull was blocked: %v", stage, proofCtx.Err())
 		}
 	}
-	t.Logf("%s primary and fast secondary submitted before releasing provider=%s", stage, contexts[1].ProviderID())
+	t.Logf("%s primary and fast secondary submitted before releasing provider=%s", stage, f.contexts[1].ProviderID())
 	release()
 	select {
 	case got := <-done:
 		consumed = true
-		remember(got.result)
+		f.remember(got.result)
 		if got.err != nil {
 			t.Fatalf("%s upload: %v", stage, got.err)
 		}
@@ -434,26 +480,27 @@ func (tr *commitTimeoutTransport) failNextSubmission(endpoint string) {
 	tr.failedResponses = 0
 }
 
-// chainRecordHold answers direct eth_call reads of FWSS clientNonces with an
-// error while held, so a commit wait cannot confirm from the on-chain record.
-type chainRecordHold struct {
-	base     http.RoundTripper
-	selector string
-	held     atomic.Bool
-	blocked  atomic.Int32
-	client   *ethclient.Client
+type commitRPC struct {
+	base          http.RoundTripper
+	nonceSelector string
+	leafSelector  string
+	t             *testing.T
+	held          atomic.Bool
+	blocked       atomic.Int32
+	client        *ethclient.Client
 }
 
-func newChainRecordHold(t *testing.T, ctx context.Context) *chainRecordHold {
+func newCommitRPC(t *testing.T, ctx context.Context) *commitRPC {
 	t.Helper()
 	base := http.DefaultTransport.(*http.Transport).Clone()
 	base.Proxy = nil
 	t.Cleanup(base.CloseIdleConnections)
-	h := &chainRecordHold{
-		base:     base,
-		selector: "0x" + common.Bytes2Hex(crypto.Keccak256([]byte("clientNonces(address,uint256)"))[:4]),
+	h := &commitRPC{
+		base:          base,
+		t:             t,
+		leafSelector:  "0x" + common.Bytes2Hex(crypto.Keccak256([]byte("getDataSetLeafCount(uint256)"))[:4]),
+		nonceSelector: "0x" + common.Bytes2Hex(crypto.Keccak256([]byte("clientNonces(address,uint256)"))[:4]),
 	}
-	h.held.Store(true)
 	rpcClient, err := rpc.DialOptions(ctx, integrationtest.RPCURL(), rpc.WithHTTPClient(&http.Client{Transport: h}))
 	if err != nil {
 		t.Fatal(err)
@@ -463,8 +510,8 @@ func newChainRecordHold(t *testing.T, ctx context.Context) *chainRecordHold {
 	return h
 }
 
-func (h *chainRecordHold) RoundTrip(req *http.Request) (*http.Response, error) {
-	if !h.held.Load() || req.Body == nil {
+func (h *commitRPC) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body == nil {
 		return h.base.RoundTrip(req)
 	}
 	body, err := io.ReadAll(req.Body)
@@ -483,8 +530,19 @@ func (h *chainRecordHold) RoundTrip(req *http.Request) (*http.Response, error) {
 			Input string `json:"input"`
 			Data  string `json:"data"`
 		}
-		if json.Unmarshal(call.Params[0], &args) == nil &&
-			(strings.HasPrefix(strings.ToLower(args.Input), h.selector) || strings.HasPrefix(strings.ToLower(args.Data), h.selector)) {
+		if json.Unmarshal(call.Params[0], &args) != nil {
+			return h.base.RoundTrip(req)
+		}
+		matches := func(selector string) bool {
+			return strings.HasPrefix(strings.ToLower(args.Input), selector) || strings.HasPrefix(strings.ToLower(args.Data), selector)
+		}
+		if matches(h.leafSelector) && len(call.Params) > 1 {
+			var block rpc.BlockNumber
+			if json.Unmarshal(call.Params[1], &block) == nil {
+				h.t.Logf("getDataSetLeafCount block=%d", block)
+			}
+		}
+		if h.held.Load() && matches(h.nonceSelector) {
 			h.blocked.Add(1)
 			reply := fmt.Sprintf(`{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"held by test"}}`, call.ID)
 			return &http.Response{
@@ -499,7 +557,7 @@ func (h *chainRecordHold) RoundTrip(req *http.Request) (*http.Response, error) {
 	return h.base.RoundTrip(req)
 }
 
-func (h *chainRecordHold) release() { h.held.Store(false) }
+func (h *commitRPC) release() { h.held.Store(false) }
 
 func prepareCommitStatusFunding(t *testing.T, ctx context.Context, client *synapse.Client, target storage.StorageContext, size int) {
 	t.Helper()
@@ -672,7 +730,8 @@ func TestIntegration_UploadCommitTimeoutRecovery(t *testing.T) {
 	transport := &commitTimeoutTransport{hold: true}
 	// Holding the provider status as pending and the on-chain record unreadable
 	// keeps the upload from confirming within its 15-second limit.
-	chainHold := newChainRecordHold(t, ctx)
+	chainHold := newCommitRPC(t, ctx)
+	chainHold.held.Store(true)
 	f := newCommitStatusFixture(t, ctx, "integration-commit-timeout", transport,
 		[]synapse.ClientOption{synapse.WithEthClient(chainHold.client)},
 		storage.WithUploadIdleWait(0), storage.WithUploadCommitTimeout(15*time.Second))
@@ -725,7 +784,9 @@ func TestIntegration_UploadCommitStatusOutage(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Minute)
 	defer cancel()
 	transport := &commitTimeoutTransport{failStatus: true}
-	f := newCommitStatusFixture(t, ctx, "integration-commit-status-outage", transport, nil, storage.WithUploadIdleWait(0))
+	chain := newCommitRPC(t, ctx)
+	f := newCommitStatusFixture(t, ctx, "integration-commit-status-outage", transport,
+		[]synapse.ClientOption{synapse.WithEthClient(chain.client)}, storage.WithUploadIdleWait(0))
 
 	result, err := f.target.Upload(ctx, bytes.NewReader(f.payload), nil)
 	if err != nil || result == nil || len(result.Copies) != 1 {
@@ -736,7 +797,7 @@ func TestIntegration_UploadCommitStatusOutage(t *testing.T) {
 	if !created.IsNewDataSet || !created.ProviderID.Equal(f.target.ProviderID()) || result.PieceCID != f.pieceCID {
 		t.Fatalf("copy=%+v piece=%s, want a new data set holding %s", created, result.PieceCID, f.pieceCID)
 	}
-	requirePieceAt(t, ctx, f.client, created.DataSetID, created.PieceID, f.pieceCID)
+	f.requirePieceAtCostBlock(t, ctx, chain.client, created)
 	_, submissions, _ := transport.snapshot()
 	if failed := transport.failedStatusResponses(); submissions != 1 || failed == 0 {
 		t.Fatalf("submissions=%d failed status responses=%d, want one create-and-add confirmed while status failed", submissions, failed)
@@ -772,6 +833,57 @@ func TestIntegration_UploadCommitStatusOutage(t *testing.T) {
 		t.Fatalf("submissions=%d failed status responses=%d, want one add-pieces confirmed while status failed", submissions, failed)
 	}
 	t.Logf("add-pieces confirmed during status outage: dataSet=%s piece=%s failedStatus=%d", added.DataSetID, added.PieceID, transport.failedStatusResponses())
+}
+
+func (f *commitStatusFixture) requirePieceAtCostBlock(t *testing.T, ctx context.Context, eth *ethclient.Client, created storage.CopyResult) {
+	t.Helper()
+	verifier, err := pdpverifier.NewPDPVerifierCaller(f.client.ResolvedAddresses().PDPVerifier, eth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := costs.PieceSizesToLeafCount([]uint64{uint64(len(f.payload))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	check := func(block uint64) error {
+		opts := &bind.CallOpts{Context: ctx, BlockNumber: new(big.Int).SetUint64(block)}
+		stored, err := verifier.GetPieceCid(opts, created.DataSetID.Big(), created.PieceID.Big())
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(stored.Data, f.pieceCID.Bytes()) {
+			return fmt.Errorf("piece %s holds %x, want %s", created.PieceID, stored.Data, f.pieceCID)
+		}
+		leaves, err := verifier.GetDataSetLeafCount(opts, created.DataSetID.Big())
+		if err != nil {
+			return err
+		}
+		if leaves.Cmp(want) != 0 {
+			return fmt.Errorf("got %s leaves, want %s", leaves, want)
+		}
+		return nil
+	}
+	for {
+		block, err := eth.BlockNumber(ctx)
+		if err == nil {
+			err = check(block)
+		}
+		if err == nil {
+			t.Logf("data set %s visible at block %d with %s leaves", created.DataSetID, block, want)
+			return
+		}
+		if !pdpverifier.IsDataSetUnavailable(err) && !isIntegrationReadTransient(err) {
+			t.Fatalf("data set %s at block %d: %v", created.DataSetID, block, err)
+		}
+		t.Logf("data set %s not yet visible at block %d: %v", created.DataSetID, block, err)
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waiting for data set %s at block %d: %v", created.DataSetID, block, ctx.Err())
+		case <-time.After(3 * time.Second):
+		}
+	}
 }
 
 // readDataSetLeafCount reads the data set's leaf count from PDPVerifier.
