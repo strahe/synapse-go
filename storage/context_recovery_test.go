@@ -305,6 +305,7 @@ func TestProviderContextFindDataSetByClientDataSetIDTreatsChangedStateAsUnknown(
 	clientDataSetID := types.NewBigInt(7)
 	wrong := matchingRecoveryDataSetInfo(testProvider(), types.NewBigInt(42), clientDataSetID)
 	wrong.ProviderID = types.NewBigInt(2)
+	consumed := &fwssrecovery.ConsumedClientDataSetIDError{Payer: testPayer(), ID: clientDataSetID, Err: ErrDataSetCorrelationConflict}
 	for _, tc := range []struct {
 		name      string
 		next      *warmstorage.DataSetInfo
@@ -315,6 +316,7 @@ func TestProviderContextFindDataSetByClientDataSetIDTreatsChangedStateAsUnknown(
 		{"different record", matchingRecoveryDataSetInfo(testProvider(), types.NewBigInt(43), clientDataSetID), nil, 2},
 		{"changed mapping", nil, errors.Join(warmstorage.ErrNotFound, fwssrecovery.ErrMappingChanged), 1},
 		{"record and not found", wrong, warmstorage.ErrNotFound, 1},
+		{"record then consumed", nil, consumed, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reader := &fakeFWSSDataSetReader{}

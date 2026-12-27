@@ -541,6 +541,9 @@ func (s *Service) validateUploadContextsWritable(ctx context.Context, contexts [
 			return fmt.Errorf("target %d: %w", i, err)
 		}
 		if _, bound := target.DataSetRef(); !bound {
+			if provider, ok := target.(*ProviderContext); ok {
+				target = s.uploadProvider(provider)
+			}
 			var err error
 			contexts[i], err = s.uploadTargets().checkSharedUpload(ctx, target)
 			if err != nil {
@@ -595,7 +598,7 @@ func (s *Service) resolveUploadTargets(ctx context.Context, op string, contexts 
 }
 
 func sameDataSetReader(a, b FWSSDataSetReader) bool {
-	return a != nil && reflect.ValueOf(a).Comparable() && a == b
+	return (a == nil || reflect.ValueOf(a).Comparable()) && a == b
 }
 
 func checkUploadDataSet(ctx context.Context, reader FWSSDataSetReader, payer common.Address, ref DataSetRef, shared bool) error {

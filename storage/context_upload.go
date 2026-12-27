@@ -130,8 +130,9 @@ func (c *contextCore) upload(ctx context.Context, op string, target StorageConte
 	}
 
 	var (
-		commit     *CommitResult
-		submission *CommitSubmission
+		commit         *CommitResult
+		submission     *CommitSubmission
+		failedAttempts []FailedAttempt
 	)
 	batched := c.uploadBatcher != nil
 	if !batched {
@@ -145,6 +146,7 @@ func (c *contextCore) upload(ctx context.Context, op string, target StorageConte
 			if attempt != 0 || ctx.Err() != nil || !c.targets.retireUnsent(plan, submission, err) {
 				break
 			}
+			failedAttempts = append(failedAttempts, failedCommit(target, CopyRolePrimary, true, submission, err))
 		}
 	} else {
 		task, enqueueErr := c.uploadBatcher.enqueue(ctx, reservation.seq, target, pieceInputs[0], transfer)
@@ -157,20 +159,14 @@ func (c *contextCore) upload(ctx context.Context, op string, target StorageConte
 	}
 	if err != nil {
 		err = uploadBatchContextError(ctx, err)
+		failedAttempts = append(failedAttempts, failedCommit(target, CopyRolePrimary, true, submission, err))
 		return nil, &CommitError{
-			ProviderID: copyBigInt(c.provider.ID),
-			Endpoint:   redact.URLString(c.provider.ServiceURL),
-			Cause:      err,
-			PieceCID:   storeResult.PieceCID,
-			Size:       storeResult.Size,
-			FailedAttempts: []FailedAttempt{{
-				ProviderID: copyBigInt(c.provider.ID),
-				Role:       CopyRolePrimary,
-				Stage:      CopyStageCommit,
-				Err:        err,
-				Explicit:   true,
-				Submission: submission,
-			}},
+			ProviderID:     copyBigInt(c.provider.ID),
+			Endpoint:       redact.URLString(c.provider.ServiceURL),
+			Cause:          err,
+			PieceCID:       storeResult.PieceCID,
+			Size:           storeResult.Size,
+			FailedAttempts: failedAttempts,
 		}
 	}
 
@@ -204,5 +200,6 @@ func (c *contextCore) upload(ctx context.Context, op string, target StorageConte
 		RequestedCopies: 1,
 		Complete:        true,
 		Copies:          copies,
+		FailedAttempts:  failedAttempts,
 	}, nil
 }

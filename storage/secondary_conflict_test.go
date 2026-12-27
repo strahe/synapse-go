@@ -11,7 +11,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/ipfs/go-cid"
 
 	"github.com/strahe/synapse-go/internal/fwssrecovery"
@@ -22,19 +22,30 @@ import (
 
 func TestUploadSecondaryRecoveryAfterLostCreateResponse(t *testing.T) {
 	mappingChanged := errors.Join(warmstorage.ErrNotFound, fwssrecovery.ErrMappingChanged)
+	denied := errors.New("access denied, try again after approval")
+	unavailable := &rpc.HTTPError{StatusCode: 503}
+	forbidden := &rpc.HTTPError{StatusCode: 403, Body: []byte("try again")}
 	for _, batched := range []bool{false, true} {
 		for _, tc := range []struct {
 			name           string
 			preflightMatch bool
 			readErr        error
+			validatorErr   error
 			wantErr        error
 			replacements   int
 		}{
-			{"wrong provider", false, nil, ErrDataSetCorrelationConflict, 0},
-			{"snapshot conflict", true, ErrDataSetCorrelationConflict, ErrDataSetCorrelationConflict, 0},
-			{"changed mapping", false, mappingChanged, ErrDataSetCorrelationConflict, 0},
-			{"disappeared", true, warmstorage.ErrNotFound, ErrUploadTargetPending, 0},
-			{"RPC failure", false, io.ErrUnexpectedEOF, io.ErrUnexpectedEOF, 1},
+			{name: "wrong provider", wantErr: ErrDataSetCorrelationConflict},
+			{name: "snapshot conflict", preflightMatch: true, readErr: ErrDataSetCorrelationConflict, wantErr: ErrDataSetCorrelationConflict},
+			{name: "changed mapping", readErr: mappingChanged, wantErr: ErrDataSetCorrelationConflict},
+			{name: "disappeared", preflightMatch: true, readErr: warmstorage.ErrNotFound, wantErr: ErrUploadTargetPending},
+			{name: "RPC failure", readErr: io.ErrUnexpectedEOF, wantErr: io.ErrUnexpectedEOF, replacements: 1},
+			{name: "validator RPC failure", preflightMatch: true, validatorErr: fmt.Errorf("getDataSetListener: %w", io.ErrUnexpectedEOF), wantErr: io.ErrUnexpectedEOF, replacements: 1},
+			{name: "gateway unavailable", preflightMatch: true, validatorErr: unavailable, wantErr: unavailable, replacements: 1},
+			{name: "gateway refusal", preflightMatch: true, validatorErr: forbidden, wantErr: forbidden},
+			{name: "validator rejection", preflightMatch: true, validatorErr: ErrDataSetUnavailable, wantErr: ErrDataSetUnavailable},
+			{name: "mixed rejection", preflightMatch: true, validatorErr: errors.Join(ErrDataSetUnavailable, io.ErrUnexpectedEOF), wantErr: ErrDataSetUnavailable},
+			{name: "wrapped rejection", preflightMatch: true, validatorErr: fmt.Errorf("policy timeout: %w", ErrAuthorization), wantErr: ErrAuthorization},
+			{name: "custom rejection", preflightMatch: true, validatorErr: denied, wantErr: denied},
 		} {
 			t.Run(fmt.Sprintf("%s/batched=%t", tc.name, batched), func(t *testing.T) {
 				primary, secondary, spare := newDirectUploadSP(t, 58), newDirectUploadSP(t, 12), newDirectUploadSP(t, 24)
@@ -52,16 +63,9 @@ func TestUploadSecondaryRecoveryAfterLostCreateResponse(t *testing.T) {
 				}
 				svc := mustNewService(t, opts)
 
-				create := secondary.client.createAndAddFn
-				secondary.client.createAndAddFn = func(ctx context.Context, addr common.Address, pieces []pdp.AddPieceInput, auth []byte) (*pdp.CreateDataSetResult, error) {
-					_, _ = create(ctx, addr, pieces, auth)
-					return nil, io.ErrUnexpectedEOF
-				}
-				first := awaitPipeline(t, startDirectUpload(t.Context(), svc, 'a', secondary.target))
-				if !errors.Is(first.err, io.ErrUnexpectedEOF) || len(secondary.writes) != 1 {
-					t.Fatalf("expected a lost create response, got %v", first.err)
-				}
-				secondary.client.createAndAddFn = create
+				validator := &fakeDataSetValidator{}
+				secondary.target.core.dataSetValidator = validator
+				loseCreateResponse(t, svc, secondary)
 				signaturesPerCreate := signer.calls.Swap(0)
 
 				reader := secondary.reader
@@ -71,6 +75,10 @@ func TestUploadSecondaryRecoveryAfterLostCreateResponse(t *testing.T) {
 				result, err := svc.Upload(t.Context(), bytes.NewReader(bytes.Repeat([]byte{'b'}, 127)), &UploadOptions{
 					Copies: 2,
 					OnStored: func(types.BigInt, cid.Cid) {
+						if tc.validatorErr != nil {
+							validator.err = tc.validatorErr
+							return
+						}
 						if errors.Is(tc.readErr, ErrDataSetCorrelationConflict) {
 							reader.snapshotFn = func(context.Context, types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
 								return nil, nil, fmt.Errorf("custom reader: %w", tc.readErr)

@@ -38,7 +38,6 @@ import (
 type registry struct {
 	storage.PDPProviderSource
 	storage.DataSetCatalog
-	storage.FWSSDataSetReader
 	owner     common.Address
 	providers map[string]*spregistry.PDPProvider
 	metadata  map[string]string
@@ -56,6 +55,33 @@ func (r *registry) GetPDPProvider(_ context.Context, id types.BigInt) (*spregist
 func (r *registry) GetDataSet(ctx context.Context, id types.BigInt) (*warmstorage.DataSetInfo, error) {
 	info, _, err := r.GetDataSetWithMetadata(ctx, id)
 	return info, err
+}
+
+func (r *registry) FindDataSetByClientDataSetID(ctx context.Context, payer common.Address, clientID types.BigInt) (*warmstorage.DataSetInfo, error) {
+	if payer != r.owner {
+		return nil, errors.New("unexpected payer")
+	}
+	var match string
+	r.sets.Range(func(_, value any) bool {
+		set := value.(dataSet)
+		if !set.clientID.Equal(clientID) {
+			return true
+		}
+		match = set.id
+		return false
+	})
+	if match == "" {
+		return nil, warmstorage.ErrNotFound
+	}
+	id, err := types.ParseBigInt(match)
+	if err != nil {
+		return nil, err
+	}
+	return r.GetDataSet(ctx, id)
+}
+
+func (*registry) FindAddedPiecesByNonce(context.Context, common.Address, types.BigInt, int) (*warmstorage.AddedPieces, error) {
+	return nil, warmstorage.ErrNotFound
 }
 
 type dataSet struct {
@@ -584,6 +610,25 @@ func testRestrictedCopies(t *testing.T, batched, existing bool) {
 				t.Fatal(err)
 			}
 			f.check(t, readAll(t, body))
+		})
+	}
+	if !existing {
+		t.Run("reuse both data sets", func(t *testing.T) {
+			first := f.object
+			f.object = f.seal(t)
+			defer func() { f.object = first }()
+			_, grant := f.authorizer(t, targets)
+			next, err := service.UploadToContexts(ctx, bytes.NewReader(f.piece), targets, &storage.UploadToContextsOptions{PullAuthorization: grant})
+			if err != nil || next == nil || !next.Complete || len(next.Copies) != len(providers) || !next.PieceCID.Equals(f.cid) || next.PieceCID.Equals(upload.PieceCID) {
+				t.Fatalf("second restricted upload: %+v, %v", next, err)
+			}
+			for i, replica := range next.Copies {
+				if replica.IsNewDataSet || !replica.DataSetID.Equal(upload.Copies[i].DataSetID) {
+					t.Fatalf("provider %d did not reuse its data set", providers[i].id)
+				}
+				checkTransfer(t, &providers[i].committed, f.cid, replica.DataSetID.String(), storage.ReadRestricted, nil)
+			}
+			checkTransfer(t, &b.pulled, f.cid, next.Copies[1].DataSetID.String(), storage.ReadRestricted, nil)
 		})
 	}
 	if existing || batched {

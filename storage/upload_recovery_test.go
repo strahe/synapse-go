@@ -25,11 +25,12 @@ func TestUploadRecoveryAfterLostCreateResponse(t *testing.T) {
 	rpcErr := errors.New("RPC failed")
 	for _, mode := range []string{"direct", "batched"} {
 		for _, tc := range []struct {
-			name     string
-			record   func(types.BigInt) *warmstorage.DataSetInfo
-			readErr  error
-			consumed bool
-			wantErr  error
+			name                string
+			record              func(types.BigInt) *warmstorage.DataSetInfo
+			readErr             error
+			consumedAtPreflight bool
+			consumedAtCommit    bool
+			wantErr             error
 		}{
 			{name: "empty response", wantErr: ErrDataSetCorrelationConflict},
 			{name: "zero data set ID", wantErr: ErrDataSetCorrelationConflict, record: func(id types.BigInt) *warmstorage.DataSetInfo {
@@ -48,12 +49,18 @@ func TestUploadRecoveryAfterLostCreateResponse(t *testing.T) {
 			{name: "RPC failure", readErr: rpcErr, wantErr: rpcErr},
 			{name: "changed mapping", readErr: errors.Join(warmstorage.ErrNotFound, fwssrecovery.ErrMappingChanged), wantErr: ErrDataSetCorrelationConflict},
 			{name: "not found", readErr: warmstorage.ErrNotFound},
-			{name: "consumed ID", consumed: true},
+			{name: "record and consumed ID", consumedAtPreflight: true, wantErr: ErrDataSetCorrelationConflict, record: func(id types.BigInt) *warmstorage.DataSetInfo {
+				return matchingRecoveryDataSetInfo(testProvider(), types.NewBigInt(42), id)
+			}},
+			{name: "consumed ID", consumedAtPreflight: true, consumedAtCommit: true},
+			{name: "consumed only at commit", readErr: warmstorage.ErrNotFound, consumedAtCommit: true},
+			{name: "consumed only at preflight", consumedAtPreflight: true},
 		} {
 			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				signer := &atomicStorageSigner{StorageSigner: mustTestSigner(t)}
 				var batcher *UploadBatcher
 				if mode == "batched" {
-					batcher = chainCheckUploadBatcher(t)
+					batcher = mustUploadBatcher(t, serviceTestIdentity(), signer, WithUploadIdleWait(0))
 				}
 				calc := &stubCostCalc{out: &costs.MultiContextCosts{Ready: true}}
 				svc := mustNewService(t, Options{CostCalculator: calc, UploadBatcher: batcher})
@@ -71,9 +78,12 @@ func TestUploadRecoveryAfterLostCreateResponse(t *testing.T) {
 					},
 				}
 				reader := &fakeFWSSDataSetReader{}
-				targets := []StorageContext{mustWritableProviderContext(t, client, WithFWSSDataSetReader(reader))}
+				target := mustWritableProviderContext(t, client, WithFWSSDataSetReader(reader))
+				target.core.signer = signer
+				targets := []StorageContext{target}
+				opts := &UploadToContextsOptions{}
 				upload := func(value byte) error {
-					_, err := svc.UploadToContexts(t.Context(), bytes.NewReader(bytes.Repeat([]byte{value}, 127)), targets, nil)
+					_, err := svc.UploadToContexts(t.Context(), bytes.NewReader(bytes.Repeat([]byte{value}, 127)), targets, opts)
 					return err
 				}
 				lostCreate := func(value byte) *CommitRecoveryError {
@@ -91,8 +101,9 @@ func TestUploadRecoveryAfterLostCreateResponse(t *testing.T) {
 				if tc.record != nil {
 					reader.findInfo = tc.record(id)
 				}
-				if tc.consumed {
-					reader.findErr = &fwssrecovery.ConsumedClientDataSetIDError{Payer: testPayer(), ID: id, Err: ErrDataSetCorrelationConflict}
+				consumed := &fwssrecovery.ConsumedClientDataSetIDError{Payer: testPayer(), ID: id, Err: ErrDataSetCorrelationConflict}
+				if tc.consumedAtPreflight {
+					reader.findErr = consumed
 				}
 
 				quote, err := svc.Prepare(t.Context(), &PrepareOptions{Contexts: targets, PieceSizes: []uint64{127}})
@@ -114,19 +125,59 @@ func TestUploadRecoveryAfterLostCreateResponse(t *testing.T) {
 					reader.findInfo, reader.findErr = nil, warmstorage.ErrNotFound
 				}
 
+				if tc.wantErr == nil && tc.consumedAtPreflight && !tc.consumedAtCommit {
+					opts.OnStored = func(types.BigInt, cid.Cid) { reader.findErr = warmstorage.ErrNotFound }
+					signer.calls.Store(0)
+					if err := upload(3); !errors.Is(err, ErrDataSetCorrelationConflict) || signer.calls.Load() != 0 || creates != 1 || adds != 0 {
+						t.Fatalf("expected conflict before signing, got %v, signatures=%d creates=%d adds=%d", err, signer.calls.Load(), creates, adds)
+					}
+					opts.OnStored = nil
+				}
+				if tc.consumedAtCommit && !tc.consumedAtPreflight {
+					opts.OnStored = func(types.BigInt, cid.Cid) { reader.findErr = consumed }
+				}
 				reader.gotClientDataSetID = types.BigInt{}
 				next := lostCreate(2)
 				if creates != 2 || adds != 0 {
 					t.Fatalf("expected one further create, got %d creates and %d appends", creates, adds)
 				}
-				if !reader.gotClientDataSetID.Equal(id) || next.ClientDataSetID().Equal(id) == tc.consumed {
-					t.Fatalf("original ID = %s, lookup = %s, next = %s, consumed = %t", id, reader.gotClientDataSetID, next.ClientDataSetID(), tc.consumed)
+				if !reader.gotClientDataSetID.Equal(id) || next.ClientDataSetID().Equal(id) == tc.consumedAtCommit {
+					t.Fatalf("original ID = %s, lookup = %s, next = %s, consumed = %t", id, reader.gotClientDataSetID, next.ClientDataSetID(), tc.consumedAtCommit)
 				}
 				if first.Nonce().Equal(*next.Nonce()) || first.PieceCIDs()[0].Equals(next.PieceCIDs()[0]) {
 					t.Fatal("retry reused the first piece or write nonce")
 				}
 			})
 		}
+	}
+}
+
+func TestBatchedUploadSeparatesConsumedIDPreflight(t *testing.T) {
+	b := chainCheckUploadBatcher(t, WithoutUploadIdleWait())
+	svc := mustNewService(t, Options{UploadBatcher: b})
+	sp := newDirectUploadSP(t, 58)
+	plan, _, err := b.authorizePull(t.Context(), sp.target, []PieceInput{batchTestPiece(t, "pull")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.targets.recordBatchPull(plan)
+	sp.client.createAndAddFn = func(context.Context, common.Address, []pdp.AddPieceInput, []byte) (*pdp.CreateDataSetResult, error) {
+		return nil, io.ErrUnexpectedEOF
+	}
+	sp.reader.findInfo, sp.reader.findErr = nil, warmstorage.ErrNotFound
+	missing := startDirectUpload(t.Context(), svc, 'a', sp.target)
+	waitForUploadBatchWindowSlots(t, b, 1)
+	sp.reader.findErr = &fwssrecovery.ConsumedClientDataSetIDError{Payer: testPayer(), ID: plan.clientDataSetID, Err: ErrDataSetCorrelationConflict}
+	consumed := startDirectUpload(t.Context(), svc, 'b', sp.target)
+	waitForUploadBatchWindowSlots(t, b, 2)
+
+	sp.reader.findErr = warmstorage.ErrNotFound
+	if err := svc.Flush(t.Context()); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected a lost create response, got %v", err)
+	}
+	first, second := awaitPipeline(t, missing), awaitPipeline(t, consumed)
+	if !errors.Is(first.err, io.ErrUnexpectedEOF) || !errors.Is(second.err, ErrDataSetCorrelationConflict) {
+		t.Fatalf("missing ID: %v, consumed ID: %v, want a create only for the first upload", first.err, second.err)
 	}
 }
 

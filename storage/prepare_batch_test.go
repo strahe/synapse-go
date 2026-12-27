@@ -272,3 +272,26 @@ func TestPrepareOnlyReplacesMatchingTerminatedTarget(t *testing.T) {
 		t.Fatalf("leaf read failure result=%+v err=%v", result, err)
 	}
 }
+
+func TestPreparePrioritizesSharedIdentityBeforeTerms(t *testing.T) {
+	for _, shared := range []bool{false, true} {
+		svc, b, target, key, ref := prepareSharedFixture(t)
+		var upload StorageContext = target
+		if shared {
+			b.targets.byKey[key] = &sharedUploadTarget{clientDataSetID: ref.ClientDataSetID(), ref: &ref, refVisible: true, changed: make(chan struct{})}
+		} else {
+			upload = batchTestTarget(serviceTestIdentity(), ref)
+		}
+		reader := svc.dataSetCostReader.(*prepareCostReader)
+		reader.info.StorageTermsID = nil
+		reader.info.ProviderID = testID(77)
+		want := ErrUnsupportedStorageTerms
+		if shared {
+			want = ErrDataSetCorrelationConflict
+		}
+		quote, err := svc.Prepare(t.Context(), &PrepareOptions{Contexts: []StorageContext{upload}, PieceSizes: []uint64{127}})
+		if quote != nil || !errors.Is(err, want) || svc.costCalc.(*stubCostCalc).gotRefs != nil {
+			t.Fatalf("shared=%v: quote=%v err=%v, want %v before pricing", shared, quote, err, want)
+		}
+	}
+}

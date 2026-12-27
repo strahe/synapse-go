@@ -89,11 +89,16 @@ func (s *Service) NewProviderContext(ctx context.Context, providerID types.BigIn
 
 // A resolver may cache the original context or serve more than one service.
 func (s *Service) uploadProvider(provider *ProviderContext) *ProviderContext {
-	if provider.core.targets == s.uploadTargets() {
+	reader := s.dsReader
+	if sameDataSetReader(reader, provider.core.dataSetReader) {
+		reader = nil
+	}
+	if provider.core.targets == s.uploadTargets() && sameDataSetReader(reader, provider.core.serviceReader) {
 		return provider
 	}
 	core := *provider.core
 	core.targets = s.uploadTargets()
+	core.serviceReader = reader
 	core.uploadBatcher = s.uploadBatcher
 	return &ProviderContext{core: &core}
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ipfs/go-cid"
 
+	iabi "github.com/strahe/synapse-go/internal/abi"
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/spregistry"
 	"github.com/strahe/synapse-go/types"
@@ -155,6 +156,27 @@ func TestUploadRejectsConflictingDataSetRecord(t *testing.T) {
 	}
 	if input.reads != 0 {
 		t.Fatalf("read input %d times", input.reads)
+	}
+}
+
+func TestSharedSnapshotIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		readErr          error
+		shared, conflict bool
+	}{
+		{"wrong ID", iabi.ErrUnexpectedDataSetID, true, true},
+		{"malformed metadata", iabi.ErrInconsistentSnapshot, true, false},
+		{"explicit data set", iabi.ErrUnexpectedDataSetID, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := testDataSetRef(testID(42), testID(7))
+			reader := &fakeFWSSDataSetReader{infoErr: tc.readErr}
+			_, _, err := ref.readUploadSnapshot(t.Context(), reader, testPayer(), tc.shared)
+			if !errors.Is(err, tc.readErr) || !isTargetCheckError(err) || errors.Is(err, ErrDataSetCorrelationConflict) != tc.conflict {
+				t.Fatalf("expected snapshot error with correlation conflict=%t, got %v", tc.conflict, err)
+			}
+		})
 	}
 }
 

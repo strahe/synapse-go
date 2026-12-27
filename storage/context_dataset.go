@@ -120,7 +120,49 @@ func consumedClientDataSetID(err error, payer common.Address, id types.BigInt) b
 		return false
 	}
 	consumed, ok := errors.AsType[*fwssrecovery.ConsumedClientDataSetIDError](err)
-	return ok && consumed.Payer == payer && consumed.ID.Equal(id) && errors.Is(consumed.Err, ErrDataSetCorrelationConflict)
+	return ok && consumed != nil && consumed.Payer == payer && consumed.ID.Equal(id) && errors.Is(consumed.Err, ErrDataSetCorrelationConflict)
+}
+
+// Retrying the original ID and replacing a consumed ID require different
+// evidence. An independent reader must agree before either is allowed.
+func (c *ProviderContext) confirmDataSetAbsence(ctx context.Context, id types.BigInt, consumed bool) error {
+	reader := c.core.serviceReader
+	if reader == nil {
+		return nil
+	}
+	info, err := c.readDataSetMapping(ctx, reader, id)
+	otherConsumed := consumedClientDataSetID(err, c.core.payer, id)
+	if err != nil && !otherConsumed {
+		return fmt.Errorf("confirm client data set ID %s: %w", id, err)
+	}
+	if info != nil || consumed != otherConsumed {
+		return errInconsistentDataSetLookup
+	}
+	return nil
+}
+
+// Only an unambiguous not-found response permits reuse of the original ID.
+func (c *ProviderContext) readDataSetMapping(ctx context.Context, reader FWSSDataSetReader, id types.BigInt) (*warmstorage.DataSetInfo, error) {
+	info, err := reader.FindDataSetByClientDataSetID(ctx, c.core.payer, id)
+	if err == nil {
+		if info == nil {
+			return nil, c.confirmRecoveryCorrelation(ctx, reader, id, nil, "reader returned no data-set record")
+		}
+		return info, nil
+	}
+	if info != nil && consumedClientDataSetID(err, c.core.payer, id) {
+		return nil, errInconsistentDataSetLookup
+	}
+	if !errors.Is(err, warmstorage.ErrNotFound) || !onlyLookupErrors(err, warmstorage.ErrNotFound, fwssrecovery.ErrMappingChanged) {
+		return nil, err
+	}
+	if info != nil {
+		return nil, errInconsistentDataSetLookup
+	}
+	if errors.Is(err, fwssrecovery.ErrMappingChanged) {
+		return nil, errUnstableDataSetMapping
+	}
+	return nil, nil
 }
 
 func (c *ProviderContext) lookupDataSetByClientDataSetID(
@@ -141,28 +183,17 @@ func (c *ProviderContext) lookupDataSetByClientDataSetID(
 		return DataSetRef{}, nil, fmt.Errorf("%s: %w", op, err)
 	}
 
-	info, err := c.core.dataSetReader.FindDataSetByClientDataSetID(ctx, c.core.payer, clientDataSetID)
-	if errors.Is(err, warmstorage.ErrNotFound) {
-		switch {
-		case !onlyLookupErrors(err, warmstorage.ErrNotFound, fwssrecovery.ErrMappingChanged):
-			return DataSetRef{}, nil, fmt.Errorf("%s: %w", op, err)
-		case info != nil:
-			return DataSetRef{}, nil, fmt.Errorf("%s: %w", op, errInconsistentDataSetLookup)
-		case errors.Is(err, fwssrecovery.ErrMappingChanged):
-			return DataSetRef{}, nil, fmt.Errorf("%s: %w", op, errUnstableDataSetMapping)
-		default:
-			return DataSetRef{}, nil, nil
-		}
-	}
+	reader := c.core.dataSetReader
+	info, err := c.readDataSetMapping(ctx, reader, clientDataSetID)
 	if err != nil {
 		return DataSetRef{}, nil, fmt.Errorf("%s: %w", op, err)
 	}
 	if info == nil {
-		return DataSetRef{}, nil, c.confirmRecoveryCorrelation(ctx, clientDataSetID, nil, "reader returned no data-set record")
+		return DataSetRef{}, nil, nil
 	}
-
 	if mismatch := c.core.dataSetIdentityMismatch(info, clientDataSetID); mismatch != "" {
-		return DataSetRef{}, nil, c.confirmRecoveryCorrelation(ctx, clientDataSetID, info, mismatch)
+		err := c.confirmRecoveryCorrelation(ctx, reader, clientDataSetID, info, mismatch)
+		return DataSetRef{}, nil, fmt.Errorf("%s: %w", op, err)
 	}
 
 	ref, err := NewDataSetRef(c.core.provider.ID, info.DataSetID, clientDataSetID)
@@ -201,19 +232,23 @@ func (c *contextCore) dataSetIdentityMismatch(info *warmstorage.DataSetInfo, cli
 
 func (c *ProviderContext) confirmRecoveryCorrelation(
 	ctx context.Context,
+	reader FWSSDataSetReader,
 	clientDataSetID types.BigInt,
 	first *warmstorage.DataSetInfo,
 	detail string,
 ) error {
-	const op = "storage.ProviderContext.FindDataSetByClientDataSetID"
-	current, err := c.core.dataSetReader.FindDataSetByClientDataSetID(ctx, c.core.payer, clientDataSetID)
-	if err != nil && !onlyLookupErrors(err, warmstorage.ErrNotFound, fwssrecovery.ErrMappingChanged) {
-		return fmt.Errorf("%s: confirm correlation: %w", op, err)
+	current, err := reader.FindDataSetByClientDataSetID(ctx, c.core.payer, clientDataSetID)
+	if err != nil {
+		if onlyLookupErrors(err, warmstorage.ErrNotFound, fwssrecovery.ErrMappingChanged) ||
+			consumedClientDataSetID(err, c.core.payer, clientDataSetID) {
+			return errInconsistentDataSetLookup
+		}
+		return fmt.Errorf("confirm correlation: %w", err)
 	}
-	if err != nil || !sameRecoveryCorrelation(first, current) {
-		return fmt.Errorf("%s: %w", op, errInconsistentDataSetLookup)
+	if !sameRecoveryCorrelation(first, current) {
+		return errInconsistentDataSetLookup
 	}
-	return fmt.Errorf("%s: %w: %s", op, ErrDataSetCorrelationConflict, detail)
+	return fmt.Errorf("%w: %s", ErrDataSetCorrelationConflict, detail)
 }
 
 func sameRecoveryCorrelation(left, right *warmstorage.DataSetInfo) bool {

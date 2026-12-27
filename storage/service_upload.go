@@ -144,7 +144,7 @@ func (p *uploadPipeline) runDirect() {
 		slot := &p.copies[i]
 		if slot.err != nil && !slot.retried && p.schedulingError() == nil &&
 			p.service.uploadTargets().retireUnsent(slot.plan, slot.submission, slot.err) {
-			slot.failedAttempts = append(slot.failedAttempts, p.failedCommit(slot, slot.err))
+			slot.failedAttempts = append(slot.failedAttempts, failedCommit(slot.target, slot.role, !p.allowReplacement, slot.submission, slot.err))
 			slot.ready, slot.retried, slot.err = false, true, nil
 			schedule(i)
 			return
@@ -430,10 +430,10 @@ func (p *uploadPipeline) commitCopy(index int) {
 	}
 }
 
-func (p *uploadPipeline) failedCommit(slot *uploadCopy, err error) FailedAttempt {
+func failedCommit(target StorageContext, role CopyRole, explicit bool, submission *CommitSubmission, err error) FailedAttempt {
 	return FailedAttempt{
-		ProviderID: slot.target.ProviderID(), Role: slot.role, Stage: CopyStageCommit,
-		Err: err, Explicit: !p.allowReplacement, Submission: slot.submission,
+		ProviderID: target.ProviderID(), Role: role, Stage: CopyStageCommit,
+		Err: err, Explicit: explicit, Submission: submission,
 	}
 }
 
@@ -465,7 +465,7 @@ func (p *uploadPipeline) result(requestedCopies int) (*UploadResult, error) {
 			if slot.role == CopyRolePrimary {
 				primaryCommitErr = err
 			}
-			failedAttempts = append(failedAttempts, p.failedCommit(&slot, err))
+			failedAttempts = append(failedAttempts, failedCommit(slot.target, slot.role, !p.allowReplacement, slot.submission, err))
 			continue
 		}
 		if p.opts != nil && p.opts.OnPiecesConfirmed != nil && p.ctx.Err() == nil {

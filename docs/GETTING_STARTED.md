@@ -177,8 +177,9 @@ source requires a restricted destination.
 ### Commit Batching
 
 The root client batches commits from concurrent uploads to the same target.
-A batch is ready for submission after all compatible transfers in its
-window finish and 3 seconds pass without a new piece. Change this with
+Once all transfers tracked by a window finish, the batch waits 3 seconds
+without a new piece before submission. Transfers for the same target can
+share this wait even when their pieces need separate batches. Set the delay with
 `WithUploadBatching`:
 
 ```go

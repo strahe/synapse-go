@@ -19,7 +19,7 @@ import (
 type dataSetCostTarget struct {
 	index    int
 	clientID *types.BigInt
-	shared   bool
+	shared   *DataSetRef
 	record   *warmstorage.DataSetInfo
 }
 
@@ -82,24 +82,25 @@ func (s *Service) loadDataSetCost(ctx context.Context, payer common.Address, blo
 	if err != nil {
 		return fmt.Errorf("read FWSS record: %w", err)
 	}
-	if target.shared {
-		if err := checkRecordID(info, id, true); err != nil {
+	if shared := target.shared; shared != nil {
+		err := shared.verifyUploadRecord(info, payer, true)
+		if terminatedSharedDataSet(*shared, err) {
+			ref.DataSetID = nil
+			return nil
+		}
+		if err != nil {
 			return err
 		}
-	} else if info == nil || !info.DataSetID.Equal(id) {
-		return fmt.Errorf("FWSS reader returned no matching record for data set %s", id)
-	}
-	if !target.shared || !ended {
+	} else {
+		if info == nil || !info.DataSetID.Equal(id) {
+			return fmt.Errorf("FWSS reader returned no matching record for data set %s", id)
+		}
 		if err := validateUploadTerms(id, info.PDPEndEpoch, info.HasDefaultStorageTerms()); err != nil {
 			return err
 		}
-	}
-	if err := validateDataSetIdentity(info, payer, ref.Provider.ID, target.clientID, target.shared); err != nil {
-		return err
-	}
-	if ended {
-		ref.DataSetID = nil
-		return nil
+		if err := validateDataSetIdentity(info, payer, ref.Provider.ID, target.clientID, false); err != nil {
+			return err
+		}
 	}
 	switch {
 	case leaves == nil || leaves.Sign() < 0:

@@ -102,9 +102,24 @@ func TestDirectUploadChecksForDataSetAfterProviderRejection(t *testing.T) {
 	}
 }
 
-func TestDirectUploadStandaloneProviderRetriesAfterTermination(t *testing.T) {
+func TestDirectUploadRetriesAfterTermination(t *testing.T) {
+	for _, mode := range []string{"standalone", "service"} {
+		for _, outcome := range []string{"confirmed", "canceled after submission"} {
+			t.Run(mode+"/"+outcome, func(t *testing.T) {
+				var svc *Service
+				if mode == "service" {
+					svc = mustNewService(t, Options{})
+				}
+				checkDirectUploadRetry(t, svc, outcome == "confirmed")
+			})
+		}
+	}
+}
+
+func checkDirectUploadRetry(t *testing.T, svc *Service, confirmed bool) {
+	t.Helper()
 	sp := newDirectUploadSP(t, 58)
-	sp.upload(t, nil, sp.target, 'a', true)
+	sp.upload(t, svc, sp.target, 'a', true)
 	active := *sp.reader.info
 	sp.reader.snapshotFn = func(context.Context, types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
 		return &active, map[string]string{}, nil
@@ -120,23 +135,60 @@ func TestDirectUploadStandaloneProviderRetriesAfterTermination(t *testing.T) {
 		sp.reader.info.DataSetID = testID(258)
 		return &ended, nil
 	}
-	sp.upload(t, nil, sp.target, 'b', true)
-	if terminated != 1 || sp.reader.info.ClientDataSetID.Equal(active.ClientDataSetID) {
-		t.Fatalf("termination checks=%d, want one retry with a fresh client data set ID", terminated)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if !confirmed {
+		sp.client.waitForCreateAndAddFn = func(context.Context, string, time.Duration) (*pdp.AddPiecesStatus, error) {
+			cancel()
+			return nil, ctx.Err()
+		}
 	}
+
+	result, err := tryDirectUpload(ctx, svc, sp.target, 'b')
+	if terminated != 1 || len(sp.writes) != 2 || !sp.writes[1].create || sp.reader.info.ClientDataSetID.Equal(active.ClientDataSetID) {
+		t.Fatalf("expected one retry with a fresh client data set ID, got %d termination checks, %d writes, err=%v", terminated, len(sp.writes), err)
+	}
+	var first FailedAttempt
+	if confirmed {
+		if err != nil || result == nil || !result.Complete || len(result.Copies) != 1 || !result.Copies[0].IsNewDataSet ||
+			!sp.writes[1].piece.Equals(result.PieceCID) || !result.Copies[0].DataSetID.Equal(sp.reader.info.DataSetID) || len(result.FailedAttempts) != 1 {
+			t.Fatalf("expected one failure before success, got %+v, %v", result, err)
+		}
+		first = result.FailedAttempts[0]
+	} else {
+		commit, ok := errors.AsType[*CommitError](err)
+		if result != nil || !ok || !errors.Is(err, context.Canceled) || len(commit.FailedAttempts) != 2 {
+			t.Fatalf("expected two failed attempts, got %+v, %+v", result, commit)
+		}
+		first = commit.FailedAttempts[0]
+		last := commit.FailedAttempts[1]
+		sub := last.Submission
+		recovery, ok := errors.AsType[*CommitRecoveryError](err)
+		if !ok || !errors.Is(last.Err, recovery) || sub == nil || sub.StatusURL == "" || sub.ClientDataSetID == nil ||
+			!sub.ClientDataSetID.Equal(sp.reader.info.ClientDataSetID) {
+			t.Fatalf("missing recovery handle for canceled retry: %+v", last)
+		}
+	}
+	if first.Submission != nil || first.Stage != CopyStageCommit || first.Role != CopyRolePrimary ||
+		!first.Explicit || !first.ProviderID.Equal(sp.target.ProviderID()) {
+		t.Fatalf("expected an unsent primary commit: %+v", first)
+	}
+	requireDataSetPDPPaymentTerminated(t, first.Err, active.DataSetID, 42)
+}
+
+func tryDirectUpload(ctx context.Context, svc *Service, target *ProviderContext, value byte) (*UploadResult, error) {
+	r := bytes.NewReader(bytes.Repeat([]byte{value}, 127))
+	if svc == nil {
+		return target.Upload(ctx, r, nil)
+	}
+	return svc.UploadToContexts(ctx, r, []StorageContext{target}, nil)
 }
 
 func (sp *directUploadSP) upload(t *testing.T, svc *Service, target *ProviderContext, value byte, create bool) {
 	t.Helper()
 	before := len(sp.writes)
-	r := bytes.NewReader(bytes.Repeat([]byte{value}, 127))
-	var result *UploadResult
-	var err error
-	if svc == nil {
-		result, err = target.Upload(t.Context(), r, nil)
-	} else {
-		result, err = svc.UploadToContexts(t.Context(), r, []StorageContext{target}, nil)
-	}
+	result, err := tryDirectUpload(t.Context(), svc, target, value)
 	if err != nil || result == nil || !result.Complete || len(result.Copies) != 1 {
 		t.Fatalf("upload %q: result=%+v err=%v", value, result, err)
 	}

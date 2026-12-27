@@ -23,8 +23,8 @@ func checkUploadReader(target StorageContext) error {
 	return nil
 }
 
-// Batched pulls borrow the ID without owning the creation slot. Other
-// callers may price or use it as soon as the provider receives the grant.
+// Batched pulls borrow the ID without owning the creation slot. Sending
+// a grant invalidates in-progress quotes for the same target.
 func (p *uploadPipeline) trackPull(plan uploadTargetPlan) (context.Context, *uploadcheck.Pull) {
 	if plan.createID() == nil {
 		return p.ctx, nil

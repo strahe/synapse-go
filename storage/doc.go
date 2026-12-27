@@ -76,7 +76,7 @@
 //
 // A service and the contexts it creates reuse a writable data set for the
 // same provider, service URL, payee, CDN setting and data-set metadata.
-// File metadata may vary. Reuse applies with or without batching and leaves
+// PieceMetadata may vary. Reuse applies with or without batching and leaves
 // the original [ProviderContext] unbound. [ProviderContext.CreateAndAdd]
 // creates an independent data set.
 //
@@ -113,8 +113,8 @@
 // Compatible uploads share a window only when their immutable target matches.
 // Existing data sets match by provider, complete DataSetRef, and exact service
 // URL. New data sets also require the same payee, CDN setting, and data-set
-// metadata. Uploads with different layout cutoffs or different preflight
-// references use separate windows.
+// metadata, readers and validators. Different layout cutoffs or preflight
+// evidence require separate windows.
 // Unbound targets reserve creation space in every window so a terminated shared
 // data set can be replaced without exceeding the message-size limit.
 //

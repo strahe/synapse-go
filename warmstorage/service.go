@@ -420,7 +420,7 @@ func (s *Service) getDataSetWithMetadata(ctx context.Context, op string, dataSet
 		return nil, nil, err
 	}
 	if !info.DataSetID.Equal(dataSetID) {
-		return nil, nil, fmt.Errorf("%s: %w: unexpected data set ID %s, want %s", op, iabi.ErrInconsistentSnapshot, info.DataSetID.String(), dataSetID.String())
+		return nil, nil, fmt.Errorf("%s: %w %s, want %s", op, iabi.ErrUnexpectedDataSetID, info.DataSetID.String(), dataSetID.String())
 	}
 	entries, err := dataSetMetadataMap(metadata.Keys, metadata.Values)
 	if err != nil {

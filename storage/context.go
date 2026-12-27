@@ -105,6 +105,13 @@ type DataSetContext struct {
 	ref  DataSetRef
 }
 
+// Each unbound batch uses one context to validate all of its pieces.
+type uploadChecks struct {
+	dataSetReader    FWSSDataSetReader
+	serviceReader    FWSSDataSetReader // Set only for a distinct service reader.
+	dataSetValidator DataSetValidator
+}
+
 // contextCore contains the immutable configuration shared by provider and
 // data-set contexts. Mutable inputs are copied before a core is published.
 type contextCore struct {
@@ -135,14 +142,13 @@ type contextCore struct {
 	// All are nil by default; methods that require one return a descriptive
 	// error when it is unset. High-level uploads and commits to existing
 	// data sets require a dataSetReader.
-	pdpCaller        PDPVerifierReader
-	pdpConfig        PDPConfigReader
-	fwssTerminator   FWSSTerminator
-	dataSetValidator DataSetValidator
-	dataSetReader    FWSSDataSetReader
-	paymentReader    PaymentStateReader
-	epochReader      EpochReader
-	paymentToken     common.Address
+	pdpCaller      PDPVerifierReader
+	pdpConfig      PDPConfigReader
+	fwssTerminator FWSSTerminator
+	uploadChecks
+	paymentReader PaymentStateReader
+	epochReader   EpochReader
+	paymentToken  common.Address
 
 	// commitStatusRound bounds one provider status query or on-chain record read
 	// when a commit can be confirmed from the record. Zero uses
@@ -350,7 +356,7 @@ func WithFWSSDataSetReader(r FWSSDataSetReader) ContextOption {
 }
 
 // WithDataSetValidator injects the validator used before uploading or
-// committing pieces to an existing data set.
+// committing pieces to an existing data set and before pricing a shared append.
 func WithDataSetValidator(v DataSetValidator) ContextOption {
 	return func(c *contextCore) { c.dataSetValidator = normalizeOptional(v) }
 }
@@ -874,7 +880,11 @@ func (c *contextCore) validateWritableDataSet(ctx context.Context, op string, re
 	if err := c.checkBoundWrite(*ref); err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
-	if err := checkUploadDataSet(ctx, c.dataSetReader, c.expectedPayer(), *ref, c.binding.shared); err != nil {
+	err := checkUploadDataSet(ctx, c.dataSetReader, c.expectedPayer(), *ref, c.binding.shared)
+	if c.binding.shared {
+		err = c.checkSharedRecord(ctx, *ref, err)
+	}
+	if err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
 	return c.validateDataSet(ctx, op, ref)

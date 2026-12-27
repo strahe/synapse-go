@@ -74,8 +74,14 @@ func (t uploadTargetSnapshot) lookup(ctx context.Context, target unboundUploadTa
 		return t.ref, false, nil
 	}
 	ref, found, err := target.findDataSetByClientDataSetID(ctx, *t.lookupID)
-	if !found && t.ref == nil && consumedClientDataSetID(err, target.ContextIdentity().Payer, *t.lookupID) {
-		return nil, true, nil
+	if !found && t.ref == nil {
+		consumed = consumedClientDataSetID(err, target.ContextIdentity().Payer, *t.lookupID)
+		if err == nil || consumed {
+			err = target.confirmDataSetAbsence(ctx, *t.lookupID, consumed)
+			if err == nil {
+				return nil, consumed, nil
+			}
+		}
 	}
 	if err != nil {
 		err = fmt.Errorf("recover shared data set: %w", err)

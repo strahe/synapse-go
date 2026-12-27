@@ -1564,6 +1564,10 @@ func (c *fakeUploadContext) findDataSetByClientDataSetID(ctx context.Context, cl
 	return c.findDataSetFn(ctx, clientDataSetID)
 }
 
+func (c *fakeUploadContext) confirmDataSetAbsence(context.Context, types.BigInt, bool) error {
+	return nil
+}
+
 type readCountingReader struct {
 	reads int
 }

@@ -4,11 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"syscall"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/rpc"
 
 	iabi "github.com/strahe/synapse-go/internal/abi"
 	"github.com/strahe/synapse-go/internal/fwssauth"
+	"github.com/strahe/synapse-go/internal/txutil"
 	"github.com/strahe/synapse-go/internal/uploadcheck"
 	"github.com/strahe/synapse-go/types"
 	"github.com/strahe/synapse-go/warmstorage"
@@ -219,6 +224,9 @@ func (ref DataSetRef) checkWriteTerms(end types.Epoch, defaultTerms bool) error 
 func (ref DataSetRef) readUploadSnapshot(ctx context.Context, reader any, payer common.Address, shared bool) (*warmstorage.DataSetInfo, map[string]string, error) {
 	info, md, err := fetchDataSetSnapshot(ctx, reader, ref.dataSetID)
 	if err != nil {
+		if shared && errors.Is(err, iabi.ErrUnexpectedDataSetID) {
+			err = fmt.Errorf("%w: %w", ErrDataSetCorrelationConflict, err)
+		}
 		return nil, nil, ref.uploadReadError(ctx, err)
 	}
 	if err := ref.verifyUploadRecord(info, payer, shared); err != nil {
@@ -236,6 +244,24 @@ func (ref DataSetRef) uploadReadError(ctx context.Context, err error) error {
 		return ref.conflict(err)
 	}
 	return err
+}
+
+// A shared ID can be retired only if the independent service reader
+// agrees that the same data set has terminated.
+func (c *contextCore) checkSharedRecord(ctx context.Context, ref DataSetRef, local error) error {
+	if c.serviceReader == nil || (local != nil && !terminatedSharedDataSet(ref, local)) {
+		return local
+	}
+	other := checkUploadDataSet(ctx, c.serviceReader, c.expectedPayer(), ref, true)
+	if other != nil && !terminatedSharedDataSet(ref, other) {
+		return other
+	}
+	if (local == nil) != (other == nil) {
+		// Report the public reason without granting permission to retire the ID.
+		ended, _ := errors.AsType[*DataSetPDPPaymentTerminatedError](errors.Join(local, other))
+		return ref.conflict(fmt.Errorf("%w: readers disagree on termination: %w", ErrDataSetCorrelationConflict, ended))
+	}
+	return local
 }
 
 func (ref DataSetRef) verifyUploadRecord(info *warmstorage.DataSetInfo, payer common.Address, shared bool) error {
@@ -258,8 +284,16 @@ func (c *DataSetContext) resolveTransfer(ctx context.Context) (*DataSetContext, 
 	return c.bindTransfer(ctx, false)
 }
 
-func (c *DataSetContext) bindTransfer(ctx context.Context, shared bool) (*DataSetContext, error) {
+func (c *DataSetContext) readTransferRecord(ctx context.Context, shared bool) (*warmstorage.DataSetInfo, map[string]string, error) {
 	info, md, err := c.ref.readUploadSnapshot(ctx, c.core.dataSetReader, c.core.payer, shared)
+	if shared {
+		err = c.core.checkSharedRecord(ctx, c.ref, err)
+	}
+	return info, md, err
+}
+
+func (c *DataSetContext) bindTransfer(ctx context.Context, shared bool) (*DataSetContext, error) {
+	info, md, err := c.readTransferRecord(ctx, shared)
 	if err != nil {
 		return nil, err
 	}
@@ -389,5 +423,40 @@ func resolveSharedTarget(ctx context.Context, parent unboundUploadTarget, ref Da
 	if !metadataMatches(parent.DataSetMetadata(), target.DataSetMetadata()) {
 		return nil, ref.conflict(fmt.Errorf("%w: shared data set metadata does not match the upload target", ErrDataSetCorrelationConflict))
 	}
+	if err := validateSharedAppend(ctx, target); err != nil {
+		return nil, err
+	}
 	return target, nil
+}
+
+func validateSharedAppend(ctx context.Context, target StorageContext) error {
+	ds, ok := target.(*DataSetContext)
+	if !ok {
+		return nil
+	}
+	err := ds.core.validateDataSet(ctx, "validate shared upload target", &ds.ref)
+	if err == nil || validatorTransportFailure(err) {
+		return err
+	}
+	return ds.ref.conflict(err)
+}
+
+// Replacing a provider can incur a charge. A validator's message or a
+// transport error joined with a rejection cannot authorize that change.
+func validatorTransportFailure(err error) bool {
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if httpErr, ok := errors.AsType[rpc.HTTPError](err); ok {
+		return txutil.IsRetryableHTTPStatus(httpErr.StatusCode)
+	}
+	if httpErr, ok := errors.AsType[*rpc.HTTPError](err); ok && httpErr != nil {
+		return txutil.IsRetryableHTTPStatus(httpErr.StatusCode)
+	}
+	if netErr, ok := errors.AsType[net.Error](err); ok && netErr.Timeout() {
+		return true
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE)
 }

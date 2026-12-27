@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"reflect"
 	"sort"
 	"sync"
 	"time"
@@ -52,8 +53,8 @@ type uploadBatcherConfig struct {
 type UploadBatcherOption func(*uploadBatcherConfig)
 
 // WithUploadIdleWait sets how long a batch waits without a new piece.
-// The wait starts when the last compatible transfer in the batch window
-// ends. Zero submits as soon as that is true.
+// The wait starts when the last transfer tracked by the window ends,
+// even if its piece belongs to a separate batch. Zero skips the delay.
 func WithUploadIdleWait(wait time.Duration) UploadBatcherOption {
 	return func(cfg *uploadBatcherConfig) {
 		cfg.idleWait = wait
@@ -166,6 +167,7 @@ type uploadBatchDataSetGate struct {
 }
 
 type uploadWindowKey struct {
+	checks      any
 	verified    string
 	target      string
 	checkRecord bool
@@ -675,7 +677,19 @@ func uploadBatchWindowKey(target StorageContext) (uploadWindowKey, *DataSetRef, 
 	window := uploadWindowKey{target: key, checkRecord: target.canCheckCommitRecord()}
 	// A window uses one target for every piece, including its preflight check.
 	if checked, ok := target.(*checkedUploadTarget); ok {
-		window.verified = checked.ref.clientDataSetID.String() + "/" + checked.ref.dataSetID.String()
+		window.verified = checked.state.clientDataSetID.String() + "/"
+		if checked.ref != nil {
+			window.verified += checked.ref.dataSetID.String()
+		}
+		target = checked.unboundUploadTarget
+	}
+	if provider, ok := target.(*ProviderContext); ok {
+		checks := provider.core.uploadChecks
+		if v := reflect.ValueOf(checks); v.Comparable() && v.Equal(v) { //nolint:gocritic // A key containing NaN cannot retrieve its own window.
+			window.checks = checks
+		} else {
+			window.checks = provider.core
+		}
 	}
 	return window, ref, nil
 }
