@@ -33,9 +33,11 @@ Each package below may import others on this list only from lower-numbered layer
 2. The SDK streams the piece to the primary provider. Secondary providers
    pull it from the primary. These pulls can overlap the primary commit.
 3. [Shared upload targets](../storage/upload_targets.go) coordinate creation
-   and recovery for unbound contexts. Direct uploads resolve the primary
-   after storage and each secondary before signing its pull. Waiting for a
-   shared target does not use a commit slot. The
+   and recovery for unbound contexts. After storage, direct uploads resolve
+   the primary and secondary targets independently. Each secondary resolves
+   its target before signing its pull. Retries after verified termination
+   share the upload's concurrency limits. Waiting for a shared target does
+   not use a commit slot. The
    [batcher](../storage/upload_batcher.go) groups compatible pieces and
    resolves their shared target at submission.
 4. [The upload pipeline](../storage/service_upload.go) returns confirmed

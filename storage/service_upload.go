@@ -14,14 +14,15 @@ import (
 	"github.com/strahe/synapse-go/types"
 )
 
-// Each slot has one pull producer. Admission freezes its target and authorization;
-// a commit worker writes the outcome. Aggregation runs after both have joined.
+// A direct copy belongs to one worker at a time, including during a retry.
 type uploadCopy struct {
 	plan           uploadTargetPlan
 	target         StorageContext
 	role           CopyRole
 	extraData      []byte
 	ready          bool
+	retried        bool
+	attemptsUsed   int
 	failedAttempts []FailedAttempt
 	result         *CommitResult
 	submission     *CommitSubmission
@@ -40,8 +41,7 @@ type uploadPipeline struct {
 	reservation      *uploadReservation
 	usedProviders    map[string]types.BigInt
 	replacementGate  chan struct{}
-	commitJobs       chan int
-	commitWG         sync.WaitGroup
+	workers          sync.WaitGroup
 }
 
 func (s *Service) uploadWithContexts(ctx context.Context, op string, r io.Reader, contexts []StorageContext, opts *UploadOptions, requestedCopies int, allowReplacement bool, reservation *uploadReservation) (*UploadResult, error) {
@@ -94,35 +94,79 @@ func (s *Service) uploadWithContexts(ctx context.Context, op string, r io.Reader
 		replacementGate:  make(chan struct{}, 1),
 	}
 	for i, target := range contexts {
-		p.copies[i] = uploadCopy{target: target, role: CopyRoleSecondary}
+		p.copies[i] = uploadCopy{target: target, role: CopyRoleSecondary, attemptsUsed: 1}
 		id := target.ProviderID()
 		p.usedProviders[idconv.Key(id)] = copyBigInt(id)
 	}
 	p.copies[0].role = CopyRolePrimary
 	if s.uploadBatcher == nil {
-		p.commitJobs = make(chan int, len(contexts))
-		for range min(s.commitConcurrency, len(contexts)) {
-			p.commitWG.Go(func() {
-				for index := range p.commitJobs {
-					p.commitCopy(index)
-				}
-			})
+		p.runDirect()
+	} else {
+		p.admitCopy(0, nil, transfer)
+		p.pullSecondaries()
+		// Flush needs the reservation back before it can submit these copies.
+		reservation.release()
+	}
+	p.workers.Wait()
+	return p.result(requestedCopies)
+}
+
+// A copy is either in one queue or owned by a worker. Both queues have room
+// for all their copies, so a commit worker never waits for a pull worker.
+func (p *uploadPipeline) runDirect() {
+	pullJobs := make(chan int, len(p.copies)-1)
+	commitJobs := make(chan int, len(p.copies))
+	var pending sync.WaitGroup
+	pending.Add(len(p.copies))
+
+	prepare := func(i int) {
+		if i == 0 {
+			p.admitCopy(0, nil, nil)
+		} else {
+			p.pullSecondary(i)
+		}
+		if slot := &p.copies[i]; slot.ready && slot.err == nil {
+			commitJobs <- i
+		} else {
+			pending.Done()
 		}
 	}
-	p.admitCopy(0, nil, transfer)
-	p.pullSecondaries()
-	// Flush waits for producers to release their reservation. Confirmation
-	// waiters must not hold that reservation while waiting for Flush to submit.
-	reservation.release()
-	if p.commitJobs != nil {
-		close(p.commitJobs)
+	schedule := func(i int) {
+		if i == 0 {
+			p.workers.Go(func() { prepare(0) })
+		} else {
+			pullJobs <- i
+		}
 	}
-	p.commitWG.Wait()
-	if p.commitJobs != nil {
-		p.commitJobs = nil
-		p.retryTerminatedCopies()
+	startCopyWorkers(&p.workers, pullJobs, p.service.pullConcurrency, prepare)
+	startCopyWorkers(&p.workers, commitJobs, p.service.commitConcurrency, func(i int) {
+		p.commitCopy(i)
+		slot := &p.copies[i]
+		if slot.err != nil && !slot.retried && p.schedulingError() == nil &&
+			p.service.uploadTargets().retireUnsent(slot.plan, slot.submission, slot.err) {
+			slot.failedAttempts = append(slot.failedAttempts, p.failedCommit(slot, slot.err))
+			slot.ready, slot.retried, slot.err = false, true, nil
+			schedule(i)
+			return
+		}
+		pending.Done()
+	})
+	for i := range p.copies {
+		schedule(i)
 	}
-	return p.result(requestedCopies)
+	pending.Wait()
+	close(commitJobs)
+	close(pullJobs)
+}
+
+func startCopyWorkers(wg *sync.WaitGroup, jobs <-chan int, limit int, run func(int)) {
+	for range min(limit, cap(jobs)) {
+		wg.Go(func() {
+			for i := range jobs {
+				run(i)
+			}
+		})
+	}
 }
 
 // Closing the service stops new work. Direct submissions and their callbacks
@@ -144,25 +188,18 @@ func (p *uploadPipeline) pullSecondaries() {
 	}
 	close(jobs)
 	var workers sync.WaitGroup
-	for range min(p.service.pullConcurrency, len(p.copies)-1) {
-		workers.Go(func() {
-			for index := range jobs {
-				p.pullSecondary(index)
-			}
-		})
-	}
+	startCopyWorkers(&workers, jobs, p.service.pullConcurrency, p.pullSecondary)
 	workers.Wait()
 }
 
 func (p *uploadPipeline) pullSecondary(index int) {
 	slot := &p.copies[index]
-	attemptsUsed := 1
-	for p.schedulingError() == nil {
-		if p.pullAttempt(index, attemptsUsed > 1) || !p.allowReplacement {
+	for replacement := false; p.schedulingError() == nil; replacement = true {
+		if p.pullAttempt(index, replacement) || !p.allowReplacement {
 			return
 		}
 		found := false
-		for attemptsUsed < p.service.maxSecondaryAttempts && p.schedulingError() == nil {
+		for slot.attemptsUsed < p.service.maxSecondaryAttempts && p.schedulingError() == nil {
 			selection, err := p.selectReplacement()
 			if err != nil {
 				if check, ok := errors.AsType[*targetCheckError](err); ok {
@@ -170,7 +207,7 @@ func (p *uploadPipeline) pullSecondary(index int) {
 				}
 				return
 			}
-			attemptsUsed++
+			slot.attemptsUsed++
 			if selection.err == nil {
 				targets := []StorageContext{selection.target}
 				selection.err = p.service.validateUploadContextsWritable(p.ctx, targets)
@@ -190,6 +227,7 @@ func (p *uploadPipeline) pullSecondary(index int) {
 				continue
 			}
 			slot.target = selection.target
+			slot.retried = false
 			found = true
 			break
 		}
@@ -360,11 +398,6 @@ func (p *uploadPipeline) admitCopy(index int, extraData []byte, transfer *upload
 			return
 		}
 		slot.extraData = append([]byte(nil), extraData...)
-		if p.commitJobs == nil {
-			p.commitCopy(index)
-		} else {
-			p.commitJobs <- index
-		}
 		return
 	}
 	task, err := p.service.uploadBatcher.enqueue(p.ctx, p.reservation.seq, slot.target, p.pieces[0], transfer)
@@ -372,7 +405,7 @@ func (p *uploadPipeline) admitCopy(index int, extraData []byte, transfer *upload
 		slot.err = uploadBatchContextError(p.ctx, err)
 		return
 	}
-	p.commitWG.Go(func() {
+	p.workers.Go(func() {
 		var onSubmitted func(string)
 		if p.opts != nil && p.opts.OnPiecesAdded != nil {
 			onSubmitted = func(txHash string) { p.onPiecesAdded(slot, txHash) }
@@ -397,24 +430,10 @@ func (p *uploadPipeline) commitCopy(index int) {
 	}
 }
 
-// A shared set can terminate between transfer and the final write check.
-// Retry only unsent copies, once, after the workers drain so target resolution
-// never occupies a commit slot. A secondary needs a fresh pull authorization.
-func (p *uploadPipeline) retryTerminatedCopies() {
-	for i := range p.copies {
-		if p.schedulingError() != nil {
-			return
-		}
-		slot := &p.copies[i]
-		if !slot.ready || !p.service.uploadTargets().retireUnsent(slot.plan, slot.submission, slot.err) {
-			continue
-		}
-		slot.ready, slot.err = false, nil
-		if i == 0 {
-			p.admitCopy(i, nil, nil)
-		} else {
-			p.pullAttempt(i, false)
-		}
+func (p *uploadPipeline) failedCommit(slot *uploadCopy, err error) FailedAttempt {
+	return FailedAttempt{
+		ProviderID: slot.target.ProviderID(), Role: slot.role, Stage: CopyStageCommit,
+		Err: err, Explicit: !p.allowReplacement, Submission: slot.submission,
 	}
 }
 
@@ -446,10 +465,7 @@ func (p *uploadPipeline) result(requestedCopies int) (*UploadResult, error) {
 			if slot.role == CopyRolePrimary {
 				primaryCommitErr = err
 			}
-			failedAttempts = append(failedAttempts, FailedAttempt{
-				ProviderID: slot.target.ProviderID(), Role: slot.role, Stage: CopyStageCommit,
-				Err: err, Explicit: !p.allowReplacement, Submission: slot.submission,
-			})
+			failedAttempts = append(failedAttempts, p.failedCommit(&slot, err))
 			continue
 		}
 		if p.opts != nil && p.opts.OnPiecesConfirmed != nil && p.ctx.Err() == nil {

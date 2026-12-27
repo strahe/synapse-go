@@ -203,21 +203,62 @@ func TestSerialUploadDoesNotPollAfterPreflight(t *testing.T) {
 }
 
 func TestVisibilityTimeoutStopsReplacement(t *testing.T) {
-	for _, err := range []error{warmstorage.ErrNotFound, errors.Join(warmstorage.ErrNotFound, fwssrecovery.ErrMappingChanged)} {
-		t.Run(err.Error(), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				sp := newDirectUploadSP(t, 12)
-				sp.reader.findInfo = nil
-				sp.reader.findErr = err
-				ref := testCommitDataSetRef(12, 112)
-				snapshot := uploadTargetSnapshot{ref: &ref, lookupID: &ref.clientDataSetID}
-				targets := newUploadTargets(t.Context(), time.Second, 3*time.Second)
-				_, _, err := targets.waitSharedDataSetVisible(t.Context(), sp.target, snapshot)
-				if !errors.Is(err, ErrDataSetUnavailable) || !isTargetCheckError(err) || sp.reader.findCalls < 2 {
-					t.Fatalf("expected a target check timeout after polling, reads=%d err=%v", sp.reader.findCalls, err)
-				}
-			})
-		})
+	for _, mode := range []string{"direct", "batched"} {
+		for _, selection := range []string{"automatic", "explicit"} {
+			for _, lookupErr := range []error{warmstorage.ErrNotFound, errors.Join(warmstorage.ErrNotFound, fwssrecovery.ErrMappingChanged)} {
+				t.Run(mode+"/"+selection+"/"+lookupErr.Error(), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						checkVisibilityTimeout(t, mode == "batched", selection == "automatic", lookupErr)
+					})
+				})
+			}
+		}
+	}
+}
+
+func checkVisibilityTimeout(t *testing.T, batched, automatic bool, lookupErr error) {
+	t.Helper()
+	primary, secondary, spare := newDirectUploadSP(t, 58), newDirectUploadSP(t, 12), newDirectUploadSP(t, 24)
+	targets := []StorageContext{primary.target, secondary.target}
+	resolver := &fakeResolver{contexts: targets, replacements: []StorageContext{spare.target}}
+	opts := Options{Resolver: resolver}
+	if batched {
+		opts.UploadBatcher = chainCheckUploadBatcher(t)
+	}
+	svc := mustNewService(t, opts)
+	secondary.reader.findInfo, secondary.reader.findErr = nil, lookupErr
+	release := make(chan struct{}, 1)
+	defer close(release)
+	secondary.confirmCreate = release
+	creator := startDirectUpload(t.Context(), svc, 'a', secondary.target)
+	synctest.Wait()
+	done := make(chan sharedServiceUploadOutcome, 1)
+	go func() {
+		input := bytes.NewReader(bytes.Repeat([]byte{'b'}, 127))
+		var out sharedServiceUploadOutcome
+		if automatic {
+			out.result, out.err = svc.Upload(t.Context(), input, &UploadOptions{Copies: 2})
+		} else {
+			out.result, out.err = svc.UploadToContexts(t.Context(), input, targets, nil)
+		}
+		done <- out
+	}()
+	synctest.Wait()
+	if len(done) != 0 || len(primary.writes) != 1 || len(secondary.writes) != 1 || secondary.reader.findCalls != 0 {
+		t.Fatal("expected the secondary to wait behind the first creation")
+	}
+	release <- struct{}{}
+	if out := awaitPipeline(t, creator); out.err != nil {
+		t.Fatal(out.err)
+	}
+	out := <-done
+	if out.err != nil || !out.result.PartialSuccess() || len(out.result.FailedAttempts) != 1 || !out.result.Copies[0].ProviderID.Equal(testID(58)) {
+		t.Fatalf("expected only the primary to succeed, got %+v, %v", out.result, out.err)
+	}
+	failure := out.result.FailedAttempts[0]
+	if failure.Stage != CopyStagePresign || !failure.ProviderID.Equal(testID(12)) || !errors.Is(failure.Err, ErrDataSetUnavailable) ||
+		secondary.reader.findCalls < 2 || len(secondary.pulls) != 0 || resolver.replacementCalls != 0 || len(spare.pulls)+len(spare.writes) != 0 {
+		t.Fatalf("expected timeout without replacement, got %+v, reads=%d replacements=%d", failure, secondary.reader.findCalls, resolver.replacementCalls)
 	}
 }
 

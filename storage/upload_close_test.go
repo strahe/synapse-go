@@ -4,12 +4,17 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/strahe/synapse-go/internal/lifecycle"
+	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/types"
 	"github.com/strahe/synapse-go/warmstorage"
 )
@@ -44,10 +49,10 @@ func TestDirectPrepareCloseInterruptsLookup(t *testing.T) {
 	})
 }
 
-func TestDirectUploadCloseStopsSecondaryAfterPrimaryWait(t *testing.T) {
+func TestDirectUploadCloseKeepsSecondaryDuringPrimaryWait(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		owner := lifecycle.New()
-		svc := mustNewService(t, Options{Lifecycle: owner})
+		svc := mustNewService(t, Options{Lifecycle: owner, CommitConcurrency: 1})
 		primary, secondary := newDirectUploadSP(t, 58), newDirectUploadSP(t, 12)
 		bound, err := secondary.target.ForDataSet(testCommitDataSetRef(12, 112))
 		if err != nil {
@@ -60,16 +65,14 @@ func TestDirectUploadCloseStopsSecondaryAfterPrimaryWait(t *testing.T) {
 		synctest.Wait()
 		waiter := startDirectUpload(t.Context(), svc, 'b', primary.target, bound)
 		synctest.Wait()
-		reads := secondary.reader.calls
-		if len(primary.writes) != 1 || reads == 0 || len(waiter) != 0 {
-			t.Fatal("expected the second upload to be waiting for the primary data set")
+		if len(primary.writes) != 1 || len(secondary.writes) != 1 || len(waiter) != 0 {
+			t.Fatal("expected the secondary to finish while the primary waits for creation")
 		}
 		owner.Close()
-		if out := awaitPipeline(t, waiter); out.result != nil || !errors.Is(out.err, ErrClosed) {
-			t.Fatalf("waiting upload = %+v, %v, want ErrClosed", out.result, out.err)
-		}
-		if secondary.reader.calls != reads || len(secondary.pulls) != 0 || len(secondary.writes) != 0 {
-			t.Fatal("started a secondary after close")
+		out := awaitPipeline(t, waiter)
+		if out.err != nil || !out.result.PartialSuccess() || out.result.Copies[0].Role != CopyRoleSecondary ||
+			len(out.result.FailedAttempts) != 1 || !errors.Is(out.result.FailedAttempts[0].Err, ErrClosed) {
+			t.Fatalf("waiting upload = %+v, %v, want only the secondary confirmed", out.result, out.err)
 		}
 		release <- struct{}{}
 		if out := awaitPipeline(t, creator); out.err != nil || out.result == nil || !out.result.Complete {
@@ -123,27 +126,121 @@ func TestDirectUploadCloseStopsReplacementAfterSecondaryWait(t *testing.T) {
 }
 
 func TestDirectUploadCloseSkipsQueuedCommit(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		owner := lifecycle.New()
-		svc := mustNewService(t, Options{Lifecycle: owner, CommitConcurrency: 1})
-		primary, secondary := newDirectUploadSP(t, 58), newDirectUploadSP(t, 12)
-		release := make(chan struct{}, 1)
-		defer close(release)
-		primary.confirmCreate = release
-		done := startDirectUpload(t.Context(), svc, 'a', primary.target, secondary.target)
-		synctest.Wait()
-		if len(primary.writes) != 1 || len(secondary.pulls) != 1 || len(secondary.writes) != 0 {
-			t.Fatal("expected the secondary commit to be queued behind the primary")
-		}
-		owner.Close()
-		release <- struct{}{}
-		out := awaitPipeline(t, done)
-		if out.err != nil || !out.result.PartialSuccess() || len(secondary.writes) != 0 || len(out.result.FailedAttempts) != 1 {
-			t.Fatalf("result = %+v, error = %v, secondary writes = %d", out.result, out.err, len(secondary.writes))
-		}
-		failure := out.result.FailedAttempts[0]
-		if failure.Stage != CopyStageCommit || failure.Submission != nil || !errors.Is(failure.Err, ErrClosed) {
-			t.Fatalf("expected a secondary commit stopped before submission, got %+v", failure)
-		}
-	})
+	for _, stop := range []string{"close", "cancel"} {
+		t.Run(stop, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				owner := lifecycle.New()
+				svc := mustNewService(t, Options{Lifecycle: owner, CommitConcurrency: 1})
+				primary, secondary := newDirectUploadSP(t, 58), newDirectUploadSP(t, 12)
+				signer := &blockingStorageSigner{StorageSigner: mustTestSigner(t), started: make(chan struct{}), release: make(chan struct{})}
+				primary.target.core.signer = signer
+				pull := secondary.client.waitForPullFn
+				secondary.client.waitForPullFn = func(ctx context.Context, req pdp.PullRequest) (*pdp.PullResult, error) {
+					<-signer.started
+					return pull(ctx, req)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := startDirectUpload(ctx, svc, 'a', primary.target, secondary.target)
+				synctest.Wait()
+				if len(primary.writes) != 0 || len(secondary.pulls) != 1 || len(secondary.writes) != 0 {
+					t.Error("expected the secondary commit to be queued behind the signing primary")
+				}
+				if stop == "cancel" {
+					cancel()
+				} else {
+					owner.Close()
+				}
+				close(signer.release)
+				out := awaitPipeline(t, done)
+				if stop == "cancel" {
+					if !errors.Is(out.err, context.Canceled) || len(primary.writes)+len(secondary.writes) != 0 {
+						t.Fatalf("canceled upload = %+v, %v, want no writes", out.result, out.err)
+					}
+					return
+				}
+				if out.err != nil || !out.result.PartialSuccess() || len(primary.writes) != 1 || len(secondary.writes) != 0 || len(out.result.FailedAttempts) != 1 {
+					t.Fatalf("result = %+v, error = %v, want only the primary confirmed", out.result, out.err)
+				}
+				f := out.result.FailedAttempts[0]
+				if f.Stage != CopyStageCommit || f.Submission != nil || !errors.Is(f.Err, ErrClosed) {
+					t.Fatalf("expected a secondary commit stopped before submission, got %+v", f)
+				}
+			})
+		})
+	}
+}
+
+func TestUploadStopDuringPullQueueWait(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		wantRequests int32
+		stage        CopyStage
+		cause        error
+	}{
+		{"direct close", 2, CopyStageCommit, ErrClosed},
+		{"batch close", 1, CopyStagePull, ErrClosed},
+		{"cancel", 1, CopyStagePull, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				owner := lifecycle.New()
+				opts := Options{Lifecycle: owner}
+				if tc.name == "batch close" {
+					opts.UploadBatcher = mustUploadBatcher(t, serviceTestIdentity(), mustTestSigner(t), WithUploadIdleWait(0))
+				}
+				svc := mustNewService(t, opts)
+				primary, secondary := newDirectUploadSP(t, 58), newDirectUploadSP(t, 12)
+				var requests atomic.Int32
+				var pieceCID string
+				transport := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+					defer func() { _ = r.Body.Close() }()
+					if r.URL.Path != "/pdp/piece/pull" {
+						return nil, fmt.Errorf("unexpected request %s", r.URL.Path)
+					}
+
+					w := httptest.NewRecorder()
+					if requests.Add(1) == 1 {
+						w.Header().Set("Retry-After", "1")
+						w.WriteHeader(http.StatusTooManyRequests)
+					} else {
+						_, _ = fmt.Fprintf(w, `{"status":"complete","pieces":[{"pieceCid":%q,"status":"complete"}]}`, pieceCID)
+					}
+					return w.Result(), nil
+				})
+				client, err := pdp.New(secondary.target.ServiceURL(), pdp.WithHTTPClient(&http.Client{Transport: transport}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				secondary.client.waitForPullFn = func(ctx context.Context, r pdp.PullRequest) (*pdp.PullResult, error) {
+					pieceCID = r.Pieces[0].PieceCID.String()
+					return client.WaitForPullComplete(ctx, r, 0, nil)
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := startDirectUpload(ctx, svc, 'a', primary.target, secondary.target)
+				synctest.Wait()
+				if requests.Load() != 1 || len(primary.writes) != 1 || len(done) != 0 {
+					t.Fatal("expected a pending Pull retry and a completed primary")
+				}
+				switch tc.name {
+				case "cancel":
+					cancel()
+				case "batch close":
+					if err := opts.UploadBatcher.Close(); err != nil {
+						t.Fatal(err)
+					}
+				default:
+					owner.Close()
+				}
+				out := awaitPipeline(t, done)
+				if requests.Load() != tc.wantRequests || out.err != nil || !out.result.PartialSuccess() || len(out.result.FailedAttempts) != 1 {
+					t.Fatalf("requests=%d result=%+v err=%v", requests.Load(), out.result, out.err)
+				}
+				if failure := out.result.FailedAttempts[0]; failure.Stage != tc.stage || !errors.Is(failure.Err, tc.cause) || failure.Submission != nil {
+					t.Fatalf("unexpected secondary failure: %+v", failure)
+				}
+			})
+		})
+	}
 }

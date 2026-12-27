@@ -406,6 +406,23 @@ func (sp *directUploadSP) checkPullCommit(t *testing.T) {
 	t.Errorf("SP %s did not commit the pull's piece, target and authorization together", sp.target.ProviderID())
 }
 
+func (sp *directUploadSP) terminateOnPull() {
+	pull := sp.client.waitForPullFn
+	sp.client.waitForPullFn = func(ctx context.Context, req pdp.PullRequest) (*pdp.PullResult, error) {
+		result, err := pull(ctx, req)
+		switch {
+		case req.DataSetID != nil:
+			sp.reader.info.PDPEndEpoch = 42
+		case req.FailOnQueueFull:
+			return nil, pdp.ErrPullQueueFull
+		default:
+			sp.reader.info.PDPEndEpoch = 0
+			sp.reader.info.DataSetID = testID(212)
+		}
+		return result, err
+	}
+}
+
 func TestDirectUploadReauthorizesAfterSharedSetTerminates(t *testing.T) {
 	svc := mustNewService(t, Options{CommitConcurrency: 1})
 	primary, secondary := newDirectUploadSP(t, 58), newDirectUploadSP(t, 12)
@@ -415,16 +432,7 @@ func TestDirectUploadReauthorizesAfterSharedSetTerminates(t *testing.T) {
 	}
 	oldID := secondary.reader.info.ClientDataSetID
 	oldSet := secondary.reader.info.DataSetID
-	pull := secondary.client.waitForPullFn
-	secondary.client.waitForPullFn = func(ctx context.Context, req pdp.PullRequest) (*pdp.PullResult, error) {
-		if req.DataSetID != nil {
-			secondary.reader.info.PDPEndEpoch = 42
-		} else {
-			secondary.reader.info.PDPEndEpoch = 0
-			secondary.reader.info.DataSetID = testID(212)
-		}
-		return pull(ctx, req)
-	}
+	secondary.terminateOnPull()
 	next := awaitPipeline(t, startDirectUpload(t.Context(), svc, 'b', primary.target, secondary.target))
 	if next.err != nil || next.result == nil || !next.result.Complete || len(secondary.pulls) != 2 || len(secondary.writes) != 2 {
 		t.Fatalf("result=%+v err=%v pulls=%d writes=%d", next.result, next.err, len(secondary.pulls), len(secondary.writes))
@@ -434,5 +442,136 @@ func TestDirectUploadReauthorizesAfterSharedSetTerminates(t *testing.T) {
 	if first.DataSetID == nil || !first.DataSetID.Equal(oldSet) || last.DataSetID != nil || !write.create ||
 		!bytes.Equal(last.ExtraData, write.auth) || oldID.Equal(secondary.reader.info.ClientDataSetID) || !next.result.Copies[1].DataSetID.Equal(testID(212)) {
 		t.Fatal("expected a fresh create authorization after the shared set terminated")
+	}
+}
+
+func TestDirectUploadReauthorizesWhilePrimaryWaits(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		budget    int
+		confirmed uint64
+	}{
+		{"explicit", 0, 12},
+		{"automatic replacement", 3, 24},
+		{"budget exhausted", 2, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				primary, secondary := newDirectUploadSP(t, 58), newDirectUploadSP(t, 12)
+				spare, busy := newDirectUploadSP(t, 24), newDirectUploadSP(t, 7)
+				busy.client.waitForPullFn = func(context.Context, pdp.PullRequest) (*pdp.PullResult, error) {
+					return nil, pdp.ErrPullQueueFull
+				}
+				resolver := &fakeResolver{
+					contexts:     []StorageContext{primary.target, busy.target},
+					replacements: []StorageContext{secondary.target, spare.target},
+				}
+				svc := mustNewService(t, Options{
+					Resolver: resolver, CommitConcurrency: 1, PullConcurrency: 1, MaxSecondaryAttempts: tc.budget,
+				})
+				secondary.upload(t, svc, secondary.target, 'p', true)
+				secondary.terminateOnPull()
+				release := make(chan struct{}, 1)
+				defer close(release)
+				primary.confirmCreate = release
+				creator := startDirectUpload(t.Context(), svc, 'a', primary.target)
+				synctest.Wait()
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				data := bytes.NewReader(bytes.Repeat([]byte{'b'}, 127))
+				var result *UploadResult
+				var err error
+				if tc.budget == 0 {
+					result, err = svc.UploadToContexts(ctx, data, []StorageContext{primary.target, secondary.target}, nil)
+				} else {
+					result, err = svc.Upload(ctx, data, &UploadOptions{Copies: 2})
+				}
+				if len(secondary.pulls) != 2 || secondary.pulls[0].DataSetID == nil || secondary.pulls[1].DataSetID != nil || secondary.pulls[1].FailOnQueueFull != (tc.budget != 0) {
+					t.Fatalf("expected an append Pull and a fresh create Pull, got %d, err=%v", len(secondary.pulls), err)
+				}
+				var failures []FailedAttempt
+				if tc.confirmed == 0 {
+					commit, ok := errors.AsType[*CommitError](err)
+					if !ok || !errors.Is(err, context.DeadlineExceeded) || result != nil || resolver.replacementCalls != 1 || len(spare.writes) != 0 {
+						t.Fatalf("expected exhausted budget, got %+v, %v with %d replacements", result, err, resolver.replacementCalls)
+					}
+					failures = commit.FailedAttempts
+				} else {
+					if err != nil || !result.PartialSuccess() || result.Copies[0].Role != CopyRoleSecondary || !result.Copies[0].ProviderID.Equal(testID(tc.confirmed)) {
+						t.Fatalf("expected only SP %d confirmed, got %+v, %v", tc.confirmed, result, err)
+					}
+					failures = result.FailedAttempts
+				}
+				if tc.budget != 0 {
+					if len(failures) != 4 || !errors.Is(failures[0].Err, pdp.ErrPullQueueFull) || !errors.Is(failures[2].Err, pdp.ErrPullQueueFull) ||
+						!failures[0].ProviderID.Equal(testID(7)) || !failures[2].ProviderID.Equal(testID(12)) {
+						t.Fatalf("missing queue failures: %+v", failures)
+					}
+					failures = []FailedAttempt{failures[1], failures[3]}
+				}
+				if len(failures) != 2 || failures[0].Stage != CopyStageCommit || failures[0].Submission != nil || !failures[0].ProviderID.Equal(testID(12)) ||
+					failures[1].Role != CopyRolePrimary || !errors.Is(failures[1].Err, context.DeadlineExceeded) {
+					t.Fatalf("expected unsent secondary and timed-out primary: %+v", failures)
+				}
+				requireDataSetPDPPaymentTerminated(t, failures[0].Err, testID(112), 42)
+				release <- struct{}{}
+				if out := awaitPipeline(t, creator); out.err != nil {
+					t.Fatal(out.err)
+				}
+			})
+		})
+	}
+}
+
+func TestDirectUploadRetryRespectsPullLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		limit        int
+		waitingFirst bool
+		pulls        int
+	}{
+		{"free worker", 2, false, 2},
+		{"sole worker busy", 1, false, 1},
+		{"waiting first", 1, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				svc := mustNewService(t, Options{CommitConcurrency: 1, PullConcurrency: tc.limit})
+				primary, secondary, waiting := newDirectUploadSP(t, 58), newDirectUploadSP(t, 12), newDirectUploadSP(t, 24)
+				secondary.upload(t, svc, secondary.target, 'p', true)
+				release := make(chan struct{}, 1)
+				defer close(release)
+				waiting.confirmCreate = release
+				creator := startDirectUpload(t.Context(), svc, 'a', waiting.target)
+				synctest.Wait()
+				check := make(chan struct{})
+				secondary.terminateOnPull()
+				secondary.reader.infoFn = func(context.Context, types.BigInt) (*warmstorage.DataSetInfo, error) {
+					if secondary.reader.info.PDPEndEpoch != 0 {
+						<-check
+					}
+					return secondary.reader.info, nil
+				}
+				targets := []StorageContext{primary.target, secondary.target, waiting.target}
+				if tc.waitingFirst {
+					targets[1], targets[2] = targets[2], targets[1]
+				}
+				done := startDirectUpload(t.Context(), svc, 'b', targets...)
+				synctest.Wait()
+				close(check)
+				synctest.Wait()
+				if len(secondary.pulls) != tc.pulls || len(waiting.pulls) != 0 || len(done) != 0 {
+					t.Errorf("pulls=%d want %d before the waiting target is available", len(secondary.pulls), tc.pulls)
+				}
+				release <- struct{}{}
+				if out := awaitPipeline(t, creator); out.err != nil {
+					t.Fatal(out.err)
+				}
+				out := awaitPipeline(t, done)
+				if out.err != nil || !out.result.Complete || len(secondary.pulls) != 2 || len(secondary.writes) != 2 {
+					t.Fatalf("expected successful retry, got %+v, %v", out.result, out.err)
+				}
+			})
+		})
 	}
 }
