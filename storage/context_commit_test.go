@@ -2389,6 +2389,7 @@ func TestSharedCreateDiscardsInvalidatedRecord(t *testing.T) {
 	}{
 		{"nonce disappeared", warmstorage.ErrNotFound, false, context.DeadlineExceeded},
 		{"nonce conflicted", ErrDataSetCorrelationConflict, false, ErrDataSetCorrelationConflict},
+		{"not found with conflict", errors.Join(warmstorage.ErrNotFound, ErrDataSetCorrelationConflict), false, ErrDataSetCorrelationConflict},
 		{"reorg with no reader", warmstorage.ErrClosed, true, pdp.ErrTxRejected},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2420,4 +2421,32 @@ func TestSharedCreateDiscardsInvalidatedRecord(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestDirectUploadRetainsVerifiedIDOnMixedNonceReadError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sp := newDirectUploadSP(t, 58)
+		sp.reader.info.DataSetID = testID(42)
+		sp.client.waitForCreateAndAddFn = func(context.Context, string, time.Duration) (*pdp.AddPiecesStatus, error) {
+			if sp.reader.addedCalls < 2 {
+				return pendingAddStatus(), nil
+			}
+			status := confirmedAddStatus(common.HexToHash("0xbb"), 8)
+			status.DataSetID = testID(43)
+			return status, nil
+		}
+		sp.reader.addedFn = func(ctx context.Context, payer common.Address, nonce types.BigInt, n int) (*warmstorage.AddedPieces, error) {
+			if sp.reader.addedCalls == 1 {
+				return recordedPieces(42, 8)(ctx, payer, nonce, n)
+			}
+			return nil, errors.Join(warmstorage.ErrNotFound, io.ErrUnexpectedEOF)
+		}
+		svc := mustNewService(t, Options{})
+		ctx, cancel := context.WithTimeout(t.Context(), 2*commitPollInterval+time.Second)
+		defer cancel()
+		out := <-startDirectUpload(ctx, svc, 'a', sp.target)
+		if !errors.Is(out.err, ErrDataSetCorrelationConflict) || out.result != nil || sp.reader.addedCalls != 2 {
+			t.Fatalf("result=%+v, err=%v, reads=%d, expected conflict with verified 42", out.result, out.err, sp.reader.addedCalls)
+		}
+	})
 }

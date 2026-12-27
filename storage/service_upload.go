@@ -306,10 +306,12 @@ func (p *uploadPipeline) pullAttempt(index int, replacement bool) bool {
 	}
 	// With replacement allowed, another provider is a better use of a full
 	// queue than waiting for this one.
-	result, err := slot.plan.target.pull(p.ctx, PullRequest{
+	pullCtx, delivery := p.trackPull(slot.plan)
+	result, err := slot.plan.target.pull(pullCtx, PullRequest{
 		Pieces: []cid.Cid{p.storeResult.PieceCID}, From: p.copies[0].target.PieceURL,
 		ExtraData: extraData, OnProgress: onProgress, PullAuthorization: authorize,
 	}, p.allowReplacement)
+	sent := delivery.Finish()
 	if err == nil {
 		switch {
 		case result == nil:
@@ -319,7 +321,7 @@ func (p *uploadPipeline) pullAttempt(index int, replacement bool) bool {
 		}
 	}
 	if err != nil {
-		p.releasePull(&slot.plan, true)
+		p.releasePull(&slot.plan, sent)
 		if p.ctx.Err() == nil && p.opts != nil && p.opts.OnCopyFailed != nil {
 			p.opts.OnCopyFailed(target.ProviderID(), p.storeResult.PieceCID, err)
 		}
@@ -367,7 +369,6 @@ func (p *uploadPipeline) admitCopy(index int, extraData []byte, transfer *upload
 	}
 	task, err := p.service.uploadBatcher.enqueue(p.ctx, p.reservation.seq, slot.target, p.pieces[0], transfer)
 	if err != nil {
-		p.releasePull(&slot.plan, true)
 		slot.err = uploadBatchContextError(p.ctx, err)
 		return
 	}

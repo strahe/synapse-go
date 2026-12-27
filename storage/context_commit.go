@@ -770,10 +770,10 @@ func (c *contextCore) commitRecordRepeats(
 
 func (c *contextCore) commitLookupError(op string, err error) (commitRoundChain, *CommitStatus, error) {
 	switch {
-	case errors.Is(err, warmstorage.ErrNotFound):
-		return commitChainNone, nil, nil
 	case errors.Is(err, ErrDataSetCorrelationConflict):
 		return commitChainConflict, nil, fmt.Errorf("%s: %w", op, err)
+	case onlyLookupErrors(err, warmstorage.ErrNotFound):
+		return commitChainNone, nil, nil
 	default:
 		return c.commitRecordReadFailed(op, err), nil, err
 	}

@@ -808,7 +808,14 @@ func (b *UploadBatcher) runFlight(flight *uploadBatchFlight) {
 			return
 		}
 		result, err := b.commitFlight(flight, pieces, flight.target, nil, &plan)
-		err = b.targets.finishSharedCreate(plan.state, plan.clientDataSetID, flight.target.ProviderID(), result, err)
+		b.mu.Lock()
+		submitted := flight.submitting != nil || flight.submissionPublished
+		b.mu.Unlock()
+		if !submitted && unsentCommit(nil, err) {
+			b.targets.releaseCreate(plan.state, false)
+		} else {
+			err = b.targets.finishSharedCreate(plan.state, plan.clientDataSetID, flight.target.ProviderID(), result, err)
+		}
 		if err != nil {
 			result = nil
 		}

@@ -212,9 +212,8 @@ func TestBatchPullInterruptedDuringRecoveryLookup(t *testing.T) {
 	for _, conflict := range []bool{false, true} {
 		t.Run(fmt.Sprintf("conflict=%t", conflict), func(t *testing.T) {
 			b := chainCheckUploadBatcher(t)
-			svc := mustNewService(t, Options{UploadBatcher: b})
 			sp := newDirectUploadSP(t, 12)
-			pipeline := uploadPipeline{service: svc}
+
 			pieces := []PieceInput{batchTestPiece(t, "a")}
 			first, _, err := b.authorizePull(t.Context(), sp.target, pieces)
 			if err != nil {
@@ -224,11 +223,11 @@ func TestBatchPullInterruptedDuringRecoveryLookup(t *testing.T) {
 			if err != nil || !first.clientDataSetID.Equal(second.clientDataSetID) {
 				t.Fatalf("expected the same client ID: %v", err)
 			}
-			pipeline.releasePull(&first, true)
+			b.targets.recordBatchPull(first)
 			sp.reader.info.ClientDataSetID = first.clientDataSetID
 			sp.reader.findFn = func(context.Context, common.Address, types.BigInt) (*warmstorage.DataSetInfo, error) {
 				if sp.reader.findCalls == 1 {
-					pipeline.releasePull(&second, true)
+					b.targets.recordBatchPull(second)
 					if conflict {
 						firstRead := *sp.reader.info
 						firstRead.DataSetID = testID(111)

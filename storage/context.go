@@ -672,6 +672,7 @@ func (c *DataSetContext) SubmitPull(ctx context.Context, req PullRequest) (*Pull
 // pull waits for req to end. With failWhenQueueFull, a provider whose pull
 // queue is full fails the pull instead, so Upload can try another provider.
 func (c *contextCore) pull(ctx context.Context, op string, ref *DataSetRef, req PullRequest, failWhenQueueFull bool) (*PullResult, error) {
+	ctx, _, delivery := uploadcheck.SplitPull(ctx)
 	pdpReq, err := c.buildPullRequest(op, ref, req)
 	if err != nil {
 		return nil, err
@@ -695,7 +696,7 @@ func (c *contextCore) pull(ctx context.Context, op string, ref *DataSetRef, req 
 		reportPullProgress(req.OnProgress, out)
 	}
 	var res *pdp.PullResult
-	waitCtx = c.uploadCheck.Request(waitCtx)
+	waitCtx = c.uploadCheck.PullRequest(waitCtx, delivery)
 	if pdpReq.AuthorizationRequired {
 		res, err = c.client.WaitForPullCompleteWithAuthorization(waitCtx, pdpReq, 0, onStatus, req.PullAuthorization)
 	} else {

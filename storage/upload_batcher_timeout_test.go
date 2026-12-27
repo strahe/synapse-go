@@ -446,10 +446,10 @@ func TestUploadBatcherTimeoutKeepsSuccessfulCopies(t *testing.T) {
 }
 
 func TestUploadBatchKeepsVerifiedCreateOnReadFailure(t *testing.T) {
-	for _, failure := range []error{warmstorage.ErrClosed, context.DeadlineExceeded} {
+	for _, failure := range []error{warmstorage.ErrClosed, context.DeadlineExceeded, errors.Join(warmstorage.ErrNotFound, io.ErrUnexpectedEOF)} {
 		t.Run(failure.Error(), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				b := chainCheckUploadBatcher(t, WithoutUploadIdleWait(), WithUploadCommitTimeout(2*commitPollInterval))
+				b := chainCheckUploadBatcher(t, WithoutUploadIdleWait(), WithUploadCommitTimeout(commitPollInterval+time.Second))
 				sp := newDirectUploadSP(t, 58)
 				sp.reader.info.DataSetID = testID(42)
 				create := sp.client.createAndAddFn
@@ -471,7 +471,7 @@ func TestUploadBatchKeepsVerifiedCreateOnReadFailure(t *testing.T) {
 					if sp.reader.addedCalls == 1 {
 						return recordedPieces(42, 8, 9)(ctx, payer, nonce, count)
 					}
-					if errors.Is(failure, warmstorage.ErrClosed) {
+					if !errors.Is(failure, context.DeadlineExceeded) {
 						return nil, failure
 					}
 					<-ctx.Done()
@@ -481,7 +481,12 @@ func TestUploadBatchKeepsVerifiedCreateOnReadFailure(t *testing.T) {
 				first := enqueueBatchTestPiece(t, b, sp.target, batchTestPiece(t, "first"))
 				enqueueBatchTestPiece(t, b, sp.target, batchTestPiece(t, "second"))
 				err := b.Flush(t.Context())
-				if !errors.Is(err, failure) || sp.reader.addedCalls != 2 {
+				var timeoutErr *UploadCommitTimeoutError
+				cause := err
+				if errors.Is(failure, io.ErrUnexpectedEOF) && errors.As(err, &timeoutErr) {
+					cause = timeoutErr.LastStatusError
+				}
+				if !errors.Is(cause, failure) || sp.reader.addedCalls != 2 {
 					t.Fatalf("expected %v on second verification, error=%v lookups=%d", failure, err, sp.reader.addedCalls)
 				}
 				if errors.Is(failure, context.DeadlineExceeded) {

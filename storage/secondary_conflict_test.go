@@ -38,6 +38,7 @@ func TestUploadSecondaryRecoveryAfterLostCreateResponse(t *testing.T) {
 		} {
 			t.Run(fmt.Sprintf("%s/batched=%t", tc.name, batched), func(t *testing.T) {
 				primary, secondary, spare := newDirectUploadSP(t, 58), newDirectUploadSP(t, 12), newDirectUploadSP(t, 24)
+				spare.reader.findInfo, spare.reader.findErr = nil, warmstorage.ErrNotFound
 				resolver := &fakeResolver{
 					contexts:     []StorageContext{primary.target, secondary.target},
 					replacements: []StorageContext{spare.target},

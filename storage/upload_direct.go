@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	"github.com/strahe/synapse-go/internal/uploadcheck"
 )
 
 // New targets can turn into offline bindings between preflight and submission.
@@ -21,28 +23,36 @@ func checkUploadReader(target StorageContext) error {
 	return nil
 }
 
-// No commit worker will own this copy. Once the provider may have received
-// the authorization, a later upload must recover by the same client ID.
-func (p *uploadPipeline) releasePull(plan *uploadTargetPlan, sent bool) {
+// Batched pulls borrow the ID without owning the creation slot. Other
+// callers may price or use it as soon as the provider receives the grant.
+func (p *uploadPipeline) trackPull(plan uploadTargetPlan) (context.Context, *uploadcheck.Pull) {
 	if plan.createID() == nil {
-		return
+		return p.ctx, nil
 	}
-	b := p.service.uploadTargets()
-	if p.service.uploadBatcher == nil {
-		b.releaseDirectCreate(plan.state, sent)
-		return
+	var onSend func()
+	if p.service.uploadBatcher != nil {
+		onSend = func() { p.service.uploadTargets().recordBatchPull(plan) }
 	}
+	return uploadcheck.TrackPull(p.ctx, onSend)
+}
+
+func (b *uploadTargets) recordBatchPull(plan uploadTargetPlan) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	// A batched pull only borrows the ID. A concurrent batch owns
-	// any active creation and must publish its own result.
-	if sent && (plan.state.phase == sharedUploadTargetIdle || plan.state.phase == sharedUploadTargetLookingUp) && plan.state.ref == nil && plan.state.clientDataSetID.Equal(plan.clientDataSetID) {
-		plan.state.needsLookup = true
-		plan.state.notifyLocked()
+	state := plan.state
+	if b.byKey[plan.key] == state {
+		state.needsLookup = true
+		state.notifyLocked()
 	}
 }
 
-func (b *uploadTargets) releaseDirectCreate(state *sharedUploadTarget, pullSent bool) {
+func (p *uploadPipeline) releasePull(plan *uploadTargetPlan, sent bool) {
+	if p.service.uploadBatcher == nil && plan.createID() != nil {
+		p.service.uploadTargets().releaseCreate(plan.state, sent)
+	}
+}
+
+func (b *uploadTargets) releaseCreate(state *sharedUploadTarget, pullSent bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	state.phase = sharedUploadTargetIdle
@@ -58,7 +68,7 @@ func (b *uploadTargets) commitDirect(ctx context.Context, plan uploadTargetPlan,
 		request.onSubmitting = func(CommitSubmission) { submitting = true }
 		defer func() {
 			if !submitting && unsentCommit(submission, err) {
-				b.releaseDirectCreate(plan.state, len(req.ExtraData) > 0)
+				b.releaseCreate(plan.state, len(req.ExtraData) > 0)
 				return
 			}
 			err = b.finishSharedCreate(plan.state, *id, plan.target.ProviderID(), result, err)

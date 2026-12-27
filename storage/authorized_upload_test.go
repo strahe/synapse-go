@@ -13,10 +13,12 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ipfs/go-cid"
 
+	"github.com/strahe/synapse-go/costs"
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/types"
 )
@@ -253,6 +255,67 @@ func TestRestrictedUploadDeclinedKeepsPrimary(t *testing.T) {
 	if failure.Stage != CopyStagePull || !failure.ProviderID.Equal(testID(2)) || !errors.Is(failure.Err, ErrAuthorization) ||
 		!errors.Is(failure.Err, denied) || strings.Contains(failure.Err.Error(), denied.Error()) {
 		t.Fatalf("unexpected authorization failure: %+v", failure)
+	}
+}
+
+func TestRestrictedPullRecoveryAfterRefusal(t *testing.T) {
+	for _, batched := range []bool{false, true} {
+		for _, declineAt := range []int{1, 2} {
+			t.Run(fmt.Sprintf("batched=%t/declineAt=%d", batched, declineAt), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var posts, grants int
+					client := transferClient(t, func(w http.ResponseWriter, r *http.Request) {
+						if r.URL.Path == "/version" {
+							_, _ = io.WriteString(w, "1.29.5")
+							return
+						}
+						if r.URL.Path != "/pdp/piece/pull" || r.Method != http.MethodPost || posts != 0 {
+							t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+							w.WriteHeader(http.StatusBadRequest)
+							return
+						}
+						posts++
+						w.WriteHeader(http.StatusTooManyRequests)
+					})
+					targets, piece := pipelineTestTargets(t, 2)
+					primary := targets[1].(*fakeUploadContext)
+					primary.dataSetMetadata = map[string]string{"read": "restricted"}
+					primary.pieceURL = primary.endpoint + "/download/" + piece.PieceCID.String()
+					reader := &fakeFWSSDataSetReader{findErr: io.ErrUnexpectedEOF}
+					secondary := mustWritableProviderContext(t, client, WithReadMode(ReadRestricted), WithFWSSDataSetReader(reader))
+					opts := Options{CostCalculator: &stubCostCalc{out: &costs.MultiContextCosts{Ready: true}}}
+					if batched {
+						opts.UploadBatcher = chainCheckUploadBatcher(t)
+					}
+					svc := mustNewService(t, opts)
+					denied := errors.New("declined")
+					result, err := svc.UploadToContexts(t.Context(), strings.NewReader("data"), []StorageContext{primary, secondary}, &UploadToContextsOptions{
+						PullAuthorization: func(context.Context, AuthorizationRequest) (string, error) {
+							grants++
+							if grants >= declineAt {
+								return "", denied
+							}
+							return "FOC-Grant test", nil
+						},
+					})
+					if err != nil || result == nil || !result.PartialSuccess() || len(result.FailedAttempts) != 1 {
+						t.Fatalf("result=%+v error=%v", result, err)
+					}
+					failure := result.FailedAttempts[0]
+					if failure.Stage != CopyStagePull || !errors.Is(failure.Err, denied) || grants != declineAt || posts != declineAt-1 {
+						t.Fatalf("failure=%+v grants=%d posts=%d", failure, grants, posts)
+					}
+					quote, err := svc.Prepare(t.Context(), &PrepareOptions{Contexts: []StorageContext{secondary}, PieceSizes: []uint64{127}})
+					if posts == 0 {
+						if reader.findCalls != 0 || err != nil || quote == nil {
+							t.Fatalf("unsent pull: lookups=%d quote=%v error=%v", reader.findCalls, quote, err)
+						}
+					} else if reader.findCalls != 1 || !errors.Is(err, reader.findErr) || quote != nil {
+						t.Fatalf("posts=%d lookups=%d quote=%v error=%v", posts, reader.findCalls, quote, err)
+					}
+				})
+			})
+		}
 	}
 }
 

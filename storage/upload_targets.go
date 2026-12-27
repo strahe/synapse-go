@@ -286,6 +286,7 @@ func (b *uploadTargets) planUpload(ctx context.Context, target StorageContext, r
 		return uploadTargetPlan{}, uploadBatchContextError(ctx, err)
 	}
 	if plan.ref == nil {
+		plan.key = key
 		plan.target = target
 	}
 	return plan, nil
@@ -353,7 +354,7 @@ func (b *uploadTargets) resolveSharedDataSet(ctx context.Context, key string, un
 			default:
 				return uploadTargetPlan{key: key, state: state, target: target, ref: &ref}, nil
 			}
-		case idle || (!create && state.phase == sharedUploadTargetCreating):
+		case idle || (!create && state.phase == sharedUploadTargetCreating && !state.needsLookup):
 			if expected != nil {
 				b.mu.Unlock()
 				return uploadTargetPlan{}, expected.conflict(ErrUploadTargetPending)

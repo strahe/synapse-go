@@ -3170,7 +3170,12 @@ func sharedServiceTestTargets(t *testing.T, identity ContextIdentity, uploads in
 		}
 		return &CommitResult{TransactionID: submission.TransactionID, DataSet: primaryRef, PieceIDs: pieceIDs}, nil
 	}
-	return primary, sharedBatchTestTarget(identity, 2)
+	secondary = sharedBatchTestTarget(identity, 2)
+	secondary.findDataSetFn = func(_ context.Context, id types.BigInt) (DataSetRef, bool, error) {
+		ref := secondary.sharedDataSet()
+		return ref, ref.valid() && ref.ClientDataSetID().Equal(id), nil
+	}
+	return primary, secondary
 }
 
 type sharedServiceUploadOutcome struct {
