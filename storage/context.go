@@ -329,11 +329,14 @@ func WithFWSSTerminator(t FWSSTerminator) ContextOption {
 }
 
 // WithFWSSDataSetReader supplies the reader required for uploads and commits
-// to existing data sets. It also enables creation recovery and on-chain
-// confirmation of SDK-signed commits. Use a deadline when waiting for those
-// commits: provider status errors alone do not stop confirmation. The reader
-// must use the context's chain and record keeper. For manually bound targets it
-// must also implement [DataSetSnapshotReader] to resolve read access before writing.
+// to existing data sets and for new [DataSetContext] termination requests.
+// The reader must use the context's chain and record keeper. Termination
+// checks use only [FWSSDataSetReader.GetDataSet]. For manually bound targets,
+// resolving the read policy also requires [DataSetSnapshotReader].
+//
+// The reader also enables creation recovery and on-chain confirmation of
+// SDK-signed commits. Use a deadline when waiting for those commits because
+// provider status errors alone do not stop confirmation.
 func WithFWSSDataSetReader(r FWSSDataSetReader) ContextOption {
 	return func(c *contextCore) { c.dataSetReader = normalizeOptional(r) }
 }

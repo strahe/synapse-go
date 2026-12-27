@@ -228,7 +228,7 @@ func (c *DataSetContext) prepareTermination(ctx context.Context, opts *Terminate
 		if target.terminator == nil {
 			return target, fmt.Errorf("%w: no FWSS terminator configured", ErrUninitialized)
 		}
-		return target, nil
+		return target, c.verifyTerminationTarget(ctx)
 	}
 	if c.core.signer == nil {
 		return target, fmt.Errorf("%w: nil signer", ErrInvalidArgument)
@@ -242,12 +242,39 @@ func (c *DataSetContext) prepareTermination(ctx context.Context, opts *Terminate
 	if target.client == nil {
 		return target, fmt.Errorf("%w: no PDP client configured", ErrUninitialized)
 	}
+	if err := c.verifyTerminationTarget(ctx); err != nil {
+		return target, err
+	}
 	if err := ensureTerminationAccountSettled(ctx, c.core.paymentReader, c.core.epochReader, c.core.paymentToken, c.core.payer); err != nil {
+		return target, err
+	}
+	if err := ctx.Err(); err != nil {
 		return target, err
 	}
 	var err error
 	target.extraData, err = signTerminateServiceExtraData(c.core.signHashFunc(), c.core.chainID, c.core.recordKeeper, target.dataSetID)
 	return target, err
+}
+
+func (c *DataSetContext) verifyTerminationTarget(ctx context.Context) error {
+	if c.core.dataSetReader == nil {
+		return fmt.Errorf("%w: no FWSSDataSetReader configured", ErrUninitialized)
+	}
+	payer := c.core.expectedPayer()
+	if payer == (common.Address{}) {
+		return fmt.Errorf("%w: zero payer", ErrInvalidArgument)
+	}
+	info, err := c.core.dataSetReader.GetDataSet(ctx, c.ref.DataSetID())
+	if err != nil {
+		return fmt.Errorf("GetDataSet: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.ref.validateIdentity(info, payer); err != nil {
+		return fmt.Errorf("validate data set %s: %w", c.ref.dataSetID, err)
+	}
+	return nil
 }
 
 func (s *Service) terminationProviderClient(ctx context.Context, providerID types.BigInt) (pdpProviderClient, error) {

@@ -63,6 +63,14 @@ func (f *fakeFWSSTerminator) WaitForTermination(ctx context.Context, id types.Bi
 	return f.res, event.EndEpoch, nil
 }
 
+func terminationDataSetReader(id types.BigInt, payer common.Address) *fakeFWSSDataSetReader {
+	return &fakeFWSSDataSetReader{info: &warmstorage.DataSetInfo{
+		DataSetID:  id,
+		ProviderID: testProvider().ID,
+		Payer:      payer,
+	}}
+}
+
 func TestContext_TerminateService_SkipProviderNotConfigured(t *testing.T) {
 	var typedNil *fakeFWSSTerminator
 	tests := []struct {
@@ -74,7 +82,10 @@ func TestContext_TerminateService_SkipProviderNotConfigured(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c, err := newDataSetContext(testProvider(), &fakePDPProviderClient{}, nil, testDataSetRef(types.NewBigInt(1), types.BigInt{}),
+			dataSetID := types.NewBigInt(1)
+			c, err := newDataSetContext(testProvider(), &fakePDPProviderClient{}, nil, testDataSetRef(dataSetID, types.BigInt{}),
+				WithPayer(testPayer()),
+				WithFWSSDataSetReader(terminationDataSetReader(dataSetID, testPayer())),
 				WithFWSSTerminator(tt.terminator),
 			)
 			if err != nil {
@@ -93,8 +104,10 @@ func TestContext_TerminateService_SkipProviderPropagatesError(t *testing.T) {
 		res: &types.WriteResult{Hash: common.HexToHash("0xdead")},
 		err: want,
 	}
-	c, err := newDataSetContext(testProvider(), &fakePDPProviderClient{}, mustTestSigner(t), testDataSetRef(types.NewBigInt(1), types.BigInt{}),
+	dataSetID := types.NewBigInt(1)
+	c, err := newDataSetContext(testProvider(), &fakePDPProviderClient{}, mustTestSigner(t), testDataSetRef(dataSetID, types.BigInt{}),
 		WithPayer(testPayer()),
+		WithFWSSDataSetReader(terminationDataSetReader(dataSetID, testPayer())),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
 		WithFWSSTerminator(term),
@@ -164,7 +177,11 @@ func TestTerminateService_DirectSubmissionNotification(t *testing.T) {
 							return svc.TerminateService(ctx, dataSetID, opts)
 						}
 					} else {
-						c, err := newDataSetContext(testProvider(), &fakePDPProviderClient{}, nil, testDataSetRef(dataSetID, types.BigInt{}), WithFWSSTerminator(term))
+						c, err := newDataSetContext(testProvider(), &fakePDPProviderClient{}, nil, testDataSetRef(dataSetID, types.BigInt{}),
+							WithPayer(testPayer()),
+							WithFWSSDataSetReader(terminationDataSetReader(dataSetID, testPayer())),
+							WithFWSSTerminator(term),
+						)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -265,8 +282,10 @@ func TestContext_TerminateService_ProviderRelay(t *testing.T) {
 			}, nil
 		},
 	}
+	reader := terminationDataSetReader(dataSetID, payer)
 	c, err := newDataSetContext(testProvider(), client, s, testDataSetRef(dataSetID, types.BigInt{}),
 		WithPayer(payer),
+		WithFWSSDataSetReader(reader),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
 		WithPaymentStateReader(pay, fakeTerminationEpochReader{block: 10}, common.HexToAddress("0x9999")),
@@ -294,6 +313,9 @@ func TestContext_TerminateService_ProviderRelay(t *testing.T) {
 	if pay.owner != payer {
 		t.Fatalf("payment owner=%s want %s", pay.owner, payer)
 	}
+	if reader.calls != 1 || !reader.gotID.Equal(dataSetID) {
+		t.Fatalf("GetDataSet calls=%d id=%s, want one call for %s", reader.calls, reader.gotID, dataSetID)
+	}
 }
 
 func TestContext_TerminateService_ProviderWaitTimeout(t *testing.T) {
@@ -310,6 +332,7 @@ func TestContext_TerminateService_ProviderWaitTimeout(t *testing.T) {
 	}
 	c, err := newDataSetContext(testProvider(), client, s, testDataSetRef(dataSetID, types.BigInt{}),
 		WithPayer(s.EVMAddress()),
+		WithFWSSDataSetReader(terminationDataSetReader(dataSetID, s.EVMAddress())),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
 		WithPaymentStateReader(&fakeTerminationPaymentReader{account: &payments.AccountState{}}, fakeTerminationEpochReader{block: 10}, common.HexToAddress("0x9999")),
@@ -328,14 +351,16 @@ func TestContext_TerminateService_ProviderWaitTimeout(t *testing.T) {
 
 func TestContext_TerminateService_DebtPrecheckSkipsProvider(t *testing.T) {
 	s := mustTestSigner(t)
+	dataSetID := types.NewBigInt(7)
 	calledProvider := false
 	c, err := newDataSetContext(testProvider(), &fakePDPProviderClient{
 		terminateServiceFn: func(context.Context, pdp.TerminateServiceRequest) (*pdp.TerminateServiceResult, error) {
 			calledProvider = true
 			return nil, nil
 		},
-	}, s, testDataSetRef(types.NewBigInt(7), types.BigInt{}),
+	}, s, testDataSetRef(dataSetID, types.BigInt{}),
 		WithPayer(s.EVMAddress()),
+		WithFWSSDataSetReader(terminationDataSetReader(dataSetID, s.EVMAddress())),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
 		WithPaymentStateReader(&fakeTerminationPaymentReader{
@@ -372,6 +397,7 @@ func TestContext_TerminateService_ResumesPendingRequest(t *testing.T) {
 	}
 	c, err := newDataSetContext(testProvider(), client, s, testDataSetRef(dataSetID, types.BigInt{}),
 		WithPayer(s.EVMAddress()),
+		WithFWSSDataSetReader(terminationDataSetReader(dataSetID, s.EVMAddress())),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
 		WithPaymentStateReader(&fakeTerminationPaymentReader{account: &payments.AccountState{}}, fakeTerminationEpochReader{block: 10}, common.HexToAddress("0x9999")),
@@ -402,6 +428,7 @@ func TestContext_TerminateService_SkipProviderPreservesSubmittedAndConfirmedHash
 	}}
 	c, err := newDataSetContext(testProvider(), &fakePDPProviderClient{}, mustTestSigner(t), testDataSetRef(dataSetID, types.BigInt{}),
 		WithPayer(testPayer()),
+		WithFWSSDataSetReader(terminationDataSetReader(dataSetID, testPayer())),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
 		WithFWSSTerminator(term),
@@ -433,6 +460,7 @@ func TestContext_TerminateService_SkipProviderFallsBackFromZeroReceiptHash(t *te
 	}}
 	c, err := newDataSetContext(testProvider(), &fakePDPProviderClient{}, mustTestSigner(t), testDataSetRef(dataSetID, types.BigInt{}),
 		WithPayer(testPayer()),
+		WithFWSSDataSetReader(terminationDataSetReader(dataSetID, testPayer())),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
 		WithFWSSTerminator(term),
