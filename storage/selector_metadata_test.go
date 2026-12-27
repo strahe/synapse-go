@@ -228,6 +228,7 @@ func TestServiceResolverOpensWithChainMetadata(t *testing.T) {
 		{"public CDN disabled for reading", map[string]string{"withCDN": ""}, false, false},
 		{"restricted with CDN requested", map[string]string{"read": "restricted"}, true, true},
 		{"restricted with CDN marker", map[string]string{"read": "restricted", "withCDN": ""}, false, true},
+		{"non-ASCII restricted", map[string]string{"read": "RESTR\u0130CTED"}, false, true},
 		{"unknown mode", map[string]string{"read": "other"}, false, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

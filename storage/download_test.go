@@ -1245,6 +1245,7 @@ func TestManagerDownload_DataSetID(t *testing.T) {
 		name         string
 		active       bool
 		withCDN      bool
+		read         string
 		noRetriever  bool
 		wrongPayer   bool
 		cdnErr       error
@@ -1270,6 +1271,7 @@ func TestManagerDownload_DataSetID(t *testing.T) {
 		{name: "caller canceled after CDN miss", active: true, withCDN: true, cdnErr: cdnMiss, cancelCtx: true, wantErr: context.Canceled, wantCDNCalls: 1},
 		{name: "oversized CDN response", withCDN: true, oversized: true, wantCDNCalls: 1, wantReadErr: ErrMaxBytesExceeded},
 		{name: "different payer", withCDN: true, wrongPayer: true, wantErr: ErrInvalidArgument},
+		{name: "non-ASCII public", active: true, withCDN: true, read: "PUBL\u0130C", wantErr: ErrInvalidArgument},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1283,6 +1285,9 @@ func TestManagerDownload_DataSetID(t *testing.T) {
 			}
 			if tt.withCDN {
 				fixture.dataSetMetadata[idconv.Key(types.NewBigInt(17))]["withCDN"] = ""
+			}
+			if tt.read != "" {
+				fixture.dataSetMetadata[idconv.Key(types.NewBigInt(17))]["read"] = tt.read
 			}
 			if tt.active {
 				fixture.activeProviders = []spregistry.PDPProvider{testPDPProvider(types.NewBigInt(1), "https://provider.test")}

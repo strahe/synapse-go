@@ -531,6 +531,7 @@ func TestCreateAndAddExternalStorageTermsAndMetadata(t *testing.T) {
 		{"public CDN", true, []string{"read", "withCDN"}, []string{" Public ", ""}, &defaultTerms, nil},
 		{"empty read", false, []string{"read"}, []string{""}, nil, nil},
 		{"invalid read", false, []string{"read"}, []string{"private"}, nil, ErrInvalidArgument},
+		{"public with dotted I", false, []string{"read"}, []string{"PUBL\u0130C"}, nil, ErrInvalidArgument},
 		{"duplicate read", false, []string{"read", "read"}, []string{"", "public"}, &defaultTerms, ErrInvalidArgument},
 		{"restricted on public", false, []string{"read"}, []string{"restricted"}, nil, ErrInvalidArgument},
 		{"restricted with CDN", true, []string{"withCDN", "read"}, []string{"", "restricted"}, &defaultTerms, ErrInvalidArgument},
@@ -587,6 +588,7 @@ func TestRestrictedCreateAndAddRequiresMatchingSignedMode(t *testing.T) {
 		wantErr error
 	}{
 		{"restricted", []string{"read"}, []string{" Restricted "}, nil},
+		{"restricted with dotted I", []string{"read"}, []string{"RESTR\u0130CTED"}, ErrInvalidArgument},
 		{"public", []string{"read"}, []string{"public"}, ErrInvalidArgument},
 		{"missing", nil, nil, ErrInvalidArgument},
 		{"conflicting", []string{"read", "read"}, []string{"public", "restricted"}, ErrInvalidArgument},

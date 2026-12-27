@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math/big"
 	"strings"
+	"unicode"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
@@ -30,14 +31,20 @@ func MustArguments(typeNames ...string) abi.Arguments {
 }
 
 func ParseReadMode(raw string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "public":
+	value := strings.TrimSpace(raw)
+	if value == "" {
 		return "public", nil
-	case "restricted":
-		return "restricted", nil
-	default:
+	}
+	mode := strings.ToLower(value)
+	if mode != "public" && mode != "restricted" {
 		return "", ErrUnknownReadMode
 	}
+	for _, r := range value {
+		if r > unicode.MaxASCII {
+			return "", errors.New("read modes public and restricted must use ASCII letters")
+		}
+	}
+	return mode, nil
 }
 
 type Creation struct {

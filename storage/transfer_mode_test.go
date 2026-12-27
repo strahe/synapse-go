@@ -45,13 +45,12 @@ func rawCreation(t *testing.T, keys, values []string) []byte {
 func TestRawPDPPreservesCustomReadMetadata(t *testing.T) {
 	ctx := t.Context()
 	pc := mustPieceInfo(t).CIDv2
-	create := rawCreation(t, []string{"read"}, []string{"true"})
 	combined, err := encodeCreateAndAddExtraData(rawCreation(t, []string{"read"}, []string{"false"}), []byte{1})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var posts int
-	want := fmt.Sprintf("0x%x", create)
+	var want string
 	client := transferClient(t, func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
@@ -71,8 +70,12 @@ func TestRawPDPPreservesCustomReadMetadata(t *testing.T) {
 		w.Header().Set("Location", "/status/"+common.HexToHash("0xabc").Hex())
 		w.WriteHeader(http.StatusCreated)
 	})
-	if _, err := client.CreateDataSet(ctx, testRecordKeeper(), create); err != nil {
-		t.Errorf("create: %v", err)
+	for _, read := range []string{"true", "re\u017ftricted"} {
+		create := rawCreation(t, []string{"read"}, []string{read})
+		want = fmt.Sprintf("0x%x", create)
+		if _, err := client.CreateDataSet(ctx, testRecordKeeper(), create); err != nil {
+			t.Errorf("create with read=%q: %v", read, err)
+		}
 	}
 	want = fmt.Sprintf("0x%x", combined)
 	if _, err := client.CreateDataSetAndAddPieces(ctx, testRecordKeeper(), []pdp.AddPieceInput{{PieceCID: pc}}, combined); err != nil {
@@ -88,8 +91,34 @@ func TestRawPDPPreservesCustomReadMetadata(t *testing.T) {
 	if _, err := client.WaitForPullComplete(ctx, req, time.Millisecond, nil); err != nil {
 		t.Errorf("wait: %v", err)
 	}
-	if posts != 4 {
-		t.Fatalf("posts=%d, want 4", posts)
+	if posts != 5 {
+		t.Fatalf("posts=%d, want 5", posts)
+	}
+}
+
+func TestRawPDPRejectsDottedIInReadModes(t *testing.T) {
+	client := transferClient(t, func(_ http.ResponseWriter, r *http.Request) {
+		t.Fatalf("unexpected request to %s", r.URL.Path)
+	})
+	ctx := t.Context()
+	pc := mustPieceInfo(t).CIDv2
+	create := rawCreation(t, []string{"read"}, []string{"RESTR\u0130CTED"})
+	if _, err := client.CreateDataSet(ctx, testRecordKeeper(), create); !errors.Is(err, pdp.ErrAuthorization) {
+		t.Fatalf("create: %v", err)
+	}
+	combined, err := encodeCreateAndAddExtraData(rawCreation(t, []string{"read"}, []string{"PUBL\u0130C"}), []byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.CreateDataSetAndAddPieces(ctx, testRecordKeeper(), []pdp.AddPieceInput{{PieceCID: pc}}, combined); !errors.Is(err, pdp.ErrAuthorization) {
+		t.Fatalf("create and add: %v", err)
+	}
+	req := pdp.PullRequest{
+		RecordKeeper: testRecordKeeper(), ExtraData: create,
+		Pieces: []pdp.PullPieceInput{{PieceCID: pc, SourceURL: "https://source.example/piece/" + pc.String()}},
+	}
+	if _, err := client.PullPieces(ctx, req); !errors.Is(err, pdp.ErrAuthorization) {
+		t.Fatalf("pull: %v", err)
 	}
 }
 
