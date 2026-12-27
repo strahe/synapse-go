@@ -1,0 +1,229 @@
+package storage
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"math/big"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ipfs/go-cid"
+
+	"github.com/strahe/synapse-go/costs"
+	"github.com/strahe/synapse-go/internal/fwssrecovery"
+	"github.com/strahe/synapse-go/internal/lifecycle"
+	"github.com/strahe/synapse-go/pdp"
+	"github.com/strahe/synapse-go/types"
+	"github.com/strahe/synapse-go/warmstorage"
+)
+
+func TestUploadRecoveryAfterLostCreateResponse(t *testing.T) {
+	rpcErr := errors.New("RPC failed")
+	for _, mode := range []string{"direct", "batched"} {
+		for _, tc := range []struct {
+			name     string
+			record   func(types.BigInt) *warmstorage.DataSetInfo
+			readErr  error
+			consumed bool
+			wantErr  error
+		}{
+			{name: "empty response", wantErr: ErrDataSetCorrelationConflict},
+			{name: "zero data set ID", wantErr: ErrDataSetCorrelationConflict, record: func(id types.BigInt) *warmstorage.DataSetInfo {
+				return matchingRecoveryDataSetInfo(testProvider(), types.BigInt{}, id)
+			}},
+			{name: "wrong provider", wantErr: ErrDataSetCorrelationConflict, record: func(id types.BigInt) *warmstorage.DataSetInfo {
+				info := matchingRecoveryDataSetInfo(testProvider(), types.NewBigInt(42), id)
+				info.ProviderID = types.NewBigInt(2)
+				return info
+			}},
+			{name: "unverified conflict", readErr: ErrDataSetCorrelationConflict, wantErr: ErrDataSetCorrelationConflict},
+			{name: "reader unavailable", readErr: ErrUninitialized, wantErr: ErrUninitialized},
+			{name: "RPC failure", readErr: rpcErr, wantErr: rpcErr},
+			{name: "changed mapping", readErr: errors.Join(warmstorage.ErrNotFound, fwssrecovery.ErrMappingChanged), wantErr: ErrDataSetCorrelationConflict},
+			{name: "not found", readErr: warmstorage.ErrNotFound},
+			{name: "consumed ID", consumed: true},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				var batcher *UploadBatcher
+				if mode == "batched" {
+					batcher = chainCheckUploadBatcher(t)
+				}
+				calc := &stubCostCalc{out: &costs.MultiContextCosts{Ready: true}}
+				svc := mustNewService(t, Options{CostCalculator: calc, UploadBatcher: batcher})
+				var creates, adds int
+				client := &fakePDPProviderClient{
+					uploadStreamingFn: streamBatchTestPiece,
+					waitForPieceFn:    func(context.Context, cid.Cid, time.Duration) error { return nil },
+					createAndAddFn: func(context.Context, common.Address, []pdp.AddPieceInput, []byte) (*pdp.CreateDataSetResult, error) {
+						creates++
+						return nil, io.ErrUnexpectedEOF
+					},
+					addPiecesFn: func(context.Context, types.BigInt, []pdp.AddPieceInput, []byte) (*pdp.AddPiecesResult, error) {
+						adds++
+						return nil, errors.New("unexpected append")
+					},
+				}
+				reader := &fakeFWSSDataSetReader{}
+				targets := []StorageContext{mustWritableProviderContext(t, client, WithFWSSDataSetReader(reader))}
+				upload := func(value byte) error {
+					_, err := svc.UploadToContexts(t.Context(), bytes.NewReader(bytes.Repeat([]byte{value}, 127)), targets, nil)
+					return err
+				}
+				lostCreate := func(value byte) *CommitRecoveryError {
+					t.Helper()
+					err := upload(value)
+					recovery, ok := errors.AsType[*CommitRecoveryError](err)
+					if !ok || !errors.Is(err, io.ErrUnexpectedEOF) || recovery.ClientDataSetID() == nil || recovery.Nonce() == nil || len(recovery.PieceCIDs()) != 1 {
+						t.Fatalf("expected recovery information after lost response, got %v", err)
+					}
+					return recovery
+				}
+				first := lostCreate(1)
+				id := *first.ClientDataSetID()
+				reader.findErr = tc.readErr
+				if tc.record != nil {
+					reader.findInfo = tc.record(id)
+				}
+				if tc.consumed {
+					reader.findErr = &fwssrecovery.ConsumedClientDataSetIDError{Payer: testPayer(), ID: id, Err: ErrDataSetCorrelationConflict}
+				}
+
+				quote, err := svc.Prepare(t.Context(), &PrepareOptions{Contexts: targets, PieceSizes: []uint64{127}})
+				if !reader.gotClientDataSetID.Equal(id) {
+					t.Fatal("Prepare did not look up the original client ID")
+				}
+				if tc.wantErr == nil {
+					if err != nil || quote == nil || len(calc.gotRefs) != 1 || !calc.gotRefs[0].IsNewDataSet {
+						t.Fatalf("expected a new data set quote, got %+v, %v", quote, err)
+					}
+				} else {
+					if !errors.Is(err, tc.wantErr) || quote != nil || len(calc.gotRefs) != 0 {
+						t.Fatalf("Prepare = %+v, %v, want no quote and %v", quote, err, tc.wantErr)
+					}
+					input := new(readCountingReader)
+					if _, err := svc.UploadToContexts(t.Context(), input, targets, nil); input.reads != 0 || !errors.Is(err, tc.wantErr) || creates != 1 || adds != 0 {
+						t.Fatalf("upload error = %v, creates = %d, adds = %d, want no write and %v", err, creates, adds, tc.wantErr)
+					}
+					reader.findInfo, reader.findErr = nil, warmstorage.ErrNotFound
+				}
+
+				reader.gotClientDataSetID = types.BigInt{}
+				next := lostCreate(2)
+				if creates != 2 || adds != 0 {
+					t.Fatalf("expected one further create, got %d creates and %d appends", creates, adds)
+				}
+				if !reader.gotClientDataSetID.Equal(id) || next.ClientDataSetID().Equal(id) == tc.consumed {
+					t.Fatalf("original ID = %s, lookup = %s, next = %s, consumed = %t", id, reader.gotClientDataSetID, next.ClientDataSetID(), tc.consumed)
+				}
+				if first.Nonce().Equal(*next.Nonce()) || first.PieceCIDs()[0].Equals(next.PieceCIDs()[0]) {
+					t.Fatal("retry reused the first piece or write nonce")
+				}
+			})
+		}
+	}
+}
+
+func TestUploadRecoveryRespectsVerifiedDataSetID(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		fallback, batch bool
+	}{
+		{name: "provider only"},
+		{name: "single piece recovered from chain", fallback: true},
+		{name: "batch verified on chain", batch: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sp := newDirectUploadSP(t, 58)
+			sp.reader.info.DataSetID = testID(55)
+			var batcher *UploadBatcher
+			if tc.batch {
+				batcher = chainCheckUploadBatcher(t, WithoutUploadIdleWait())
+				sp.reader.addedFn = recordedPieces(55, 1, 2)
+				confirm := sp.client.waitForCreateAndAddFn
+				sp.client.waitForCreateAndAddFn = func(ctx context.Context, url string, interval time.Duration) (*pdp.AddPiecesStatus, error) {
+					status, err := confirm(ctx, url, interval)
+					status.ConfirmedPieceIDs = append(status.ConfirmedPieceIDs, testID(2))
+					return status, err
+				}
+			} else if tc.fallback {
+				sp.reader.addedFn = recordedPieces(55, 1)
+				sp.client.waitForCreateAndAddFn = func(context.Context, string, time.Duration) (*pdp.AddPiecesStatus, error) {
+					return nil, io.ErrUnexpectedEOF
+				}
+			}
+			calc := &stubCostCalc{out: &costs.MultiContextCosts{Ready: true}}
+			svc := mustNewService(t, Options{
+				UploadBatcher: batcher, CostCalculator: calc, PaymentToken: common.HexToAddress("0x5005"),
+				DataSetCostReader: &prepareCostReader{info: sp.reader.info, leaves: big.NewInt(4)},
+			})
+			uploads := []<-chan sharedServiceUploadOutcome{startDirectUpload(t.Context(), svc, 'a', sp.target)}
+			if tc.batch {
+				uploads = append(uploads, startDirectUpload(t.Context(), svc, 'b', sp.target))
+				waitForUploadBatchWindowSlots(t, batcher, 2)
+				if err := svc.Flush(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, upload := range uploads {
+				out := awaitPipeline(t, upload)
+				if out.err != nil || out.result == nil || len(out.result.Copies) != 1 || !out.result.Copies[0].DataSetID.Equal(testID(55)) {
+					t.Fatalf("expected initial data set 55, got %+v, %v", out.result, out.err)
+				}
+			}
+
+			sp.reader.info.DataSetID = testID(56)
+			targets := []StorageContext{sp.target}
+			quote, err := svc.Prepare(t.Context(), &PrepareOptions{Contexts: targets, PieceSizes: []uint64{127}})
+			if tc.fallback || tc.batch {
+				if !errors.Is(err, ErrDataSetCorrelationConflict) || quote != nil || len(calc.gotRefs) != 0 {
+					t.Fatalf("expected conflict without a quote, got %+v, %v", quote, err)
+				}
+				input := new(readCountingReader)
+				_, err = svc.UploadToContexts(t.Context(), input, targets, nil)
+				if !errors.Is(err, ErrDataSetCorrelationConflict) || input.reads != 0 || len(sp.writes) != 1 {
+					t.Fatalf("expected conflict before transfer, got %v, reads=%d writes=%d", err, input.reads, len(sp.writes))
+				}
+				return
+			}
+			if err != nil || quote == nil || len(calc.gotRefs) != 1 || calc.gotRefs[0].IsNewDataSet || !sp.reader.gotID.Equal(testID(56)) {
+				t.Fatalf("expected append pricing for 56, got %+v, %v, read ID %s", quote, err, sp.reader.gotID)
+			}
+			next := awaitPipeline(t, startDirectUpload(t.Context(), svc, 'c', sp.target))
+			if next.err != nil || next.result == nil || len(next.result.Copies) != 1 || !next.result.Copies[0].DataSetID.Equal(testID(56)) ||
+				len(sp.writes) != 2 || sp.writes[1].create {
+				t.Fatalf("expected append to 56, got %+v, %v", next.result, next.err)
+			}
+		})
+	}
+}
+
+func TestUploadCloseInterruptsVisibilityRead(t *testing.T) {
+	owner := lifecycle.New()
+	svc := mustNewService(t, Options{Lifecycle: owner})
+	sp := newDirectUploadSP(t, 58)
+	first := awaitPipeline(t, startDirectUpload(t.Context(), svc, 'a', sp.target))
+	if first.err != nil {
+		t.Fatal(first.err)
+	}
+	started := make(chan struct{})
+	sp.reader.findFn = func(ctx context.Context, _ common.Address, _ types.BigInt) (*warmstorage.DataSetInfo, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	second := startDirectUpload(ctx, svc, 'b', sp.target)
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("visibility check never started")
+	}
+	owner.Close()
+	if out := awaitPipeline(t, second); !errors.Is(out.err, ErrClosed) || len(sp.writes) != 1 {
+		t.Fatalf("error=%v writes=%d, want closed before another write", out.err, len(sp.writes))
+	}
+}

@@ -444,3 +444,63 @@ func TestUploadBatcherTimeoutKeepsSuccessfulCopies(t *testing.T) {
 		}
 	})
 }
+
+func TestUploadBatchKeepsVerifiedCreateOnReadFailure(t *testing.T) {
+	for _, failure := range []error{warmstorage.ErrClosed, context.DeadlineExceeded} {
+		t.Run(failure.Error(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := chainCheckUploadBatcher(t, WithoutUploadIdleWait(), WithUploadCommitTimeout(2*commitPollInterval))
+				sp := newDirectUploadSP(t, 58)
+				sp.reader.info.DataSetID = testID(42)
+				create := sp.client.createAndAddFn
+				sp.client.createAndAddFn = func(ctx context.Context, addr common.Address, pieces []pdp.AddPieceInput, auth []byte) (*pdp.CreateDataSetResult, error) {
+					result, err := create(ctx, addr, pieces, auth)
+					if err == nil {
+						result.TxHash = common.HexToHash(chainCheckTx)
+					}
+					return result, err
+				}
+				sp.client.getCreateAndAddFn = func(context.Context, string) (*pdp.CreateAndAddPiecesStatus, error) {
+					hash := common.HexToHash("0xbb")
+					if sp.reader.addedCalls == 0 {
+						return partialBatchCreate(42, hash), nil
+					}
+					return batchCreateStatus(hash), nil
+				}
+				sp.reader.addedFn = func(ctx context.Context, payer common.Address, nonce types.BigInt, count int) (*warmstorage.AddedPieces, error) {
+					if sp.reader.addedCalls == 1 {
+						return recordedPieces(42, 8, 9)(ctx, payer, nonce, count)
+					}
+					if errors.Is(failure, warmstorage.ErrClosed) {
+						return nil, failure
+					}
+					<-ctx.Done()
+					time.Sleep(2 * commitPollInterval)
+					return nil, ctx.Err()
+				}
+				first := enqueueBatchTestPiece(t, b, sp.target, batchTestPiece(t, "first"))
+				enqueueBatchTestPiece(t, b, sp.target, batchTestPiece(t, "second"))
+				err := b.Flush(t.Context())
+				if !errors.Is(err, failure) || sp.reader.addedCalls != 2 {
+					t.Fatalf("expected %v on second verification, error=%v lookups=%d", failure, err, sp.reader.addedCalls)
+				}
+				if errors.Is(failure, context.DeadlineExceeded) {
+					timeout, ok := errors.AsType[*UploadCommitTimeoutError](err)
+					if !ok || len(timeout.Submission.PieceCIDs) != 2 {
+						t.Fatalf("missing batch timeout handle: %v", err)
+					}
+					timeout.Submission.PieceCIDs[0] = cid.Undef
+					_, _, waitErr := first.wait(t.Context(), nil)
+					other, ok := errors.AsType[*UploadCommitTimeoutError](waitErr)
+					if !ok || !other.Submission.PieceCIDs[0].Defined() {
+						t.Fatalf("batch timeout diagnostics were not isolated: %v", waitErr)
+					}
+				}
+				sp.reader.info.DataSetID = testID(43)
+				if _, err := b.targets.checkSharedUpload(t.Context(), sp.target); !errors.Is(err, ErrDataSetCorrelationConflict) {
+					t.Fatalf("expected to retain verified 42 after read failure, got %v", err)
+				}
+			})
+		})
+	}
+}
