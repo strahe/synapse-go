@@ -387,16 +387,9 @@ func (r *ServiceResolver) SelectProviderContext(ctx context.Context, opts Select
 // Only data sets with known default storage terms can be reused.
 func (r *ServiceResolver) SelectUploadContexts(ctx context.Context, opts SelectUploadContextsOptions) (*UploadContextSelection, error) {
 	const op = "storage.ServiceResolver.SelectUploadContexts"
-	opts = SelectUploadContextsOptions{
-		Copies:                 opts.Copies,
-		ExcludeProviderIDs:     cloneBigIntSlice(opts.ExcludeProviderIDs),
-		DataSetMetadata:        cloneStringMap(opts.DataSetMetadata),
-		ReadMode:               opts.ReadMode,
-		AllowUnendorsedPrimary: opts.AllowUnendorsedPrimary,
-		WithCDN:                copyBoolPtr(opts.WithCDN),
-	}
-	if opts.Copies <= 0 {
-		return nil, fmt.Errorf("%s: %w: Copies must be greater than zero", op, ErrInvalidArgument)
+	opts = opts.clone()
+	if err := opts.normalizeProviders(); err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
 	}
 	selections, err := r.selectWithRetry(ctx, opts, true)
 	if err != nil {
@@ -405,6 +398,9 @@ func (r *ServiceResolver) SelectUploadContexts(ctx context.Context, opts SelectU
 	contexts, err := r.buildStorageContexts(op, selections, opts)
 	if err != nil {
 		return nil, err
+	}
+	if err := opts.checkProviderOrder(contexts); err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
 	}
 	result := &UploadContextSelection{
 		Contexts:        contexts,
@@ -417,11 +413,9 @@ func (r *ServiceResolver) SelectUploadContexts(ctx context.Context, opts SelectU
 	return result, nil
 }
 
-// ResolveUploadContexts selects contexts for an automatic upload.
+// ResolveUploadContexts returns the selected contexts, including partial
+// selections in automatic mode.
 func (r *ServiceResolver) ResolveUploadContexts(ctx context.Context, opts SelectUploadContextsOptions) ([]StorageContext, error) {
-	if opts.Copies <= 0 {
-		return nil, fmt.Errorf("storage.ServiceResolver.ResolveUploadContexts: %w: Copies must be greater than zero", ErrInvalidArgument)
-	}
 	selection, err := r.SelectUploadContexts(ctx, opts)
 	if err != nil && (selection == nil || !errors.Is(err, ErrInsufficientUploadContexts)) {
 		return nil, err

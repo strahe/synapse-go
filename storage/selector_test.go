@@ -1955,6 +1955,25 @@ func TestServiceResolverReturnsConcreteContextKinds(t *testing.T) {
 	})
 }
 
+func TestResolverRejectsInvalidProviderLists(t *testing.T) {
+	r := newTestServiceResolver(t, serviceResolverFixture{})
+	ids := []types.BigInt{testID(58), testID(12), testID(58)}
+	for _, opts := range []SelectUploadContextsOptions{
+		{},
+		{ProviderIDs: ids, Copies: -1},
+		{ProviderIDs: ids, Copies: 3},
+		{ProviderIDs: []types.BigInt{{}}},
+		{ProviderIDs: ids, ExcludeProviderIDs: []types.BigInt{testID(1)}},
+	} {
+		if result, err := r.SelectUploadContexts(t.Context(), opts); result != nil || !errors.Is(err, ErrInvalidArgument) {
+			t.Errorf("SelectUploadContexts(%+v) = %v, %v", opts, result, err)
+		}
+		if result, err := r.ResolveUploadContexts(t.Context(), opts); result != nil || !errors.Is(err, ErrInvalidArgument) {
+			t.Errorf("ResolveUploadContexts(%+v) = %v, %v", opts, result, err)
+		}
+	}
+}
+
 func TestDedupeIDs(t *testing.T) {
 	tests := []struct {
 		name string

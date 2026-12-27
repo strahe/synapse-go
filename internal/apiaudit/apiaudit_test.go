@@ -244,6 +244,7 @@ var (
 	_ = storage.UploadToContextsOptions{}
 	_ = storage.ContextUploadOptions{}
 	_ = storage.SelectUploadContextsOptions{AllowUnendorsedPrimary: true}
+	_ = storage.SelectUploadContextsOptions{ProviderIDs: []types.BigInt{types.NewBigInt(58), types.NewBigInt(12)}}
 	_ = storage.MultiCostOptions{BufferEpochs: &sharedBuffer}
 	_ = storage.PrepareOptions{BufferEpochs: &sharedBuffer, PieceSizes: []uint64{128}}
 	_ = storage.ContextCostRef{
