@@ -137,11 +137,12 @@ func (c *Client) PullPiecesWithAuthorization(ctx context.Context, req PullReques
 }
 
 func (c *Client) pullPieces(ctx context.Context, req PullRequest, authorize AuthorizeFunc) (*PullResult, error) {
-	ctx, check := uploadcheck.Split(ctx)
+	ctx, check, delivery := uploadcheck.SplitPull(ctx)
 	pull, err := c.preparePull(ctx, check, req, authorize)
 	if err != nil {
 		return nil, err
 	}
+	pull.delivery = delivery
 	return c.postPull(ctx, pull)
 }
 
@@ -154,6 +155,7 @@ type pullOperation struct {
 	restricted bool
 	pieces     []PullPieceInput
 	accepted   string
+	delivery   *uploadcheck.Pull
 }
 
 func (r PullRequest) targetReadMode() (ReadMode, error) {
@@ -363,6 +365,7 @@ func (c *Client) postPull(ctx context.Context, pull *pullOperation) (*PullResult
 		return req, nil
 	}, func(req *http.Request) (*http.Response, []byte, error) {
 		accepted := []int{http.StatusOK, http.StatusCreated, http.StatusAccepted}
+		pull.delivery.Sending()
 		resp, body, err := c.doWithClient(client, req, accepted...)
 		if resp != nil && slices.Contains(accepted, resp.StatusCode) {
 			pull.accepted = req.Header.Get("Authorization")
@@ -458,11 +461,12 @@ func (c *Client) waitForPullComplete(
 	onStatus func(*PullResult),
 	authorize AuthorizeFunc,
 ) (*PullResult, error) {
-	ctx, check := uploadcheck.Split(ctx)
+	ctx, check, delivery := uploadcheck.SplitPull(ctx)
 	pull, err := c.preparePull(ctx, check, req, authorize)
 	if err != nil {
 		return nil, err
 	}
+	pull.delivery = delivery
 	if pollInterval <= 0 {
 		pollInterval = 4 * time.Second
 	}

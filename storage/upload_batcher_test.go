@@ -18,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ipfs/go-cid"
 
+	"github.com/strahe/synapse-go/internal/fwssrecovery"
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/piece"
 	"github.com/strahe/synapse-go/signer"
@@ -671,18 +672,18 @@ func TestUploadBatchTargetKeyMergesOnlyExactTargets(t *testing.T) {
 	}
 	left := newTarget("https://provider.example.com/custom", map[string]string{"a": "1", "b": "2"})
 	right := newTarget("https://provider.example.com/custom", map[string]string{"b": "2", "a": "1"})
-	leftKey, _, err := uploadBatchTargetKey(left)
+	leftKey, _, err := uploadTargetKey(left)
 	if err != nil {
 		t.Fatalf("left target key: %v", err)
 	}
-	rightKey, _, err := uploadBatchTargetKey(right)
+	rightKey, _, err := uploadTargetKey(right)
 	if err != nil {
 		t.Fatalf("right target key: %v", err)
 	}
 	if leftKey != rightKey {
 		t.Fatal("equivalent sorted metadata did not share a new-data-set target key")
 	}
-	differentURLKey, _, err := uploadBatchTargetKey(newTarget("https://provider.example.com/custom/", map[string]string{"a": "1", "b": "2"}))
+	differentURLKey, _, err := uploadTargetKey(newTarget("https://provider.example.com/custom/", map[string]string{"a": "1", "b": "2"}))
 	if err != nil {
 		t.Fatalf("different URL target key: %v", err)
 	}
@@ -698,11 +699,11 @@ func TestUploadBatchTargetKeyMergesOnlyExactTargets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewDataSetRef B: %v", err)
 	}
-	existingA, _, err := uploadBatchTargetKey(batchTestTarget(identity, refA))
+	existingA, _, err := uploadTargetKey(batchTestTarget(identity, refA))
 	if err != nil {
 		t.Fatalf("existing target A key: %v", err)
 	}
-	existingB, _, err := uploadBatchTargetKey(batchTestTarget(identity, refB))
+	existingB, _, err := uploadTargetKey(batchTestTarget(identity, refB))
 	if err != nil {
 		t.Fatalf("existing target B key: %v", err)
 	}
@@ -1532,7 +1533,7 @@ func TestUploadBatcherCloseCancelsHighLevelStoreAndFlushReservationWait(t *testi
 			return nil, ctx.Err()
 		},
 	}
-	target := mustWritableProviderContext(t, client, WithUploadBatcher(batcher))
+	target := mustWritableProviderContext(t, client, WithUploadBatcher(batcher), WithFWSSDataSetReader(defaultTermsReader{}))
 	uploadDone := make(chan error, 1)
 	go func() {
 		_, err := target.Upload(context.Background(), bytes.NewReader(bytes.Repeat([]byte("close-store"), 128)), nil)
@@ -1601,7 +1602,7 @@ func TestProviderContextUploadCancellationRetainsAcceptedSlotForFlush(t *testing
 			}, nil
 		},
 	}
-	target := mustWritableProviderContext(t, client, WithUploadBatcher(batcher))
+	target := mustWritableProviderContext(t, client, WithUploadBatcher(batcher), WithFWSSDataSetReader(defaultTermsReader{}))
 	ctx, cancel := context.WithCancel(context.Background())
 	uploadDone := make(chan error, 1)
 	go func() {
@@ -2105,7 +2106,7 @@ func TestProviderContextUploadCancelInOnStoredReturnsCommitError(t *testing.T) {
 			return nil, errors.New("create-and-add must not run after cancel")
 		},
 	}
-	target := mustWritableProviderContext(t, client)
+	target := mustWritableProviderContext(t, client, WithFWSSDataSetReader(defaultTermsReader{}))
 	_, err = target.Upload(ctx, bytes.NewReader(data), &ContextUploadOptions{
 		OnStored: func(types.BigInt, cid.Cid) {
 			stored = true
@@ -2472,7 +2473,7 @@ func TestProviderContextUploadUsesInjectedBatcher(t *testing.T) {
 			}, nil
 		},
 	}
-	target := mustWritableProviderContext(t, client, WithUploadBatcher(batcher))
+	target := mustWritableProviderContext(t, client, WithUploadBatcher(batcher), WithFWSSDataSetReader(defaultTermsReader{}))
 	result, err := target.Upload(context.Background(), bytes.NewReader(data), nil)
 	if err != nil {
 		t.Fatalf("Upload: %v", err)
@@ -2637,10 +2638,10 @@ func TestUploadBatcherRecoversSharedDataSetAfterFailedCreate(t *testing.T) {
 			wantSameID: true,
 		},
 		{
-			name: "correlation conflict",
+			name: "consumed client ID",
 			find: func(DataSetRef) func(context.Context, types.BigInt) (DataSetRef, bool, error) {
-				return func(context.Context, types.BigInt) (DataSetRef, bool, error) {
-					return DataSetRef{}, false, ErrDataSetCorrelationConflict
+				return func(_ context.Context, id types.BigInt) (DataSetRef, bool, error) {
+					return DataSetRef{}, false, &fwssrecovery.ConsumedClientDataSetIDError{Payer: serviceTestIdentity().Payer, ID: id, Err: ErrDataSetCorrelationConflict}
 				}
 			},
 			wantCreate: true,
@@ -3169,7 +3170,12 @@ func sharedServiceTestTargets(t *testing.T, identity ContextIdentity, uploads in
 		}
 		return &CommitResult{TransactionID: submission.TransactionID, DataSet: primaryRef, PieceIDs: pieceIDs}, nil
 	}
-	return primary, sharedBatchTestTarget(identity, 2)
+	secondary = sharedBatchTestTarget(identity, 2)
+	secondary.findDataSetFn = func(_ context.Context, id types.BigInt) (DataSetRef, bool, error) {
+		ref := secondary.sharedDataSet()
+		return ref, ref.valid() && ref.ClientDataSetID().Equal(id), nil
+	}
+	return primary, secondary
 }
 
 type sharedServiceUploadOutcome struct {
@@ -3583,28 +3589,29 @@ func TestSharedUploadChecksResolvedTarget(t *testing.T) {
 				return resolved, nil
 			}}
 			target := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(reader))
-			key, _, err := uploadBatchTargetKey(target)
+			key, _, err := uploadTargetKey(target)
 			if err != nil {
 				t.Fatal(err)
 			}
-			state := &uploadBatchNewTarget{clientDataSetID: ref.ClientDataSetID(), needsLookup: failed, changed: make(chan struct{})}
+			state := &sharedUploadTarget{clientDataSetID: ref.ClientDataSetID(), needsLookup: failed, changed: make(chan struct{})}
 			if !failed {
 				state.ref = &ref
 			}
-			b.newTargets[key] = state
-			if err := b.checkSharedUpload(t.Context(), target); err != nil {
+			b.targets.byKey[key] = state
+			if _, err := b.targets.checkSharedUpload(t.Context(), target); err != nil {
 				t.Fatalf("resolved default target: %v", err)
 			}
 			resolved.StorageTermsID = nil
-			if err := b.checkSharedUpload(t.Context(), target); !errors.Is(err, ErrUnsupportedStorageTerms) {
+			if _, err := b.targets.checkSharedUpload(t.Context(), target); !errors.Is(err, ErrUnsupportedStorageTerms) {
 				t.Fatalf("unknown terms: %v", err)
 			}
+			reader.findInfo = nil
 			reader.findErr = warmstorage.ErrNotFound
 			var wantErr error
 			if !failed {
 				wantErr = ErrUploadTargetPending
 			}
-			if err := b.checkSharedUpload(t.Context(), target); !errors.Is(err, wantErr) {
+			if _, err := b.targets.checkSharedUpload(t.Context(), target); !errors.Is(err, wantErr) {
 				t.Fatalf("no visible target: %v, want %v", err, wantErr)
 			}
 			if state.refVisible || state.needsLookup != failed || (!failed && !state.ref.Equal(ref)) || (failed && state.ref != nil) {
@@ -3637,22 +3644,22 @@ func TestBatchPullValidatesRecoveredTargetBeforeSigning(t *testing.T) {
 			}
 			reader := &fakeFWSSDataSetReader{findInfo: info, info: info}
 			target := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(reader))
-			key, _, err := uploadBatchTargetKey(target)
+			key, _, err := uploadTargetKey(target)
 			if err != nil {
 				t.Fatal(err)
 			}
-			b.newTargets[key] = &uploadBatchNewTarget{clientDataSetID: info.ClientDataSetID, needsLookup: true, changed: make(chan struct{})}
+			b.targets.byKey[key] = &sharedUploadTarget{clientDataSetID: info.ClientDataSetID, needsLookup: true, changed: make(chan struct{})}
 			pull, auth, err := b.authorizePull(t.Context(), target, []PieceInput{batchTestPiece(t, "recover")})
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("authorizePull error=%v want %v", err, tc.wantErr)
 			}
 			if tc.wantErr != nil {
-				if pull != nil || auth != nil || signer.calls.Load() != 0 {
+				if pull.target != nil || auth != nil || signer.calls.Load() != 0 {
 					t.Fatal("signed an unsupported append")
 				}
 				return
 			}
-			ref, bound := pull.DataSetRef()
+			ref, bound := pull.target.DataSetRef()
 			if tc.ended {
 				id, err := decodeCreateAndAddIdentity("test", auth, testPayer(), false, ReadPublic)
 				if err != nil || bound || id.Equal(info.ClientDataSetID) {

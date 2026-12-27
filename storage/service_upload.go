@@ -14,13 +14,15 @@ import (
 	"github.com/strahe/synapse-go/types"
 )
 
-// Each slot has one pull producer. Admission freezes its target and authorization;
-// a commit worker writes the outcome. Aggregation runs after both have joined.
+// A direct copy belongs to one worker at a time, including during a retry.
 type uploadCopy struct {
+	plan           uploadTargetPlan
 	target         StorageContext
 	role           CopyRole
 	extraData      []byte
 	ready          bool
+	retried        bool
+	attemptsUsed   int
 	failedAttempts []FailedAttempt
 	result         *CommitResult
 	submission     *CommitSubmission
@@ -39,11 +41,13 @@ type uploadPipeline struct {
 	reservation      *uploadReservation
 	usedProviders    map[string]types.BigInt
 	replacementGate  chan struct{}
-	commitJobs       chan int
-	commitWG         sync.WaitGroup
+	workers          sync.WaitGroup
 }
 
 func (s *Service) uploadWithContexts(ctx context.Context, op string, r io.Reader, contexts []StorageContext, opts *UploadOptions, requestedCopies int, allowReplacement bool, reservation *uploadReservation) (*UploadResult, error) {
+	if s.uploadTargets().closed() {
+		return nil, fmt.Errorf("%s: %w", op, ErrClosed)
+	}
 	ctx, guard := newUploadCallbackGuard(ctx, op, s.logger)
 	defer guard.rethrow()
 	opts = guard.wrapUploadOptions(opts)
@@ -90,62 +94,112 @@ func (s *Service) uploadWithContexts(ctx context.Context, op string, r io.Reader
 		replacementGate:  make(chan struct{}, 1),
 	}
 	for i, target := range contexts {
-		p.copies[i] = uploadCopy{target: target, role: CopyRoleSecondary}
+		p.copies[i] = uploadCopy{target: target, role: CopyRoleSecondary, attemptsUsed: 1}
 		id := target.ProviderID()
 		p.usedProviders[idconv.Key(id)] = copyBigInt(id)
 	}
 	p.copies[0].role = CopyRolePrimary
 	if s.uploadBatcher == nil {
-		p.commitJobs = make(chan int, len(contexts))
-		for range min(s.commitConcurrency, len(contexts)) {
-			p.commitWG.Go(func() {
-				for index := range p.commitJobs {
-					p.commitCopy(index)
-				}
-			})
-		}
+		p.runDirect()
+	} else {
+		p.admitCopy(0, nil, transfer)
+		p.pullSecondaries()
+		// Flush needs the reservation back before it can submit these copies.
+		reservation.release()
 	}
-	p.admitCopy(0, nil, transfer)
-	p.pullSecondaries()
-	// Flush waits for producers to release their reservation. Confirmation
-	// waiters must not hold that reservation while waiting for Flush to submit.
-	reservation.release()
-	if p.commitJobs != nil {
-		close(p.commitJobs)
-	}
-	p.commitWG.Wait()
+	p.workers.Wait()
 	return p.result(requestedCopies)
 }
 
+// A copy is either in one queue or owned by a worker. Both queues have room
+// for all their copies, so a commit worker never waits for a pull worker.
+func (p *uploadPipeline) runDirect() {
+	pullJobs := make(chan int, len(p.copies)-1)
+	commitJobs := make(chan int, len(p.copies))
+	var pending sync.WaitGroup
+	pending.Add(len(p.copies))
+
+	prepare := func(i int) {
+		if i == 0 {
+			p.admitCopy(0, nil, nil)
+		} else {
+			p.pullSecondary(i)
+		}
+		if slot := &p.copies[i]; slot.ready && slot.err == nil {
+			commitJobs <- i
+		} else {
+			pending.Done()
+		}
+	}
+	schedule := func(i int) {
+		if i == 0 {
+			p.workers.Go(func() { prepare(0) })
+		} else {
+			pullJobs <- i
+		}
+	}
+	startCopyWorkers(&p.workers, pullJobs, p.service.pullConcurrency, prepare)
+	startCopyWorkers(&p.workers, commitJobs, p.service.commitConcurrency, func(i int) {
+		p.commitCopy(i)
+		slot := &p.copies[i]
+		if slot.err != nil && !slot.retried && p.schedulingError() == nil &&
+			p.service.uploadTargets().retireUnsent(slot.plan, slot.submission, slot.err) {
+			slot.failedAttempts = append(slot.failedAttempts, failedCommit(slot.target, slot.role, !p.allowReplacement, slot.submission, slot.err))
+			slot.ready, slot.retried, slot.err = false, true, nil
+			schedule(i)
+			return
+		}
+		pending.Done()
+	})
+	for i := range p.copies {
+		schedule(i)
+	}
+	pending.Wait()
+	close(commitJobs)
+	close(pullJobs)
+}
+
+func startCopyWorkers(wg *sync.WaitGroup, jobs <-chan int, limit int, run func(int)) {
+	for range min(limit, cap(jobs)) {
+		wg.Go(func() {
+			for i := range jobs {
+				run(i)
+			}
+		})
+	}
+}
+
+// Closing the service stops new work. Direct submissions and their callbacks
+// still run on the caller's context.
+func (p *uploadPipeline) schedulingError() error {
+	if p.service.uploadTargets().closed() {
+		return ErrClosed
+	}
+	return p.ctx.Err()
+}
+
 func (p *uploadPipeline) pullSecondaries() {
+	if len(p.copies) == 1 || p.schedulingError() != nil {
+		return
+	}
 	jobs := make(chan int, len(p.copies)-1)
 	for i := 1; i < len(p.copies); i++ {
 		jobs <- i
 	}
 	close(jobs)
 	var workers sync.WaitGroup
-	for range min(p.service.pullConcurrency, len(p.copies)-1) {
-		workers.Go(func() {
-			for index := range jobs {
-				if p.ctx.Err() != nil {
-					return
-				}
-				p.pullSecondary(index)
-			}
-		})
-	}
+	startCopyWorkers(&workers, jobs, p.service.pullConcurrency, p.pullSecondary)
 	workers.Wait()
 }
 
 func (p *uploadPipeline) pullSecondary(index int) {
 	slot := &p.copies[index]
-	attemptsUsed := 1
-	for p.ctx.Err() == nil {
-		if p.pullAttempt(index, attemptsUsed > 1) || !p.allowReplacement || p.ctx.Err() != nil {
+	for replacement := false; p.schedulingError() == nil; replacement = true {
+		if p.pullAttempt(index, replacement) || !p.allowReplacement {
 			return
 		}
 		found := false
-		for attemptsUsed < p.service.maxSecondaryAttempts && p.ctx.Err() == nil {
+		for slot.attemptsUsed < p.service.maxSecondaryAttempts && p.schedulingError() == nil {
 			selection, err := p.selectReplacement()
 			if err != nil {
 				if check, ok := errors.AsType[*targetCheckError](err); ok {
@@ -153,9 +207,13 @@ func (p *uploadPipeline) pullSecondary(index int) {
 				}
 				return
 			}
-			attemptsUsed++
+			slot.attemptsUsed++
 			if selection.err == nil {
-				selection.err = p.service.validateUploadContextsWritable(p.ctx, []StorageContext{selection.target})
+				targets := []StorageContext{selection.target}
+				selection.err = p.service.validateUploadContextsWritable(p.ctx, targets)
+				if selection.err == nil {
+					selection.target = targets[0]
+				}
 			}
 			if selection.err != nil {
 				var providerID types.BigInt
@@ -163,12 +221,13 @@ func (p *uploadPipeline) pullSecondary(index int) {
 					providerID = selection.target.ProviderID()
 				}
 				p.recordPullFailure(slot, providerID, CopyStagePresign, selection.err)
-				if isTargetCheckError(selection.err) {
+				if isTargetCheckError(selection.err) || errors.Is(selection.err, ErrClosed) {
 					return
 				}
 				continue
 			}
 			slot.target = selection.target
+			slot.retried = false
 			found = true
 			break
 		}
@@ -186,11 +245,13 @@ type uploadReplacement struct {
 func (p *uploadPipeline) selectReplacement() (uploadReplacement, error) {
 	select {
 	case p.replacementGate <- struct{}{}:
+	case <-p.service.uploadTargets().lifetime.Done():
+		return uploadReplacement{}, ErrClosed
 	case <-p.ctx.Done():
 		return uploadReplacement{}, uploadBatchContextError(p.ctx, p.ctx.Err())
 	}
 	defer func() { <-p.replacementGate }()
-	if err := p.ctx.Err(); err != nil {
+	if err := p.schedulingError(); err != nil {
 		return uploadReplacement{}, uploadBatchContextError(p.ctx, err)
 	}
 	target, err := resolverForUpload(p.service.resolver).SelectReplacement(p.ctx, selectProviderContextOptionsForReplacement(p.opts, p.usedProviders))
@@ -200,7 +261,7 @@ func (p *uploadPipeline) selectReplacement() (uploadReplacement, error) {
 		}
 		return uploadReplacement{}, err
 	}
-	if err := p.ctx.Err(); err != nil {
+	if err := p.schedulingError(); err != nil {
 		return uploadReplacement{}, uploadBatchContextError(p.ctx, err)
 	}
 	var excluded []types.BigInt
@@ -232,6 +293,7 @@ func (p *uploadPipeline) selectReplacement() (uploadReplacement, error) {
 func (p *uploadPipeline) pullAttempt(index int, replacement bool) bool {
 	slot := &p.copies[index]
 	target := slot.target
+	slot.plan = uploadTargetPlan{}
 	pullTarget := target
 	var transfer *uploadBatchTransfer
 	var extraData []byte
@@ -240,9 +302,9 @@ func (p *uploadPipeline) pullAttempt(index int, replacement bool) bool {
 		transfer, err = p.reservation.beginTransfer(target)
 		if err == nil {
 			if replacement {
-				pullTarget, extraData, err = b.authorizeResolvedPull(p.ctx, target, p.pieces)
+				slot.plan, extraData, err = b.authorizeResolvedPull(p.ctx, target, p.pieces)
 			} else {
-				pullTarget, extraData, err = b.authorizePull(p.ctx, target, p.pieces)
+				slot.plan, extraData, err = b.authorizePull(p.ctx, target, p.pieces)
 			}
 		}
 	} else {
@@ -250,17 +312,25 @@ func (p *uploadPipeline) pullAttempt(index int, replacement bool) bool {
 			pullTarget, err = resolveUploadTarget(p.ctx, target, p.service.payerAddr)
 		}
 		if err == nil {
-			extraData, err = pullTarget.presignForCommit(p.ctx, p.pieces)
+			slot.plan, err = p.service.uploadTargets().planUpload(p.ctx, pullTarget, true)
+		}
+		if err == nil {
+			err = p.schedulingError()
+		}
+		if err == nil {
+			extraData, err = slot.plan.target.presignForCommit(p.ctx, p.pieces, slot.plan.createID())
 		}
 	}
 	defer transfer.end()
 	if err != nil {
+		p.releasePull(&slot.plan, false)
 		p.recordPullFailure(slot, target.ProviderID(), CopyStagePresign, err)
-		return isTargetCheckError(err)
+		return isTargetCheckError(err) || errors.Is(err, ErrClosed)
 	}
-	if err := p.ctx.Err(); err != nil {
+	if err := p.schedulingError(); err != nil {
+		p.releasePull(&slot.plan, false)
 		p.recordPullFailure(slot, target.ProviderID(), CopyStagePull, err)
-		return false
+		return true
 	}
 	var authorize AuthorizeFunc
 	var onProgress func(cid.Cid, PullStatus)
@@ -274,10 +344,12 @@ func (p *uploadPipeline) pullAttempt(index int, replacement bool) bool {
 	}
 	// With replacement allowed, another provider is a better use of a full
 	// queue than waiting for this one.
-	result, err := pullTarget.pull(p.ctx, PullRequest{
+	pullCtx, delivery := p.trackPull(slot.plan)
+	result, err := slot.plan.target.pull(pullCtx, PullRequest{
 		Pieces: []cid.Cid{p.storeResult.PieceCID}, From: p.copies[0].target.PieceURL,
 		ExtraData: extraData, OnProgress: onProgress, PullAuthorization: authorize,
 	}, p.allowReplacement)
+	sent := delivery.Finish()
 	if err == nil {
 		switch {
 		case result == nil:
@@ -287,12 +359,13 @@ func (p *uploadPipeline) pullAttempt(index int, replacement bool) bool {
 		}
 	}
 	if err != nil {
+		p.releasePull(&slot.plan, sent)
 		if p.ctx.Err() == nil && p.opts != nil && p.opts.OnCopyFailed != nil {
 			p.opts.OnCopyFailed(target.ProviderID(), p.storeResult.PieceCID, err)
 		}
 		p.recordPullFailure(slot, target.ProviderID(), CopyStagePull, err)
 		// A local refusal must not turn into a request to another provider.
-		return errors.Is(err, ErrAuthorization)
+		return errors.Is(err, ErrAuthorization) || errors.Is(err, ErrClosed)
 	}
 	if p.ctx.Err() == nil && p.opts != nil && p.opts.OnCopyComplete != nil {
 		p.opts.OnCopyComplete(target.ProviderID(), p.storeResult.PieceCID)
@@ -313,8 +386,18 @@ func (p *uploadPipeline) admitCopy(index int, extraData []byte, transfer *upload
 	slot := &p.copies[index]
 	slot.ready = true
 	if p.service.uploadBatcher == nil {
+		if index == 0 {
+			slot.plan, slot.err = p.service.uploadTargets().planUpload(p.ctx, slot.target, true)
+			if slot.err != nil {
+				slot.err = uploadBatchContextError(p.ctx, slot.err)
+				return
+			}
+		} else if p.service.uploadTargets().closed() {
+			p.releasePull(&slot.plan, true)
+			slot.err = ErrClosed
+			return
+		}
 		slot.extraData = append([]byte(nil), extraData...)
-		p.commitJobs <- index
 		return
 	}
 	task, err := p.service.uploadBatcher.enqueue(p.ctx, p.reservation.seq, slot.target, p.pieces[0], transfer)
@@ -322,7 +405,7 @@ func (p *uploadPipeline) admitCopy(index int, extraData []byte, transfer *upload
 		slot.err = uploadBatchContextError(p.ctx, err)
 		return
 	}
-	p.commitWG.Go(func() {
+	p.workers.Go(func() {
 		var onSubmitted func(string)
 		if p.opts != nil && p.opts.OnPiecesAdded != nil {
 			onSubmitted = func(txHash string) { p.onPiecesAdded(slot, txHash) }
@@ -337,25 +420,20 @@ func (p *uploadPipeline) onPiecesAdded(slot *uploadCopy, txHash string) {
 
 func (p *uploadPipeline) commitCopy(index int) {
 	slot := &p.copies[index]
-	if err := p.ctx.Err(); err != nil {
-		slot.err = uploadBatchContextError(p.ctx, err)
-		return
-	}
 	var onSubmitted func(CommitSubmission)
 	if p.opts != nil && p.opts.OnPiecesAdded != nil {
 		onSubmitted = func(submission CommitSubmission) { p.onPiecesAdded(slot, submission.TransactionID) }
 	}
-	slot.submission, slot.err = slot.target.submitCommit(p.ctx, commitRequest{CommitRequest: CommitRequest{
-		Pieces: p.pieces, ExtraData: slot.extraData, OnSubmitted: onSubmitted,
-	}})
-	if slot.err == nil && slot.submission == nil {
-		slot.err = errors.New("submit commit returned nil submission")
-	}
-	if slot.err == nil {
-		slot.result, slot.err = slot.target.waitForCommit(p.ctx, *slot.submission)
-	}
+	slot.result, slot.submission, slot.err = p.service.uploadTargets().commitDirect(p.ctx, slot.plan, CommitRequest{Pieces: p.pieces, ExtraData: slot.extraData, OnSubmitted: onSubmitted})
 	if slot.err != nil {
 		slot.err = uploadBatchContextError(p.ctx, slot.err)
+	}
+}
+
+func failedCommit(target StorageContext, role CopyRole, explicit bool, submission *CommitSubmission, err error) FailedAttempt {
+	return FailedAttempt{
+		ProviderID: target.ProviderID(), Role: role, Stage: CopyStageCommit,
+		Err: err, Explicit: explicit, Submission: submission,
 	}
 }
 
@@ -387,10 +465,7 @@ func (p *uploadPipeline) result(requestedCopies int) (*UploadResult, error) {
 			if slot.role == CopyRolePrimary {
 				primaryCommitErr = err
 			}
-			failedAttempts = append(failedAttempts, FailedAttempt{
-				ProviderID: slot.target.ProviderID(), Role: slot.role, Stage: CopyStageCommit,
-				Err: err, Explicit: !p.allowReplacement, Submission: slot.submission,
-			})
+			failedAttempts = append(failedAttempts, failedCommit(slot.target, slot.role, !p.allowReplacement, slot.submission, err))
 			continue
 		}
 		if p.opts != nil && p.opts.OnPiecesConfirmed != nil && p.ctx.Err() == nil {

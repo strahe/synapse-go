@@ -448,7 +448,7 @@ func TestConflictingReplacementIsExcludedFromOtherSlots(t *testing.T) {
 	r.newContext = func(p Provider, opts ContextFactoryOptions) (*ProviderContext, error) {
 		client := &fakePDPProviderClient{checkRestrictedFn: func(context.Context) error { return nil }}
 		return newProviderContext(p, client, nil, WithReadMode(opts.ReadMode), WithPayer(testPayer()),
-			WithChainID(serviceTestIdentity().ChainID), WithRecordKeeper(testRecordKeeper()))
+			WithChainID(serviceTestIdentity().ChainID), WithRecordKeeper(testRecordKeeper()), WithFWSSDataSetReader(defaultTermsReader{}))
 	}
 	p := uploadPipeline{
 		ctx: t.Context(), service: mustNewService(t, Options{Resolver: r}), opts: &UploadOptions{ReadMode: ReadRestricted},

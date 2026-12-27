@@ -96,12 +96,13 @@ func activePrepareDataSetInfo(dataSetID sdktypes.BigInt) *warmstorage.DataSetInf
 
 func newTestService() *Service {
 	return &Service{
-		httpClient:   &http.Client{},
-		lifecycle:    lifecycle.New(),
-		payerAddr:    testPayer(),
-		chainID:      sdktypes.ChainID(314159),
-		recordKeeper: testRecordKeeper(),
-		paymentToken: common.HexToAddress("0x5005"),
+		directTargets: newUploadTargets(context.Background(), defaultSharedDataSetPollInterval, defaultSharedDataSetVisibleTimeout),
+		httpClient:    &http.Client{},
+		lifecycle:     lifecycle.New(),
+		payerAddr:     testPayer(),
+		chainID:       sdktypes.ChainID(314159),
+		recordKeeper:  testRecordKeeper(),
+		paymentToken:  common.HexToAddress("0x5005"),
 	}
 }
 
@@ -320,7 +321,7 @@ func TestPrepare_ForwardsPiecesAndLeafCounts(t *testing.T) {
 	opts := &PrepareOptions{
 		PieceSizes: []uint64{128, 190},
 		Contexts: []StorageContext{
-			&fakeUploadContext{id: sdktypes.NewBigInt(1)},
+			&fakeUploadContext{id: sdktypes.NewBigInt(1), endpoint: testProvider().ServiceURL},
 			&fakeUploadContext{id: sdktypes.NewBigInt(2), dataSetID: &dataSetID},
 		},
 	}
@@ -385,8 +386,8 @@ func TestPrepareChecksCopyModesBeforePricing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	public := testProviderContextWithID(t, testID(2), serviceTestIdentity())
-	restricted := &fakeUploadContext{id: testID(2), dataSetMetadata: map[string]string{"read": "restricted"}}
+	public := &fakeUploadContext{id: testID(2), endpoint: testProvider().ServiceURL}
+	restricted := &fakeUploadContext{id: testID(2), endpoint: testProvider().ServiceURL, dataSetMetadata: map[string]string{"read": "restricted"}}
 	for _, tc := range []struct {
 		name    string
 		targets []StorageContext
@@ -449,7 +450,7 @@ func TestPrepareNeedsSnapshotReaderOnlyForUnconfirmedBindings(t *testing.T) {
 
 func TestPrepare_RejectsInvalidOptions(t *testing.T) {
 	readyCosts := &costs.MultiContextCosts{Ready: true}
-	uploadCtx := &fakeUploadContext{id: sdktypes.NewBigInt(1)}
+	uploadCtx := &fakeUploadContext{id: sdktypes.NewBigInt(1), endpoint: testProvider().ServiceURL}
 
 	tests := []struct {
 		name string
@@ -763,7 +764,7 @@ func TestPrepare_RejectsInvalidNotReadyCosts(t *testing.T) {
 			svc.costCalc = &stubCostCalc{out: input}
 			_, err = svc.Prepare(t.Context(), &PrepareOptions{
 				PieceSizes: []uint64{128},
-				Contexts:   []StorageContext{&fakeUploadContext{id: sdktypes.NewBigInt(1)}},
+				Contexts:   []StorageContext{&fakeUploadContext{id: sdktypes.NewBigInt(1), endpoint: testProvider().ServiceURL}},
 			})
 			assertInvalidArgument(t, err)
 		})
@@ -777,7 +778,7 @@ func TestPrepare_RejectsZeroDefaultPayer(t *testing.T) {
 
 	_, err := svc.Prepare(context.Background(), &PrepareOptions{
 		PieceSizes: []uint64{128},
-		Contexts:   []StorageContext{&fakeUploadContext{id: sdktypes.NewBigInt(1)}},
+		Contexts:   []StorageContext{&fakeUploadContext{id: sdktypes.NewBigInt(1), endpoint: testProvider().ServiceURL}},
 	})
 	if !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("Prepare error = %v, want ErrInvalidArgument", err)
@@ -809,7 +810,7 @@ func TestPrepare_ForwardsRunwayAndBufferOptions(t *testing.T) {
 
 			_, err := svc.Prepare(context.Background(), &PrepareOptions{
 				PieceSizes:        []uint64{128},
-				Contexts:          []StorageContext{&fakeUploadContext{id: sdktypes.NewBigInt(1)}},
+				Contexts:          []StorageContext{&fakeUploadContext{id: sdktypes.NewBigInt(1), endpoint: testProvider().ServiceURL}},
 				ExtraRunwayEpochs: 7,
 				BufferEpochs:      tt.bufferEpochs,
 			})
@@ -853,7 +854,7 @@ func TestPrepare_ReturnsErrorWhenCostCalculatorFails(t *testing.T) {
 			_, err := svc.Prepare(context.Background(), &PrepareOptions{
 				PieceSizes: []uint64{128},
 				Contexts: []StorageContext{
-					&fakeUploadContext{id: sdktypes.NewBigInt(1)},
+					&fakeUploadContext{id: sdktypes.NewBigInt(1), endpoint: testProvider().ServiceURL},
 				},
 			})
 			if err == nil {

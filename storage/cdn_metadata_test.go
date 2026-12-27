@@ -53,16 +53,16 @@ func TestCDNContextMatchesQuoteBatchAndSignature(t *testing.T) {
 	if err != nil || !*resolved.WithCDN || !maps.Equal(resolved.DataSetMetadata, want) {
 		t.Fatalf("resolved options = %+v, error = %v", resolved, err)
 	}
-	target := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithDataSetMetadata(input), WithCDN(true))
+	target := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithDataSetMetadata(input), WithCDN(true), WithFWSSDataSetReader(defaultTermsReader{}))
 	if !maps.Equal(target.DataSetMetadata(), want) || input["withCDN"] != "false" {
 		t.Fatalf("context metadata=%v, caller input=%v", target.DataSetMetadata(), input)
 	}
 	other := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithCDN(true), WithDataSetMetadata(map[string]string{"source": "app"}))
-	key, _, err := uploadBatchTargetKey(target)
+	key, _, err := uploadTargetKey(target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if otherKey, _, err := uploadBatchTargetKey(other); err != nil || otherKey != key {
+	if otherKey, _, err := uploadTargetKey(other); err != nil || otherKey != key {
 		t.Fatalf("equivalent CDN targets have different batch keys: %q, %q, error=%v", key, otherKey, err)
 	}
 	if _, err := svc.Prepare(t.Context(), &PrepareOptions{PieceSizes: []uint64{128}, Contexts: []StorageContext{target}}); err != nil || !calc.gotRefs[0].WithCDN {

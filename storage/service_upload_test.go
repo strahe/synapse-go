@@ -48,6 +48,7 @@ func TestUploadToContextsStopsOnIncompletePUT(t *testing.T) {
 				provider := testProvider()
 				provider.ID = testID(id)
 				target, err := NewProviderContext(provider, client, mustTestSigner(t), WithReadMode(mode),
+					WithFWSSDataSetReader(defaultTermsReader{}),
 					WithPayer(testPayer()), WithChainID(serviceTestIdentity().ChainID), WithRecordKeeper(testRecordKeeper()))
 				if err != nil {
 					t.Fatal(err)

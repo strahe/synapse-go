@@ -40,7 +40,7 @@ func TestUploadBatchRecoveryWhileSubmitting(t *testing.T) {
 				return nil, io.ErrUnexpectedEOF
 			},
 		}
-		target := mustWritableProviderContext(t, client, WithUploadBatcher(batcher))
+		target := mustWritableProviderContext(t, client, WithUploadBatcher(batcher), WithFWSSDataSetReader(defaultTermsReader{}))
 		upload := func(ctx context.Context, b byte) <-chan error {
 			done := make(chan error, 1)
 			go func() {

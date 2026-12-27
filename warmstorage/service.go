@@ -15,6 +15,7 @@ import (
 	"github.com/strahe/synapse-go/internal/contracts/fwss"
 	"github.com/strahe/synapse-go/internal/contracts/fwssview"
 	"github.com/strahe/synapse-go/internal/contracts/pdpverifier"
+	"github.com/strahe/synapse-go/internal/fwssrecovery"
 	"github.com/strahe/synapse-go/internal/idconv"
 	"github.com/strahe/synapse-go/internal/ifaceutil"
 	"github.com/strahe/synapse-go/internal/txutil"
@@ -419,7 +420,7 @@ func (s *Service) getDataSetWithMetadata(ctx context.Context, op string, dataSet
 		return nil, nil, err
 	}
 	if !info.DataSetID.Equal(dataSetID) {
-		return nil, nil, fmt.Errorf("%s: %w: unexpected data set ID %s, want %s", op, iabi.ErrInconsistentSnapshot, info.DataSetID.String(), dataSetID.String())
+		return nil, nil, fmt.Errorf("%s: %w %s, want %s", op, iabi.ErrUnexpectedDataSetID, info.DataSetID.String(), dataSetID.String())
 	}
 	entries, err := dataSetMetadataMap(metadata.Keys, metadata.Values)
 	if err != nil {
@@ -611,23 +612,25 @@ func (s *Service) confirmDataSetCorrelation(
 		return nil, fmt.Errorf("%s: confirm client nonce: %w", op, err)
 	}
 	if !consumed || !current.Equal(dataSetID) {
-		return nil, fmt.Errorf("%s: %w", op, ErrNotFound)
+		return nil, fmt.Errorf("%s: %w: %w", op, ErrNotFound, fwssrecovery.ErrMappingChanged)
 	}
 
+	conflict := func(detail string) error {
+		return &fwssrecovery.ConsumedClientDataSetIDError{
+			Payer: payer,
+			ID:    clientDataSetID.Copy(),
+			Err:   fmt.Errorf("%s: %w: %s", op, ErrDataSetCorrelationConflict, detail),
+		}
+	}
 	if view.PdpRailId == nil || view.PdpRailId.Sign() == 0 {
-		return nil, fmt.Errorf(
-			"%s: %w: data set %s is missing",
-			op,
-			ErrDataSetCorrelationConflict,
-			dataSetID.String(),
-		)
+		return nil, conflict(fmt.Sprintf("data set %s is missing", dataSetID.String()))
 	}
 	info, err := toDataSetInfo(*view)
 	if err != nil {
 		return nil, fmt.Errorf("%s: confirm data set %s: %w", op, dataSetID.String(), err)
 	}
 	if mismatch := dataSetCorrelationMismatch(info, payer, clientDataSetID, dataSetID); mismatch != "" {
-		return nil, fmt.Errorf("%s: %w: %s", op, ErrDataSetCorrelationConflict, mismatch)
+		return nil, conflict(mismatch)
 	}
 	return info, nil
 }

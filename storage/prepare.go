@@ -69,16 +69,17 @@ type PrepareResult struct {
 // of PieceSizes across the supplied contexts. A missing or mismatched payer,
 // chain ID or [Options.RecordKeeper] returns [ErrInvalidArgument]. Pricing an
 // existing data set without [Options.DataSetCostReader] or [Options.PaymentToken]
-// returns [ErrUninitialized]. Unconfirmed bindings also require a
-// [DataSetSnapshotReader] on the context. Supplying [PrepareOptions.Costs]
-// skips these checks.
+// returns [ErrUninitialized]. Contexts require the same readers as uploads.
+// Supplying [PrepareOptions.Costs] skips target resolution and these checks.
 //
-// An unbound context uses the service batcher's shared target when available.
+// Prepare prices the same shared data sets as [Service.UploadToContexts],
+// including when batching is disabled.
 // A terminated shared target is priced as a new data set. An explicitly bound
 // terminated target returns [DataSetPDPPaymentTerminatedError].
 // [ErrUploadTargetPending] means the target is not yet stable enough to price.
-// After a failed creation, a successful lookup with no match prices a new
-// data set. This does not establish that retrying the upload is safe.
+// If creation fails without a known data-set reference, a lookup with no
+// match prices a new data set. This does not establish that retrying the
+// upload is safe.
 func (s *Service) Prepare(ctx context.Context, opts *PrepareOptions) (*PrepareResult, error) {
 	if err := s.checkInit(); err != nil {
 		return nil, err
@@ -212,16 +213,27 @@ func (s *Service) prepareCosts(ctx context.Context, opts *PrepareOptions) (*cost
 	if s.costCalc == nil {
 		return nil, fmt.Errorf("%w: no CostCalculator configured", ErrUninitialized)
 	}
-	var snapshots []batchTargetSnapshot
-	if b := s.uploadBatcher; b != nil {
-		var release func()
-		ctx, release = b.bindContext(ctx)
-		defer release()
-		var err error
-		snapshots, err = b.snapshotCostTargets(opts.Contexts)
-		if err != nil {
-			return nil, err
+	for i, target := range opts.Contexts {
+		if err := checkUploadReader(target); err != nil {
+			return nil, fmt.Errorf("contexts[%d]: %w", i, err)
 		}
+	}
+	targets := s.uploadTargets()
+	var release func()
+	if b := s.uploadBatcher; b != nil {
+		for _, target := range opts.Contexts {
+			if err := b.validateTarget(target); err != nil {
+				return nil, err
+			}
+		}
+		ctx, release = b.bindContext(ctx)
+	} else {
+		ctx, release = targets.lookupContext(ctx)
+	}
+	defer release()
+	snapshots, err := targets.snapshotCostTargets(opts.Contexts)
+	if err != nil {
+		return nil, err
 	}
 	if err := uploadBatchContextError(ctx, nil); err != nil {
 		return nil, err
@@ -235,13 +247,11 @@ func (s *Service) prepareCosts(ctx context.Context, opts *PrepareOptions) (*cost
 		})
 	}
 	err = uploadBatchContextError(ctx, err)
-	if s.uploadBatcher != nil {
-		if targetErr := s.uploadBatcher.checkCostTargets(snapshots); targetErr != nil {
-			if err == nil || errors.Is(targetErr, ErrClosed) {
-				return nil, targetErr
-			}
-			return nil, errors.Join(targetErr, err)
+	if targetErr := targets.checkCostTargets(snapshots); targetErr != nil {
+		if err == nil || errors.Is(targetErr, ErrClosed) {
+			return nil, targetErr
 		}
+		return nil, errors.Join(targetErr, err)
 	}
 	if err != nil {
 		return nil, err
@@ -249,19 +259,22 @@ func (s *Service) prepareCosts(ctx context.Context, opts *PrepareOptions) (*cost
 	return summary, nil
 }
 
-func (s *Service) prepareRefs(ctx context.Context, opts *PrepareOptions, snapshots []batchTargetSnapshot) ([]ContextCostRef, error) {
+func (s *Service) prepareRefs(ctx context.Context, opts *PrepareOptions, snapshots []uploadTargetSnapshot) ([]ContextCostRef, error) {
 	const op = "prepare upload"
 	refs := make([]ContextCostRef, len(opts.Contexts))
 	targets := slices.Clone(opts.Contexts)
 	var existing []dataSetCostTarget
 	for i, target := range targets {
 		refs[i].Provider = target.GetProviderInfo()
+		cost := dataSetCostTarget{index: i}
 		dataSet, bound := target.DataSetRef()
-		if !bound {
-			if snapshots == nil {
-				continue
+		if bound {
+			cost.clientID = new(dataSet.ClientDataSetID())
+		} else {
+			parent := target.(unboundUploadTarget)
+			if provider, ok := parent.(*ProviderContext); ok {
+				parent = s.uploadProvider(provider)
 			}
-			parent := target.(uploadBatchUnboundTarget)
 			ref, err := snapshots[i].resolve(ctx, parent)
 			if ref != nil && terminatedSharedDataSet(*ref, err) {
 				continue
@@ -280,9 +293,10 @@ func (s *Service) prepareRefs(ctx context.Context, opts *PrepareOptions, snapsho
 				return nil, fmt.Errorf("contexts[%d]: %w", i, err)
 			}
 			dataSet = *ref
+			cost.shared = ref
 		}
 		refs[i].DataSetID = new(dataSet.DataSetID())
-		existing = append(existing, dataSetCostTarget{index: i, clientID: new(dataSet.ClientDataSetID()), shared: !bound})
+		existing = append(existing, cost)
 	}
 
 	var block uint64
@@ -319,6 +333,14 @@ func (s *Service) prepareRefs(ctx context.Context, opts *PrepareOptions, snapsho
 	if err := s.readDataSetCostStateAt(ctx, op, s.payerAddr, refs, active, block); err != nil {
 		return nil, err
 	}
+	for _, cost := range active {
+		i := cost.index
+		if cost.shared != nil && refs[i].DataSetID != nil {
+			if err := validateSharedAppend(ctx, targets[i]); err != nil {
+				return nil, fmt.Errorf("contexts[%d]: %w", i, err)
+			}
+		}
+	}
 	return refs, nil
 }
 
@@ -337,14 +359,6 @@ func (s *Service) prepareBinding(ctx context.Context, bound *DataSetContext, cos
 	if bound.core.binding != nil {
 		return bound, bound.core.checkBoundWrite(ref)
 	}
-	read := func(reader any) (*warmstorage.DataSetInfo, map[string]string, error) {
-		info, md, err := ref.readUploadSnapshot(ctx, reader, s.payerAddr)
-		if cost.shared && terminatedSharedDataSet(ref, err) {
-			return nil, nil, nil
-		}
-		return info, md, err
-	}
-
 	var info *warmstorage.DataSetInfo
 	var md map[string]string
 	var err error
@@ -352,23 +366,23 @@ func (s *Service) prepareBinding(ctx context.Context, bound *DataSetContext, cos
 	pinned, ok := s.dataSetCostReader.(dataSetCostSnapshotReader)
 	_, supportsSnapshot := reader.(DataSetSnapshotReader)
 	if !ok || !supportsSnapshot || !sameDataSetReader(reader, s.dsReader) {
-		info, md, err = read(reader)
-		if err != nil || info == nil {
-			return nil, err
-		}
+		info, md, err = bound.readTransferRecord(ctx, cost.shared != nil)
 	}
-	if ok {
+	if ok && err == nil {
 		local := md
-		info, md, err = read(costSnapshotAt{reader: pinned, block: block})
-		if err != nil || info == nil {
-			return nil, err
-		}
-		if local != nil && !metadataMatches(local, md) {
+		info, md, err = ref.readUploadSnapshot(ctx, costSnapshotAt{reader: pinned, block: block}, s.payerAddr, cost.shared != nil)
+		if err == nil && local != nil && !metadataMatches(local, md) {
 			return nil, fmt.Errorf("%w: context and pricing data set metadata differ", ErrDataSetCorrelationConflict)
 		}
 		cost.record = info
 	}
-	if cost.shared && !metadataMatches(bound.DataSetMetadata(), md) {
+	if err != nil {
+		if cost.shared != nil && terminatedSharedDataSet(ref, err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if cost.shared != nil && !metadataMatches(bound.DataSetMetadata(), md) {
 		return nil, fmt.Errorf("%w: shared data set metadata does not match the upload target", ErrDataSetCorrelationConflict)
 	}
 	return (&ProviderContext{core: bound.core}).bindSnapshot(ref, md, dataSetBinding{payer: info.Payer})

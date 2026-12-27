@@ -20,6 +20,7 @@ import (
 	fwssbind "github.com/strahe/synapse-go/internal/contracts/fwss"
 	fwssviewbind "github.com/strahe/synapse-go/internal/contracts/fwssview"
 	pdpbind "github.com/strahe/synapse-go/internal/contracts/pdpverifier"
+	"github.com/strahe/synapse-go/internal/fwssrecovery"
 	"github.com/strahe/synapse-go/signer"
 	"github.com/strahe/synapse-go/types"
 )
@@ -674,6 +675,9 @@ func TestFindDataSetByClientDataSetIDMappingZeroIsNotFound(t *testing.T) {
 	if !errors.Is(err, ErrNotFound) || got != nil {
 		t.Fatalf("record=%+v error=%v want ErrNotFound", got, err)
 	}
+	if errors.Is(err, fwssrecovery.ErrMappingChanged) {
+		t.Fatal("unused client ID reported as a changed mapping")
+	}
 	if _, called := mc.lastIn["getDataSetV2"]; called {
 		t.Fatal("zero mapping queried getDataSetV2")
 	}
@@ -736,6 +740,10 @@ func TestFindDataSetByClientDataSetIDRejectsStableCorrelationConflicts(t *testin
 			if !errors.Is(err, ErrDataSetCorrelationConflict) || got != nil {
 				t.Fatalf("record=%+v error=%v want correlation conflict", got, err)
 			}
+			consumed, ok := errors.AsType[*fwssrecovery.ConsumedClientDataSetIDError](err)
+			if !ok || consumed.Payer != payer || !consumed.ID.Equal(clientDataSetID) {
+				t.Fatalf("missing consumption evidence for payer %s and ID %s: %v", payer, clientDataSetID, err)
+			}
 			if nonceCalls != 2 {
 				t.Fatalf("clientNonces calls=%d want 2", nonceCalls)
 			}
@@ -744,26 +752,30 @@ func TestFindDataSetByClientDataSetIDRejectsStableCorrelationConflicts(t *testin
 }
 
 func TestFindDataSetByClientDataSetIDChangedMappingIsNotFound(t *testing.T) {
-	s, mc := newTestService(t)
-	payer := common.HexToAddress("0x33")
-	clientDataSetID := types.NewBigInt(7)
-	dataSetID := types.NewBigInt(42)
-	mc.setFWSSReply(t, "getDataSetV2", dataSetInfoView(0))
-	nonceCalls := 0
-	mc.handlers["clientNonces"] = func([]byte) ([]byte, error) {
-		nonceCalls++
-		if nonceCalls == 1 {
-			return mc.viewABI.Methods["clientNonces"].Outputs.Pack(dataSetID.Big())
-		}
-		return mc.viewABI.Methods["clientNonces"].Outputs.Pack(big.NewInt(0))
-	}
+	for _, next := range []int64{0, 43} {
+		t.Run(fmt.Sprintf("42 to %d", next), func(t *testing.T) {
+			s, mc := newTestService(t)
+			mc.setFWSSReply(t, "getDataSetV2", dataSetInfoView(0))
+			nonceCalls := 0
+			mc.handlers["clientNonces"] = func([]byte) ([]byte, error) {
+				nonceCalls++
+				if nonceCalls == 1 {
+					return mc.viewABI.Methods["clientNonces"].Outputs.Pack(big.NewInt(42))
+				}
+				return mc.viewABI.Methods["clientNonces"].Outputs.Pack(big.NewInt(next))
+			}
 
-	got, err := s.FindDataSetByClientDataSetID(context.Background(), payer, clientDataSetID)
-	if !errors.Is(err, ErrNotFound) || got != nil {
-		t.Fatalf("record=%+v error=%v want ErrNotFound", got, err)
-	}
-	if nonceCalls != 2 {
-		t.Fatalf("clientNonces calls=%d want 2", nonceCalls)
+			got, err := s.FindDataSetByClientDataSetID(t.Context(), common.HexToAddress("0x33"), types.NewBigInt(7))
+			if !errors.Is(err, ErrNotFound) || !errors.Is(err, fwssrecovery.ErrMappingChanged) || got != nil {
+				t.Fatalf("record=%+v error=%v want ErrNotFound with a changed mapping", got, err)
+			}
+			if _, ok := errors.AsType[*fwssrecovery.ConsumedClientDataSetIDError](err); ok {
+				t.Fatal("changed mapping treated as a consumed ID")
+			}
+			if nonceCalls != 2 {
+				t.Fatalf("clientNonces calls=%d want 2", nonceCalls)
+			}
+		})
 	}
 }
 
@@ -1026,18 +1038,19 @@ func TestGetDataSetWithMetadataRejectsIncompleteSnapshot(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		conflict bool
+		wrongID  bool
 		setup    func(*testing.T, *mockCaller)
 	}{
-		{"wrong data set", true, func(t *testing.T, m *mockCaller) {
+		{"wrong data set", true, true, func(t *testing.T, m *mockCaller) {
 			m.setFWSSReply(t, "getDataSetV2", dataSetInfoView(43))
 		}},
-		{"failed metadata read", false, func(_ *testing.T, m *mockCaller) {
+		{"failed metadata read", false, false, func(_ *testing.T, m *mockCaller) {
 			m.errs["getAllDataSetMetadata"] = errors.New("unavailable")
 		}},
-		{"mismatched metadata", true, func(t *testing.T, m *mockCaller) {
+		{"mismatched metadata", true, false, func(t *testing.T, m *mockCaller) {
 			m.setViewReply(t, "getAllDataSetMetadata", []string{"read"}, []string{})
 		}},
-		{"ambiguous metadata", true, func(t *testing.T, m *mockCaller) {
+		{"ambiguous metadata", true, false, func(t *testing.T, m *mockCaller) {
 			m.setViewReply(t, "getAllDataSetMetadata", []string{"read", "read"}, []string{"restricted", "public"})
 		}},
 	} {
@@ -1049,6 +1062,9 @@ func TestGetDataSetWithMetadataRejectsIncompleteSnapshot(t *testing.T) {
 			info, metadata, err := s.GetDataSetWithMetadata(t.Context(), types.NewBigInt(42))
 			if err == nil || errors.Is(err, ErrNotFound) || info != nil || metadata != nil {
 				t.Fatalf("info=%+v metadata=%v err=%v", info, metadata, err)
+			}
+			if errors.Is(err, iabi.ErrUnexpectedDataSetID) != tc.wrongID {
+				t.Fatalf("wrong ID = %t, err=%v", tc.wrongID, err)
 			}
 			if errors.Is(err, iabi.ErrInconsistentSnapshot) != tc.conflict {
 				t.Fatalf("snapshot conflict = %t, err=%v", tc.conflict, err)

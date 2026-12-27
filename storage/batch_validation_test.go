@@ -38,22 +38,22 @@ func TestBatchRecoveryRetainsFirstRecord(t *testing.T) {
 			if got, ok, err := target.FindDataSetByClientDataSetID(t.Context(), id); err != nil || !ok || !got.DataSetID().Equal(first.DataSetID) {
 				t.Fatalf("read-only recovery: ref=%v found=%v err=%v", got, ok, err)
 			}
-			key, _, err := uploadBatchTargetKey(target)
+			key, _, err := uploadTargetKey(target)
 			if err != nil {
 				t.Fatal(err)
 			}
-			state := &uploadBatchNewTarget{clientDataSetID: id, needsLookup: !tc.pending, changed: make(chan struct{})}
+			state := &sharedUploadTarget{clientDataSetID: id, needsLookup: !tc.pending, changed: make(chan struct{})}
 			if tc.pending {
 				ref := testCommitDataSetRefWithClientID(t, 1, 55, id)
 				state.ref = &ref
 			}
-			b.newTargets[key] = state
+			b.targets.byKey[key] = state
 			if tc.preflight {
 				want := ErrUnsupportedStorageTerms
 				if tc.ended {
 					want = nil
 				}
-				if err := b.checkSharedUpload(t.Context(), target); !errors.Is(err, want) {
+				if _, err := b.targets.checkSharedUpload(t.Context(), target); !errors.Is(err, want) {
 					t.Errorf("preflight error = %v, want %v", err, want)
 				}
 				if tc.ended {
@@ -71,7 +71,7 @@ func TestBatchRecoveryRetainsFirstRecord(t *testing.T) {
 				t.Fatal(err)
 			}
 			newID, err := decodeCreateAndAddIdentity("test", auth, testPayer(), false, ReadPublic)
-			if _, bound := pull.DataSetRef(); err != nil || bound || newID.Equal(id) {
+			if _, bound := pull.target.DataSetRef(); err != nil || bound || newID.Equal(id) {
 				t.Fatalf("expected replacement for terminated data set, id=%v bound=%v err=%v", newID, bound, err)
 			}
 		})

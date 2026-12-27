@@ -50,8 +50,8 @@ var ErrEndorsementsNotConfigured = spregistry.ErrEndorsementsNotConfigured
 var ErrNoEndorsedProvider = errors.New("storage: no eligible endorsed provider")
 
 // ErrUploadTargetPending indicates that a shared target is being created,
-// is not yet visible, or changed during pricing. Wait for it to become
-// visible and retry the original preparation or upload preflight.
+// is not yet visible, or changed during pricing. Retry the
+// preparation or upload preflight after the shared target stabilizes.
 var ErrUploadTargetPending = errors.New("storage: shared upload target is pending")
 
 // ErrUnsupportedStorageTerms matches data sets with unknown or non-default storage terms.

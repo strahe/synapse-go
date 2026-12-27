@@ -8,8 +8,9 @@
 package lifecycle
 
 import (
+	"context"
 	"errors"
-	"sync/atomic"
+	"sync"
 )
 
 // ErrClosed is returned from any service method called after the owning
@@ -21,36 +22,38 @@ var ErrClosed = errors.New("synapse: client closed")
 // lifecycle so services used without a root Client (e.g. in tests) skip
 // the closed check entirely.
 type Lifecycle struct {
-	closed atomic.Bool
+	init   sync.Once
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // New returns a fresh, unclosed Lifecycle.
 func New() *Lifecycle { return &Lifecycle{} }
 
-// CheckClosed returns ErrClosed if the lifecycle has been closed.
-// Nil-safe.
-func (l *Lifecycle) CheckClosed() error {
+// CloseContext is canceled when the owner closes this lifecycle.
+func (l *Lifecycle) CloseContext() context.Context {
 	if l == nil {
-		return nil
+		return context.Background()
 	}
-	if l.closed.Load() {
+	l.init.Do(func() { l.ctx, l.cancel = context.WithCancel(context.Background()) })
+	return l.ctx
+}
+
+// CheckClosed returns ErrClosed after the owning client closes.
+func (l *Lifecycle) CheckClosed() error {
+	if l.IsClosed() {
 		return ErrClosed
 	}
 	return nil
 }
 
-// IsClosed reports whether Close has been called. Nil-safe.
-func (l *Lifecycle) IsClosed() bool {
-	if l == nil {
-		return false
-	}
-	return l.closed.Load()
-}
+// IsClosed reports whether Close has been called.
+func (l *Lifecycle) IsClosed() bool { return l.CloseContext().Err() != nil }
 
 // Close marks the lifecycle closed. Idempotent and nil-safe.
 func (l *Lifecycle) Close() {
-	if l == nil {
-		return
+	if l != nil {
+		l.CloseContext()
+		l.cancel()
 	}
-	l.closed.Store(true)
 }

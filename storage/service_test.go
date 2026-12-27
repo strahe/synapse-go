@@ -753,16 +753,16 @@ func TestUploadToContextsCancelDuringSecondaryPull(t *testing.T) {
 				storeFn: func(_ context.Context, _ io.Reader, _ *StoreOptions) (*StoreResult, error) {
 					return &StoreResult{PieceCID: info.CIDv2, Size: int64(len(data))}, nil
 				},
-				submitCommitFn: func(context.Context, CommitRequest) (*CommitSubmission, error) {
-					return &CommitSubmission{TransactionID: "primary"}, nil
+				commitRequestFn: func(_ context.Context, req commitRequest) (*CommitSubmission, error) {
+					return &CommitSubmission{TransactionID: "primary", ClientDataSetID: req.clientDataSetID}, nil
 				},
-				waitCommitFn: func(ctx context.Context, _ CommitSubmission) (*CommitResult, error) {
+				waitCommitFn: func(ctx context.Context, submission CommitSubmission) (*CommitResult, error) {
 					close(primaryWaiting)
 					if !confirmed {
 						<-ctx.Done()
 						return nil, ctx.Err()
 					}
-					return &CommitResult{DataSet: testCommitDataSetRef(101, 1001), PieceIDs: []types.BigInt{types.NewBigInt(2001)}}, nil
+					return &CommitResult{DataSet: testCommitDataSetRefWithClientID(t, 101, 1001, *submission.ClientDataSetID), PieceIDs: []types.BigInt{types.NewBigInt(2001)}}, nil
 				},
 			}
 			secondary := &fakeUploadContext{
@@ -1435,7 +1435,7 @@ func (c *fakeUploadContext) PresignForCommit(ctx context.Context, pieces []Piece
 	return c.presignFn(ctx, pieces)
 }
 
-func (c *fakeUploadContext) presignForCommit(ctx context.Context, pieces []PieceInput) ([]byte, error) {
+func (c *fakeUploadContext) presignForCommit(ctx context.Context, pieces []PieceInput, _ *types.BigInt) ([]byte, error) {
 	return c.PresignForCommit(ctx, pieces)
 }
 
@@ -1500,6 +1500,12 @@ func (c *fakeUploadContext) submitCommit(ctx context.Context, req commitRequest)
 		}
 		var result *CommitResult
 		result, err = c.commitFn(ctx, req.CommitRequest)
+		if err == nil && result != nil && req.clientDataSetID != nil {
+			// A synthetic creation echoes the ID the SDK signed for this request.
+			created := *result
+			created.DataSet.clientDataSetID = req.clientDataSetID.Copy()
+			result = &created
+		}
 		if err == nil {
 			statusURL := fmt.Sprintf("fake-commit://%d", fakeCommitSeq.Add(1))
 			fakeCommitResults.Store(statusURL, result)
@@ -1556,6 +1562,10 @@ func (c *fakeUploadContext) findDataSetByClientDataSetID(ctx context.Context, cl
 		return DataSetRef{}, false, ErrUninitialized
 	}
 	return c.findDataSetFn(ctx, clientDataSetID)
+}
+
+func (c *fakeUploadContext) confirmDataSetAbsence(context.Context, types.BigInt, bool) error {
+	return nil
 }
 
 type readCountingReader struct {

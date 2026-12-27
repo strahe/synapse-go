@@ -141,7 +141,8 @@ func TestUploadToContextsRechecksRestrictedProviders(t *testing.T) {
 			t.Fatal(err)
 		}
 		target, err := NewProviderContext(p, client, mustTestSigner(t), WithReadMode(ReadRestricted),
-			WithPayer(testPayer()), WithChainID(serviceTestIdentity().ChainID), WithRecordKeeper(testRecordKeeper()))
+			WithPayer(testPayer()), WithChainID(serviceTestIdentity().ChainID), WithRecordKeeper(testRecordKeeper()),
+			WithFWSSDataSetReader(defaultTermsReader{}))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -192,7 +193,7 @@ func TestRestrictedReuseChecksSnapshotBeforeVersion(t *testing.T) {
 
 func TestExplicitCopiesCheckAllTargetsBeforeStore(t *testing.T) {
 	primary := &fakeUploadContext{
-		id: testID(2), dataSetMetadata: map[string]string{"read": "restricted"},
+		id: testID(2), endpoint: "https://primary.example.com", dataSetMetadata: map[string]string{"read": "restricted"},
 		storeFn: func(context.Context, io.Reader, *StoreOptions) (*StoreResult, error) {
 			t.Fatal("started primary upload with an incompatible secondary")
 			return nil, nil
@@ -212,7 +213,7 @@ func TestExplicitCopiesCheckAllTargetsBeforeStore(t *testing.T) {
 		t.Run(string(tc.mode), func(t *testing.T) {
 			secondary := mustWritableProviderContext(t, &fakePDPProviderClient{
 				checkRestrictedFn: func(context.Context) error { return pdp.ErrRestrictedUnsupported },
-			}, WithReadMode(tc.mode))
+			}, WithReadMode(tc.mode), WithFWSSDataSetReader(defaultTermsReader{}))
 			input := new(readCountingReader)
 			_, err := newTestService().UploadToContexts(t.Context(), input, []StorageContext{primary, secondary}, opts)
 			if !errors.Is(err, tc.want) || input.reads != 0 {
@@ -245,7 +246,7 @@ func TestAutomaticUploadKeepsVersionCheckPrivate(t *testing.T) {
 			t.Errorf("unexpected path %s", req.URL.Path)
 		}
 	})
-	target := mustWritableProviderContext(t, client, WithReadMode(ReadRestricted))
+	target := mustWritableProviderContext(t, client, WithReadMode(ReadRestricted), WithFWSSDataSetReader(defaultTermsReader{}))
 	resolver.newContext = func(Provider, ContextFactoryOptions) (*ProviderContext, error) { return target, nil }
 	service := mustNewService(t, Options{Resolver: resolver})
 	opts := &UploadOptions{Copies: 1, ReadMode: ReadRestricted, AllowUnendorsedPrimary: true}

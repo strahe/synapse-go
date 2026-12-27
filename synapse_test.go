@@ -190,7 +190,7 @@ func TestNewUploadPullConcurrencyReachesStorage(t *testing.T) {
 					ServiceProvider: common.HexToAddress("0x1"), Payee: common.HexToAddress("0x1"),
 				}, providerClient, client.storageSigner,
 					storage.WithPayer(client.Address()), storage.WithChainID(types.ChainID(client.selectedChain.ChainID())),
-					storage.WithRecordKeeper(client.addresses.FWSS))
+					storage.WithRecordKeeper(client.addresses.FWSS), storage.WithFWSSDataSetReader(client.WarmStorage()))
 				if err != nil {
 					t.Fatalf("NewProviderContext: %v", err)
 				}

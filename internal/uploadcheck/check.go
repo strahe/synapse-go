@@ -1,5 +1,4 @@
-// Package uploadcheck carries a provider check between the storage and PDP
-// layers of a single transfer.
+// Package uploadcheck carries per-transfer state between storage and PDP.
 package uploadcheck
 
 import (
@@ -16,6 +15,7 @@ type Scope struct {
 type request struct {
 	context.Context
 	scope *Scope
+	pull  *Pull
 }
 
 // Request wraps only the immediate call into PDP. Split removes the wrapper
@@ -24,7 +24,11 @@ func (s *Scope) Request(ctx context.Context) context.Context {
 	if s == nil {
 		return ctx
 	}
-	return request{ctx, s}
+	if r, ok := ctx.(request); ok {
+		r.scope = s
+		return r
+	}
+	return request{Context: ctx, scope: s}
 }
 
 func Split(ctx context.Context) (context.Context, *Scope) {
@@ -47,4 +51,60 @@ func (s *Scope) Check(ctx context.Context, endpoint *url.URL, probe func(context
 		s.checked.Store(endpoint)
 	}
 	return ctx.Err()
+}
+
+// Pull records one synchronous call, including all its retries and polls.
+type Pull struct {
+	onSend   func()
+	observed bool
+	sent     bool
+}
+
+func TrackPull(ctx context.Context, onSend func()) (context.Context, *Pull) {
+	ctx, scope := Split(ctx)
+	p := &Pull{onSend: onSend}
+	return request{ctx, scope, p}, p
+}
+
+// PullRequest hands tracking to the next layer. A client that does not
+// acknowledge it cannot establish that a failed pull was never sent.
+func (s *Scope) PullRequest(ctx context.Context, p *Pull) context.Context {
+	if p == nil {
+		return s.Request(ctx)
+	}
+	p.observed = false
+	return request{ctx, s, p}
+}
+
+func SplitPull(ctx context.Context) (context.Context, *Scope, *Pull) {
+	r, ok := ctx.(request)
+	if !ok {
+		return ctx, nil, nil
+	}
+	if r.pull != nil {
+		r.pull.observed = true
+	}
+	return r.Context, r.scope, r.pull
+}
+
+func (p *Pull) Sending() {
+	if p == nil || p.sent {
+		return
+	}
+	p.sent = true
+	if p.onSend != nil {
+		p.onSend()
+	}
+}
+
+// Finish reports whether the authorization may have reached the provider.
+// A client without request tracking cannot rule out delivery.
+func (p *Pull) Finish() bool {
+	if p == nil {
+		return false
+	}
+	if !p.observed {
+		p.Sending()
+	}
+	return p.sent
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ipfs/go-cid"
 
+	iabi "github.com/strahe/synapse-go/internal/abi"
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/spregistry"
 	"github.com/strahe/synapse-go/types"
@@ -158,6 +159,27 @@ func TestUploadRejectsConflictingDataSetRecord(t *testing.T) {
 	}
 }
 
+func TestSharedSnapshotIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		readErr          error
+		shared, conflict bool
+	}{
+		{"wrong ID", iabi.ErrUnexpectedDataSetID, true, true},
+		{"malformed metadata", iabi.ErrInconsistentSnapshot, true, false},
+		{"explicit data set", iabi.ErrUnexpectedDataSetID, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := testDataSetRef(testID(42), testID(7))
+			reader := &fakeFWSSDataSetReader{infoErr: tc.readErr}
+			_, _, err := ref.readUploadSnapshot(t.Context(), reader, testPayer(), tc.shared)
+			if !errors.Is(err, tc.readErr) || !isTargetCheckError(err) || errors.Is(err, ErrDataSetCorrelationConflict) != tc.conflict {
+				t.Fatalf("expected snapshot error with correlation conflict=%t, got %v", tc.conflict, err)
+			}
+		})
+	}
+}
+
 func TestSharedUploadRejectsConflictingTermination(t *testing.T) {
 	_, b, _, _, ref := prepareSharedFixture(t)
 	record := activePrepareDataSetInfo(ref.DataSetID())
@@ -165,16 +187,50 @@ func TestSharedUploadRejectsConflictingTermination(t *testing.T) {
 	record.PDPEndEpoch = 123
 	reader := &fakeFWSSDataSetReader{info: record}
 	target := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(reader))
-	key, _, err := uploadBatchTargetKey(target)
+	key, _, err := uploadTargetKey(target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b.newTargets[key] = &uploadBatchNewTarget{ref: &ref, refVisible: true, changed: make(chan struct{})}
-	if err := b.checkSharedUpload(t.Context(), target); !errors.Is(err, ErrInvalidArgument) {
+	b.targets.byKey[key] = &sharedUploadTarget{ref: &ref, refVisible: true, changed: make(chan struct{})}
+	if _, err := b.targets.checkSharedUpload(t.Context(), target); !errors.Is(err, ErrDataSetCorrelationConflict) || errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("termination on another target: %v", err)
 	}
 	record.ClientDataSetID = ref.ClientDataSetID()
-	if err := b.checkSharedUpload(t.Context(), target); err != nil {
+	record.DataSetID = testID(43)
+	if _, err := b.targets.checkSharedUpload(t.Context(), target); !errors.Is(err, ErrDataSetCorrelationConflict) {
+		t.Fatalf("termination on another data set: %v", err)
+	}
+	record.DataSetID = ref.DataSetID()
+	if _, err := b.targets.checkSharedUpload(t.Context(), target); err != nil {
 		t.Fatalf("matching termination should allow replacement: %v", err)
+	}
+}
+
+func TestSharedUploadRejectsIdentityChangeBeforeCommit(t *testing.T) {
+	for _, mode := range []string{"direct", "batched"} {
+		t.Run(mode, func(t *testing.T) {
+			var opts Options
+			if mode == "batched" {
+				opts.UploadBatcher = chainCheckUploadBatcher(t)
+			}
+			svc := mustNewService(t, opts)
+			sp := newDirectUploadSP(t, 58)
+			sp.upload(t, svc, sp.target, 'a', true)
+			active := *sp.reader.info
+			sp.reader.snapshotFn = func(context.Context, types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
+				return &active, map[string]string{}, nil
+			}
+			sp.reader.infoFn = func(context.Context, types.BigInt) (*warmstorage.DataSetInfo, error) {
+				changed := active
+				changed.Payer = common.HexToAddress("0xbad")
+				return &changed, nil
+			}
+			out := awaitPipeline(t, startDirectUpload(t.Context(), svc, 'b', sp.target))
+			commit, ok := errors.AsType[*CommitError](out.err)
+			if !ok || !errors.Is(out.err, ErrDataSetCorrelationConflict) || errors.Is(out.err, ErrInvalidArgument) ||
+				len(commit.FailedAttempts) != 1 || commit.FailedAttempts[0].Submission != nil || len(sp.writes) != 1 {
+				t.Fatalf("error=%v writes=%d, want a shared identity conflict before submission", out.err, len(sp.writes))
+			}
+		})
 	}
 }

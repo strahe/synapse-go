@@ -92,7 +92,8 @@ type ContextOption func(*contextCore)
 // ProviderContext represents one provider without a bound data set.
 // CreateAndAdd operations create a new data set, and Pull operations fetch
 // pieces for a later create-and-add. It is safe for concurrent use; concurrent
-// create operations are independent.
+// explicit create operations are independent. [ProviderContext.Upload]
+// shares a data set across calls.
 type ProviderContext struct {
 	core *contextCore
 }
@@ -102,6 +103,13 @@ type ProviderContext struct {
 type DataSetContext struct {
 	core *contextCore
 	ref  DataSetRef
+}
+
+// Each unbound batch uses one context to validate all of its pieces.
+type uploadChecks struct {
+	dataSetReader    FWSSDataSetReader
+	serviceReader    FWSSDataSetReader // Set only for a distinct service reader.
+	dataSetValidator DataSetValidator
 }
 
 // contextCore contains the immutable configuration shared by provider and
@@ -120,6 +128,7 @@ type contextCore struct {
 	cdnRetriever                 CDNRetriever
 	logger                       *slog.Logger
 	uploadBatcher                *UploadBatcher
+	targets                      *uploadTargets
 
 	dataSetMetadata map[string]string
 	readMode        ReadMode
@@ -131,16 +140,15 @@ type contextCore struct {
 	// PDP/FWSS state (GetScheduledRemovals, PieceStatus, DeletePiece by CID,
 	// Upload or Commit to an existing data set, TerminateService).
 	// All are nil by default; methods that require one return a descriptive
-	// error when it is unset. Uploads and commits to existing data
-	// sets require a dataSetReader.
-	pdpCaller        PDPVerifierReader
-	pdpConfig        PDPConfigReader
-	fwssTerminator   FWSSTerminator
-	dataSetValidator DataSetValidator
-	dataSetReader    FWSSDataSetReader
-	paymentReader    PaymentStateReader
-	epochReader      EpochReader
-	paymentToken     common.Address
+	// error when it is unset. High-level uploads and commits to existing
+	// data sets require a dataSetReader.
+	pdpCaller      PDPVerifierReader
+	pdpConfig      PDPConfigReader
+	fwssTerminator FWSSTerminator
+	uploadChecks
+	paymentReader PaymentStateReader
+	epochReader   EpochReader
+	paymentToken  common.Address
 
 	// commitStatusRound bounds one provider status query or on-chain record read
 	// when a commit can be confirmed from the record. Zero uses
@@ -198,6 +206,11 @@ func newProviderContext(provider Provider, client pdpProviderClient, storageSign
 		if network, err := chain.FromID(int64(core.chainID)); err == nil {
 			core.legacyPieceStorageIDLimit = network.LegacyPieceStorageIDLimit()
 		}
+	}
+	if core.uploadBatcher != nil {
+		core.targets = core.uploadBatcher.targets
+	} else {
+		core.targets = newUploadTargets(context.Background(), defaultSharedDataSetPollInterval, defaultSharedDataSetVisibleTimeout)
 	}
 	return &ProviderContext{core: core}, nil
 }
@@ -328,11 +341,12 @@ func WithFWSSTerminator(t FWSSTerminator) ContextOption {
 	return func(c *contextCore) { c.fwssTerminator = normalizeOptional(t) }
 }
 
-// WithFWSSDataSetReader supplies the reader required for uploads and commits
-// to existing data sets and for new [DataSetContext] termination requests.
-// The reader must use the context's chain and record keeper. Termination
-// checks use only [FWSSDataSetReader.GetDataSet]. For manually bound targets,
-// resolving the read policy also requires [DataSetSnapshotReader].
+// WithFWSSDataSetReader supplies the reader required for high-level uploads,
+// [Service.Prepare] with contexts, commits to existing data sets and new
+// [DataSetContext] termination requests. The reader must use the context's
+// chain and record keeper. Unbound and offline-bound upload targets also
+// require [DataSetSnapshotReader]. Termination checks use only
+// [FWSSDataSetReader.GetDataSet].
 //
 // The reader also enables creation recovery and on-chain confirmation of
 // SDK-signed commits. Use a deadline when waiting for those commits because
@@ -342,7 +356,7 @@ func WithFWSSDataSetReader(r FWSSDataSetReader) ContextOption {
 }
 
 // WithDataSetValidator injects the validator used before uploading or
-// committing pieces to an existing data set.
+// committing pieces to an existing data set and before pricing a shared append.
 func WithDataSetValidator(v DataSetValidator) ContextOption {
 	return func(c *contextCore) { c.dataSetValidator = normalizeOptional(v) }
 }
@@ -414,12 +428,12 @@ func (c *contextCore) store(ctx context.Context, op string, r io.Reader, opts *S
 
 // PresignForCommit signs a create-and-add payload for a new data set.
 func (c *ProviderContext) PresignForCommit(ctx context.Context, pieces []PieceInput) ([]byte, error) {
-	extraData, _, err := c.core.presignForCommit(ctx, "storage.ProviderContext.PresignForCommit", nil, pieces, nil)
-	return extraData, err
+	return c.presignForCommit(ctx, pieces, nil)
 }
 
-func (c *ProviderContext) presignForCommit(ctx context.Context, pieces []PieceInput) ([]byte, error) {
-	return c.PresignForCommit(ctx, pieces)
+func (c *ProviderContext) presignForCommit(ctx context.Context, pieces []PieceInput, id *types.BigInt) ([]byte, error) {
+	extra, _, err := c.core.presignForCommit(ctx, "storage.ProviderContext.PresignForCommit", nil, pieces, id)
+	return extra, err
 }
 
 // PresignForCommit signs an add-pieces payload for the bound data set.
@@ -428,7 +442,7 @@ func (c *DataSetContext) PresignForCommit(ctx context.Context, pieces []PieceInp
 	return extraData, err
 }
 
-func (c *DataSetContext) presignForCommit(ctx context.Context, pieces []PieceInput) ([]byte, error) {
+func (c *DataSetContext) presignForCommit(ctx context.Context, pieces []PieceInput, _ *types.BigInt) ([]byte, error) {
 	return c.PresignForCommit(ctx, pieces)
 }
 
@@ -664,6 +678,7 @@ func (c *DataSetContext) SubmitPull(ctx context.Context, req PullRequest) (*Pull
 // pull waits for req to end. With failWhenQueueFull, a provider whose pull
 // queue is full fails the pull instead, so Upload can try another provider.
 func (c *contextCore) pull(ctx context.Context, op string, ref *DataSetRef, req PullRequest, failWhenQueueFull bool) (*PullResult, error) {
+	ctx, _, delivery := uploadcheck.SplitPull(ctx)
 	pdpReq, err := c.buildPullRequest(op, ref, req)
 	if err != nil {
 		return nil, err
@@ -687,7 +702,7 @@ func (c *contextCore) pull(ctx context.Context, op string, ref *DataSetRef, req 
 		reportPullProgress(req.OnProgress, out)
 	}
 	var res *pdp.PullResult
-	waitCtx = c.uploadCheck.Request(waitCtx)
+	waitCtx = c.uploadCheck.PullRequest(waitCtx, delivery)
 	if pdpReq.AuthorizationRequired {
 		res, err = c.client.WaitForPullCompleteWithAuthorization(waitCtx, pdpReq, 0, onStatus, req.PullAuthorization)
 	} else {
@@ -865,7 +880,11 @@ func (c *contextCore) validateWritableDataSet(ctx context.Context, op string, re
 	if err := c.checkBoundWrite(*ref); err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
-	if err := checkUploadDataSet(ctx, c.dataSetReader, c.expectedPayer(), *ref); err != nil {
+	err := checkUploadDataSet(ctx, c.dataSetReader, c.expectedPayer(), *ref, c.binding.shared)
+	if c.binding.shared {
+		err = c.checkSharedRecord(ctx, *ref, err)
+	}
+	if err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
 	return c.validateDataSet(ctx, op, ref)

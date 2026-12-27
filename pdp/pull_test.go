@@ -14,6 +14,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/strahe/synapse-go/internal/testutil"
+	"github.com/strahe/synapse-go/internal/uploadcheck"
 	"github.com/strahe/synapse-go/piece"
 	"github.com/strahe/synapse-go/types"
 )
@@ -825,5 +826,72 @@ func TestPullPieces_TooManyPieces(t *testing.T) {
 	})
 	if !errors.Is(err, ErrTooManyPieces) {
 		t.Fatalf("err=%v want ErrTooManyPieces", err)
+	}
+}
+
+func TestPullSendSignal(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		declineAt, wantPosts int
+	}{
+		{"public retry and poll", 0, 3},
+		{"declined locally", 1, 0},
+		{"declined after retryable response", 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var grants, posts, signals int
+			req := pullErrorRequest(t)
+			req.Pieces = req.Pieces[:1]
+			var header string
+			if tc.declineAt != 0 {
+				header = "FOC-Grant test"
+			}
+			checkContext := func(ctx context.Context) {
+				t.Helper()
+				if _, check, delivery := uploadcheck.SplitPull(ctx); check != nil || delivery != nil {
+					t.Fatal("internal tracking exposed to application")
+				}
+			}
+			client, _ := newAuthorizationErrorClient(t, header, func(r *http.Request) (*http.Response, error) {
+				checkContext(r.Context())
+				posts++
+				if signals != 1 {
+					t.Fatalf("POST %d: got %d signals", posts, signals)
+				}
+				w := httptest.NewRecorder()
+				switch posts {
+				case 1:
+					w.WriteHeader(http.StatusServiceUnavailable)
+				case 2:
+					_, _ = w.WriteString(`{"status":"pending"}`)
+				default:
+					_, _ = fmt.Fprintf(w, `{"status":"complete","pieces":[{"pieceCid":%q,"status":"complete"}]}`, req.Pieces[0].PieceCID.String())
+				}
+				return w.Result(), nil
+			})
+			var scope uploadcheck.Scope
+			ctx, delivery := uploadcheck.TrackPull(scope.Request(t.Context()), func() { signals++ })
+			if tc.declineAt == 0 {
+				if _, err := client.WaitForPullComplete(ctx, req, time.Millisecond, nil); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				req.AuthorizationRequired = true
+				_, err := client.WaitForPullCompleteWithAuthorization(ctx, req, 0, nil, func(ctx context.Context, _ AuthorizationRequest) (string, error) {
+					checkContext(ctx)
+					grants++
+					if grants == tc.declineAt {
+						return "", errors.New("decline")
+					}
+					return header, nil
+				})
+				if !errors.Is(err, ErrAuthorization) || grants != tc.declineAt {
+					t.Fatalf("grants=%d error=%v", grants, err)
+				}
+			}
+			if posts != tc.wantPosts || signals != min(1, posts) || delivery.Finish() != (posts > 0) {
+				t.Fatalf("posts=%d signals=%d may have sent=%t", posts, signals, delivery.Finish())
+			}
+		})
 	}
 }

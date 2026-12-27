@@ -16,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ipfs/go-cid"
 
+	"github.com/strahe/synapse-go/internal/fwssrecovery"
 	ityped "github.com/strahe/synapse-go/internal/typeddata"
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/types"
@@ -269,6 +270,9 @@ func TestProviderContextFindDataSetByClientDataSetIDRejectsStableIdentityConflic
 			if !errors.Is(err, ErrDataSetCorrelationConflict) || found {
 				t.Fatalf("Find found=%t error=%v want stable correlation conflict", found, err)
 			}
+			if consumedClientDataSetID(err, testPayer(), clientDataSetID) {
+				t.Fatal("invalid reader response treated as a consumed ID")
+			}
 			if reader.findCalls != 2 {
 				t.Fatalf("reader calls=%d want initial read plus one confirmation", reader.findCalls)
 			}
@@ -301,21 +305,53 @@ func TestProviderContextFindDataSetByClientDataSetIDTreatsChangedStateAsUnknown(
 	clientDataSetID := types.NewBigInt(7)
 	wrong := matchingRecoveryDataSetInfo(testProvider(), types.NewBigInt(42), clientDataSetID)
 	wrong.ProviderID = types.NewBigInt(2)
-	reader := &fakeFWSSDataSetReader{}
-	reader.findFn = func(context.Context, common.Address, types.BigInt) (*warmstorage.DataSetInfo, error) {
-		if reader.findCalls == 1 {
-			return wrong, nil
-		}
-		return nil, fmt.Errorf("mapping changed: %w", warmstorage.ErrNotFound)
+	consumed := &fwssrecovery.ConsumedClientDataSetIDError{Payer: testPayer(), ID: clientDataSetID, Err: ErrDataSetCorrelationConflict}
+	for _, tc := range []struct {
+		name      string
+		next      *warmstorage.DataSetInfo
+		err       error
+		wantCalls int
+	}{
+		{"disappeared", nil, fmt.Errorf("mapping changed: %w", warmstorage.ErrNotFound), 2},
+		{"different record", matchingRecoveryDataSetInfo(testProvider(), types.NewBigInt(43), clientDataSetID), nil, 2},
+		{"changed mapping", nil, errors.Join(warmstorage.ErrNotFound, fwssrecovery.ErrMappingChanged), 1},
+		{"record and not found", wrong, warmstorage.ErrNotFound, 1},
+		{"record then consumed", nil, consumed, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := &fakeFWSSDataSetReader{}
+			reader.findFn = func(context.Context, common.Address, types.BigInt) (*warmstorage.DataSetInfo, error) {
+				if tc.wantCalls == 2 && reader.findCalls%2 == 1 {
+					return wrong, nil
+				}
+				return tc.next, tc.err
+			}
+			target := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(reader))
+			_, found, err := target.FindDataSetByClientDataSetID(t.Context(), clientDataSetID)
+			if err != nil || found || reader.findCalls != tc.wantCalls {
+				t.Fatalf("poll found=%t error=%v calls=%d, want unknown after %d reads", found, err, reader.findCalls, tc.wantCalls)
+			}
+			_, found, err = target.findDataSetByClientDataSetID(t.Context(), clientDataSetID)
+			if found || !errors.Is(err, ErrDataSetCorrelationConflict) || consumedClientDataSetID(err, testPayer(), clientDataSetID) {
+				t.Fatalf("shared lookup found=%t error=%v, want unresolved conflict", found, err)
+			}
+		})
 	}
-	ctx := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(reader))
+}
 
-	_, found, err := ctx.FindDataSetByClientDataSetID(context.Background(), clientDataSetID)
-	if err != nil || found {
-		t.Fatalf("Find found=%t error=%v want unknown after state change", found, err)
+func TestConsumedClientDataSetIDRequiresMatchingChainEvidence(t *testing.T) {
+	payer, id := testPayer(), types.NewBigInt(7)
+	err := fmt.Errorf("lookup: %w", &fwssrecovery.ConsumedClientDataSetIDError{
+		Payer: payer, ID: id, Err: ErrDataSetCorrelationConflict,
+	})
+	if !consumedClientDataSetID(err, payer, id) {
+		t.Fatal("wrapped consumption evidence was lost")
 	}
-	if reader.findCalls != 2 {
-		t.Fatalf("reader calls=%d want 2", reader.findCalls)
+	if consumedClientDataSetID(errors.Join(err, ErrDataSetCorrelationConflict), payer, id) ||
+		consumedClientDataSetID(errors.Join(err, io.ErrUnexpectedEOF), payer, id) ||
+		consumedClientDataSetID(err, common.Address{1}, id) || consumedClientDataSetID(err, payer, types.NewBigInt(8)) ||
+		consumedClientDataSetID(ErrDataSetCorrelationConflict, payer, id) {
+		t.Fatal("unrelated conflict treated as a consumed ID")
 	}
 }
 

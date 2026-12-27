@@ -107,8 +107,9 @@ func TestServiceNewProviderContextResolvesDefaultsAndCopiesInputs(t *testing.T) 
 	if err != nil {
 		t.Fatalf("NewProviderContext: %v", err)
 	}
-	if got != want {
-		t.Fatalf("got=%p want=%p", got, want)
+	if got == want || got.core.targets != svc.uploadTargets() || want.core.targets == got.core.targets ||
+		!got.ProviderID().Equal(want.ProviderID()) || got.ServiceURL() != want.ServiceURL() || got.CDNEnabled() != want.CDNEnabled() {
+		t.Fatal("service context must keep the provider and use the service's own upload state")
 	}
 }
 
@@ -169,7 +170,7 @@ func TestFactoryReadModeOnManualBinding(t *testing.T) {
 	ref := testDataSetRef(testID(42), testID(7))
 	reader := restrictedSnapshot{defaultTermsReader{ref: ref}}
 	shared := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(reader))
-	defaultKey, _, err := uploadBatchTargetKey(shared)
+	defaultKey, _, err := uploadTargetKey(shared)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +230,7 @@ func TestFactoryReadModeOnManualBinding(t *testing.T) {
 					if !maps.Equal(target.DataSetMetadata(), md) {
 						t.Fatalf("%s: metadata=%v, want %v", op, target.DataSetMetadata(), md)
 					}
-					if key, _, err := uploadBatchTargetKey(target); err != nil || (key == defaultKey) != (md == nil) {
+					if key, _, err := uploadTargetKey(target); err != nil || (key == defaultKey) != (md == nil) {
 						t.Fatalf("%s: unexpected batch key for mode=%q metadata=%v: %v", op, mode, md, err)
 					}
 					bound, err := target.ForDataSet(ref)
@@ -383,7 +384,7 @@ func TestServiceSelectUploadContextsPreservesUsablePartialSelection(t *testing.T
 	if !errors.As(err, &insufficient) || insufficient.Requested != 2 || insufficient.Available != 1 {
 		t.Fatalf("error=%#v", err)
 	}
-	if selection == nil || len(selection.Contexts) != 1 || selection.Contexts[0] != ctx1 || selection.Complete {
+	if selection == nil || len(selection.Contexts) != 1 || !selection.Contexts[0].ProviderID().Equal(ctx1.ProviderID()) || selection.Contexts[0].(*ProviderContext).core.targets != svc.uploadTargets() || selection.Complete {
 		t.Fatalf("selection=%+v", selection)
 	}
 }

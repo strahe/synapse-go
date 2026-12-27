@@ -130,7 +130,7 @@ func WithStorageSigner(storageSigner signer.StorageSigner) ClientOption {
 // five-minute confirmation limit; pass [storage.WithUploadCommitTimeout] or
 // [storage.WithoutUploadCommitTimeout] to change or disable it. See
 // [storage.UploadCommitTimeoutError] for recovering a timed-out submission.
-// Call [WithoutUploadBatching] to retain immediate per-upload commits.
+// Call [WithoutUploadBatching] to commit each copy separately.
 func WithUploadBatching(opts ...storage.UploadBatcherOption) ClientOption {
 	options := append([]storage.UploadBatcherOption(nil), opts...)
 	return func(cfg *clientConfig) {
@@ -140,7 +140,7 @@ func WithUploadBatching(opts ...storage.UploadBatcherOption) ClientOption {
 }
 
 // WithoutUploadBatching disables root-managed upload batching. High-level
-// storage uploads submit their commit as soon as the piece is ready.
+// storage uploads commit each copy separately and still reuse data sets.
 func WithoutUploadBatching() ClientOption {
 	return func(cfg *clientConfig) {
 		cfg.uploadBatching = false

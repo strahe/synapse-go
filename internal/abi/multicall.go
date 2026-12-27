@@ -31,6 +31,7 @@ const DefaultMaxMulticallCalls = 64
 
 var (
 	ErrInconsistentSnapshot = errors.New("inconsistent multicall snapshot")
+	ErrUnexpectedDataSetID  = fmt.Errorf("%w: unexpected data set ID", ErrInconsistentSnapshot)
 
 	multicall3Address = chain.Mainnet.Addresses().Multicall3
 	multicall3ABI     = mustParseABI(`[
