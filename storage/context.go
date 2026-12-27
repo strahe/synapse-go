@@ -873,7 +873,7 @@ func (c *contextCore) validateWritableDataSet(ctx context.Context, op string, re
 	if err := c.checkBoundWrite(*ref); err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
-	if err := checkUploadDataSet(ctx, c.dataSetReader, c.expectedPayer(), *ref); err != nil {
+	if err := checkUploadDataSet(ctx, c.dataSetReader, c.expectedPayer(), *ref, c.binding.shared); err != nil {
 		return fmt.Errorf("%s: %w", op, err)
 	}
 	return c.validateDataSet(ctx, op, ref)

@@ -70,11 +70,15 @@ func checkDirectUploadWaiter(t *testing.T, want error) {
 	waitCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	creator := make(chan error, 1)
+	type outcome struct {
+		result *storage.UploadResult
+		err    error
+	}
+	creator := make(chan outcome, 1)
 	go func() {
 		r := bytes.NewReader(bytes.Repeat([]byte("a"), 127))
-		_, err := client.Storage().UploadToContexts(t.Context(), r, []storage.StorageContext{target}, nil)
-		creator <- err
+		result, err := client.Storage().UploadToContexts(t.Context(), r, []storage.StorageContext{target}, nil)
+		creator <- outcome{result, err}
 	}()
 	synctest.Wait()
 	if creates != 1 {
@@ -111,9 +115,8 @@ func checkDirectUploadWaiter(t *testing.T, want error) {
 		t.Fatal("creator returned before the create request was released")
 	}
 	release <- struct{}{}
-	err := <-creator
-	if errors.Is(want, context.Canceled) && err != nil {
-		t.Fatalf("canceling the waiter affected the creator: %v", err)
+	if out := <-creator; out.err != nil || out.result == nil || !out.result.Complete {
+		t.Fatalf("in-flight creation: result=%+v error=%v, want a confirmed copy", out.result, out.err)
 	}
 }
 

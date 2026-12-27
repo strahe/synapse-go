@@ -52,8 +52,8 @@ type uploadBatcherConfig struct {
 type UploadBatcherOption func(*uploadBatcherConfig)
 
 // WithUploadIdleWait sets how long a batch waits without a new piece.
-// The wait starts once all transfers with the same target and access to
-// commit records have ended. Zero submits as soon as that is true.
+// The wait starts when the last compatible transfer in the batch window
+// ends. Zero submits as soon as that is true.
 func WithUploadIdleWait(wait time.Duration) UploadBatcherOption {
 	return func(cfg *uploadBatcherConfig) {
 		cfg.idleWait = wait
@@ -801,7 +801,7 @@ func (b *UploadBatcher) runFlight(flight *uploadBatchFlight) {
 		}
 		if plan.ref != nil {
 			result, err := b.commitFlight(flight, pieces, plan.target, plan.ref, nil)
-			if err != nil && b.targets.forgetTerminatedSharedDataSet(plan.state, *plan.ref, err) {
+			if err != nil && b.targets.forgetTerminatedSharedDataSet(flight.key, plan.state, *plan.ref, err) {
 				continue
 			}
 			b.finishFlight(flight, result, err)

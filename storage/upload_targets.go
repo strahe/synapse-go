@@ -69,6 +69,7 @@ const (
 type sharedUploadTarget struct {
 	clientDataSetID types.BigInt
 	ref             *DataSetRef
+	retired         *DataSetRef // Termination evidence for calls that still hold this ID.
 	refVisible      bool
 	phase           sharedUploadTargetPhase
 	needsLookup     bool
@@ -104,6 +105,7 @@ func (c *ProviderContext) findDataSetByClientDataSetID(ctx context.Context, clie
 }
 
 type uploadTargetPlan struct {
+	key             string
 	state           *sharedUploadTarget
 	target          StorageContext
 	ref             *DataSetRef
@@ -157,7 +159,25 @@ func lengthPrefixed(value string) string { return strconv.Itoa(len(value)) + ":"
 // verified termination can still retire it without mutating the caller.
 type checkedUploadTarget struct {
 	unboundUploadTarget
-	ref DataSetRef
+	state *sharedUploadTarget
+	ref   DataSetRef
+}
+
+// A different ID is usable only after the exact reference this call saw ended.
+func (c *checkedUploadTarget) expectedLocked(state *sharedUploadTarget) (*DataSetRef, error) {
+	if c == nil {
+		return nil, nil
+	}
+	if c.state != state {
+		if c.state.retired != nil && c.state.retired.Equal(c.ref) {
+			return nil, nil
+		}
+		return nil, c.ref.conflict(ErrDataSetCorrelationConflict)
+	}
+	if state.refVisible && state.ref != nil && !state.ref.Equal(c.ref) {
+		return nil, c.ref.conflict(ErrDataSetCorrelationConflict)
+	}
+	return &c.ref, nil
 }
 
 func (b *uploadTargets) checkSharedUpload(ctx context.Context, target StorageContext) (StorageContext, error) {
@@ -171,19 +191,34 @@ func (b *uploadTargets) checkSharedUpload(ctx context.Context, target StorageCon
 	}
 	ctx, release := b.lookupContext(ctx)
 	defer release()
+	var checked *checkedUploadTarget
 	for {
 		if b.closed() {
 			return nil, ErrClosed
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, uploadBatchContextError(ctx, err)
+		}
 		var snapshot uploadTargetSnapshot
 		b.mu.Lock()
 		state := b.byKey[key]
+		expected, err := checked.expectedLocked(state)
+		if err != nil {
+			b.mu.Unlock()
+			return nil, err
+		}
 		if state == nil || (state.ref == nil && !state.needsLookup) {
 			b.mu.Unlock()
+			if expected != nil {
+				return nil, expected.conflict(ErrUploadTargetPending)
+			}
 			return target, nil
 		}
 		snapshot.captureLocked(state)
 		b.mu.Unlock()
+		if expected != nil {
+			snapshot.ref, snapshot.refVisible = expected, true
+		}
 
 		ref, err := snapshot.resolve(ctx, unbound)
 		if err == nil && ref != nil {
@@ -192,8 +227,12 @@ func (b *uploadTargets) checkSharedUpload(ctx context.Context, target StorageCon
 		if b.closed() {
 			return nil, ErrClosed
 		}
-		if err != nil && (ref == nil || !b.forgetTerminatedSharedDataSet(state, *ref, err)) {
+		if err != nil && (ref == nil || !b.forgetTerminatedSharedDataSet(key, state, *ref, err)) {
 			return nil, err
+		}
+		// Keep the verified match across a concurrent publication or rotation.
+		if ref != nil {
+			checked = &checkedUploadTarget{unboundUploadTarget: unbound, state: state, ref: *ref}
 		}
 		select {
 		case <-snapshot.changed:
@@ -201,10 +240,10 @@ func (b *uploadTargets) checkSharedUpload(ctx context.Context, target StorageCon
 		default:
 		}
 		if err != nil || (ref == nil && snapshot.ref != nil) {
-			return nil, ErrUploadTargetPending
+			return nil, &targetCheckError{providerID: target.ProviderID(), cause: ErrUploadTargetPending}
 		}
-		if ref != nil && !snapshot.refVisible {
-			return &checkedUploadTarget{unboundUploadTarget: unbound, ref: *ref}, nil
+		if ref != nil {
+			return checked, nil
 		}
 		return target, nil
 	}
@@ -279,30 +318,30 @@ func (b *uploadTargets) resolveSharedDataSet(ctx context.Context, key string, un
 			return uploadTargetPlan{}, err
 		}
 		idle := state.phase == sharedUploadTargetIdle
-		var expected *DataSetRef
-		if checked != nil && checked.ref.clientDataSetID.Equal(state.clientDataSetID) {
-			expected = &checked.ref
-			if state.refVisible && state.ref != nil && !state.ref.Equal(*expected) {
-				b.mu.Unlock()
-				return uploadTargetPlan{}, expected.conflict(ErrDataSetCorrelationConflict)
-			}
+		expected, err := checked.expectedLocked(state)
+		if err != nil {
+			b.mu.Unlock()
+			return uploadTargetPlan{}, err
 		}
 		switch {
 		case idle && canLookup && state.requiresLookup():
 			state.phase = sharedUploadTargetLookingUp
-			var snapshot uploadTargetSnapshot
+			snapshot := uploadTargetSnapshot{key: key}
 			snapshot.captureLocked(state)
 			b.mu.Unlock()
-			plan, err := b.lookupSharedDataSet(ctx, state, unbound, snapshot, expected, create)
+			plan, match, err := b.lookupSharedDataSet(ctx, state, unbound, snapshot, expected, create)
 			if err != nil || plan.state != nil {
 				return plan, err
+			}
+			if match != nil {
+				checked = &checkedUploadTarget{unboundUploadTarget: unbound, state: state, ref: *match}
 			}
 		case idle && state.ref != nil:
 			ref := copyDataSetRef(*state.ref)
 			changed := state.changed
 			b.mu.Unlock()
 			target, err := resolveSharedTarget(ctx, unbound, ref)
-			if b.forgetTerminatedSharedDataSet(state, ref, err) {
+			if b.forgetTerminatedSharedDataSet(key, state, ref, err) {
 				continue
 			}
 			if err != nil {
@@ -312,12 +351,12 @@ func (b *uploadTargets) resolveSharedDataSet(ctx context.Context, key string, un
 			case <-changed:
 				continue
 			default:
-				return uploadTargetPlan{state: state, target: target, ref: &ref}, nil
+				return uploadTargetPlan{key: key, state: state, target: target, ref: &ref}, nil
 			}
 		case idle || (!create && state.phase == sharedUploadTargetCreating):
 			if expected != nil {
 				b.mu.Unlock()
-				return uploadTargetPlan{}, ErrUploadTargetPending
+				return uploadTargetPlan{}, expected.conflict(ErrUploadTargetPending)
 			}
 			plan := state.creationPlanLocked(create)
 			b.mu.Unlock()
@@ -349,7 +388,7 @@ func (s *sharedUploadTarget) requiresLookup() bool {
 
 // A missing record permits this attempt to use the original ID, but does
 // not settle any earlier authorization that the provider may still submit.
-func (b *uploadTargets) lookupSharedDataSet(ctx context.Context, state *sharedUploadTarget, unbound unboundUploadTarget, snapshot uploadTargetSnapshot, expected *DataSetRef, reserve bool) (uploadTargetPlan, error) {
+func (b *uploadTargets) lookupSharedDataSet(ctx context.Context, state *sharedUploadTarget, unbound unboundUploadTarget, snapshot uploadTargetSnapshot, expected *DataSetRef, reserve bool) (uploadTargetPlan, *DataSetRef, error) {
 	var ref *DataSetRef
 	var replace bool
 	var err error
@@ -357,14 +396,14 @@ func (b *uploadTargets) lookupSharedDataSet(ctx context.Context, state *sharedUp
 		snapshot.ref, snapshot.refVisible = expected, true
 		ref, replace, err = snapshot.lookup(ctx, unbound)
 		if err == nil && ref == nil {
-			err = ErrUploadTargetPending
+			err = expected.conflict(ErrUploadTargetPending)
 		}
 	} else {
 		ref, replace, err = b.waitSharedDataSetVisible(ctx, unbound, snapshot)
 	}
+
 	if ref != nil && terminatedSharedDataSet(*ref, err) {
 		replace = true
-		ref = nil
 	}
 	var replacementID types.BigInt
 	if replace {
@@ -375,28 +414,27 @@ func (b *uploadTargets) lookupSharedDataSet(ctx context.Context, state *sharedUp
 	state.phase = sharedUploadTargetIdle
 	defer state.notifyLocked()
 	if err != nil {
-		return uploadTargetPlan{}, err
+		return uploadTargetPlan{}, nil, err
 	}
 	if b.closed() {
-		return uploadTargetPlan{}, ErrClosed
+		return uploadTargetPlan{}, nil, ErrClosed
 	}
 	if ctx.Err() != nil {
-		return uploadTargetPlan{}, ctx.Err()
+		return uploadTargetPlan{}, nil, ctx.Err()
 	}
 	if state.changed != snapshot.changed {
-		// A second interrupted pull invalidated the in-flight lookup.
-		return uploadTargetPlan{}, nil
+		// A newer authorization invalidates publication, not this call's match.
+		return uploadTargetPlan{}, ref, nil
 	}
 	if ref == nil && !replace {
-		return state.creationPlanLocked(reserve), nil
+		return state.creationPlanLocked(reserve), nil, nil
 	}
-	state.ref = ref
-	state.refVisible = ref != nil
-	state.needsLookup = false
 	if replace {
-		state.clientDataSetID = replacementID
+		b.replaceTargetLocked(snapshot.key, state, replacementID, ref)
+	} else {
+		state.ref, state.refVisible, state.needsLookup = ref, true, false
 	}
-	return uploadTargetPlan{}, nil
+	return uploadTargetPlan{}, ref, nil
 }
 
 func (b *uploadTargets) waitSharedDataSetVisible(ctx context.Context, unbound unboundUploadTarget, snapshot uploadTargetSnapshot) (*DataSetRef, bool, error) {
@@ -408,7 +446,8 @@ func (b *uploadTargets) waitSharedDataSetVisible(ctx context.Context, unbound un
 	var lastErr error
 	for {
 		ref, consumed, err := snapshot.lookup(ctx, unbound)
-		if ref != nil || errors.Is(err, ErrDataSetCorrelationConflict) {
+		// Only a changing mapping can become consistent on the next poll.
+		if ref != nil || (errors.Is(err, ErrDataSetCorrelationConflict) && !errors.Is(err, errUnstableDataSetMapping)) {
 			return ref, consumed, err
 		}
 		if err != nil && ctx.Err() == nil {
@@ -420,7 +459,7 @@ func (b *uploadTargets) waitSharedDataSetVisible(ctx context.Context, unbound un
 			if !errors.Is(context.Cause(ctx), ErrDataSetUnavailable) {
 				return nil, false, uploadBatchContextError(ctx, ctx.Err())
 			}
-			return nil, false, fmt.Errorf("storage: data set %s is not visible: %w", snapshot.ref.DataSetID(), errors.Join(ErrDataSetUnavailable, lastErr))
+			return nil, false, snapshot.ref.conflict(fmt.Errorf("storage: data set %s is not visible: %w", snapshot.ref.DataSetID(), errors.Join(ErrDataSetUnavailable, lastErr)))
 		}
 	}
 }
@@ -469,7 +508,7 @@ func terminatedSharedDataSet(ref DataSetRef, err error) bool {
 
 // forgetTerminatedSharedDataSet reports whether an upload should retry with a
 // replacement for a terminated shared data set.
-func (b *uploadTargets) forgetTerminatedSharedDataSet(state *sharedUploadTarget, ref DataSetRef, err error) bool {
+func (b *uploadTargets) forgetTerminatedSharedDataSet(key string, state *sharedUploadTarget, ref DataSetRef, err error) bool {
 	if !terminatedSharedDataSet(ref, err) {
 		return false
 	}
@@ -482,19 +521,21 @@ func (b *uploadTargets) forgetTerminatedSharedDataSet(state *sharedUploadTarget,
 	if b.closed() {
 		return false
 	}
-	if state.phase != sharedUploadTargetIdle {
-		return true
+	if b.byKey[key] != state {
+		return state.retired != nil && state.retired.Equal(ref)
 	}
-	if !state.clientDataSetID.Equal(ref.clientDataSetID) {
-		return state.ref == nil || !state.ref.Equal(ref)
-	}
-	if state.refVisible && (state.ref == nil || !state.ref.Equal(ref)) {
+	if !state.clientDataSetID.Equal(ref.clientDataSetID) || (state.refVisible && (state.ref == nil || !state.ref.Equal(ref))) {
 		return false
 	}
-	state.ref = nil
-	state.refVisible = false
-	state.needsLookup = false
-	state.clientDataSetID = clientDataSetID
-	state.notifyLocked()
+	if state.phase == sharedUploadTargetIdle {
+		b.replaceTargetLocked(key, state, clientDataSetID, copyDataSetRefPtr(&ref))
+		state.notifyLocked()
+	}
 	return true
+}
+
+// Old callers retain the evidence for their ID without keeping a history.
+func (b *uploadTargets) replaceTargetLocked(key string, state *sharedUploadTarget, id types.BigInt, retired *DataSetRef) {
+	state.retired = retired
+	b.byKey[key] = &sharedUploadTarget{clientDataSetID: id, changed: make(chan struct{})}
 }

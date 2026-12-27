@@ -108,7 +108,7 @@ func TestPrepareValidatesEffectiveTargetBeforeFunding(t *testing.T) {
 		{name: "missing metadata", wantErr: ErrDataSetUnavailable},
 		{name: "shared metadata mismatch", shared: true, metadata: map[string]string{"source": "other"}, wantErr: ErrDataSetCorrelationConflict},
 		{name: "shared terminated", shared: true, ended: true, metadata: map[string]string{"read": "restricted"}},
-		{name: "shared terminated wrong identity", shared: true, ended: true, wrongIdentity: true, metadata: map[string]string{}, wantErr: ErrInvalidArgument},
+		{name: "shared terminated wrong identity", shared: true, ended: true, wrongIdentity: true, metadata: map[string]string{}, wantErr: ErrDataSetCorrelationConflict},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, b, _, _, ref := prepareSharedFixture(t)

@@ -79,8 +79,8 @@ func (t uploadTargetSnapshot) lookup(ctx context.Context, target unboundUploadTa
 	}
 	if err != nil {
 		err = fmt.Errorf("recover shared data set: %w", err)
-		if t.ref != nil && errors.Is(err, ErrDataSetCorrelationConflict) {
-			err = t.ref.conflict(err)
+		if errors.Is(err, ErrDataSetCorrelationConflict) {
+			err = &targetCheckError{providerID: target.ProviderID(), cause: err}
 		}
 	}
 	if !found {

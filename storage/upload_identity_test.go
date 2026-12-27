@@ -170,11 +170,45 @@ func TestSharedUploadRejectsConflictingTermination(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.targets.byKey[key] = &sharedUploadTarget{ref: &ref, refVisible: true, changed: make(chan struct{})}
-	if _, err := b.targets.checkSharedUpload(t.Context(), target); !errors.Is(err, ErrInvalidArgument) {
+	if _, err := b.targets.checkSharedUpload(t.Context(), target); !errors.Is(err, ErrDataSetCorrelationConflict) || errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("termination on another target: %v", err)
 	}
 	record.ClientDataSetID = ref.ClientDataSetID()
+	record.DataSetID = testID(43)
+	if _, err := b.targets.checkSharedUpload(t.Context(), target); !errors.Is(err, ErrDataSetCorrelationConflict) {
+		t.Fatalf("termination on another data set: %v", err)
+	}
+	record.DataSetID = ref.DataSetID()
 	if _, err := b.targets.checkSharedUpload(t.Context(), target); err != nil {
 		t.Fatalf("matching termination should allow replacement: %v", err)
+	}
+}
+
+func TestSharedUploadRejectsIdentityChangeBeforeCommit(t *testing.T) {
+	for _, mode := range []string{"direct", "batched"} {
+		t.Run(mode, func(t *testing.T) {
+			var opts Options
+			if mode == "batched" {
+				opts.UploadBatcher = chainCheckUploadBatcher(t)
+			}
+			svc := mustNewService(t, opts)
+			sp := newDirectUploadSP(t, 58)
+			sp.upload(t, svc, sp.target, 'a', true)
+			active := *sp.reader.info
+			sp.reader.snapshotFn = func(context.Context, types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
+				return &active, map[string]string{}, nil
+			}
+			sp.reader.infoFn = func(context.Context, types.BigInt) (*warmstorage.DataSetInfo, error) {
+				changed := active
+				changed.Payer = common.HexToAddress("0xbad")
+				return &changed, nil
+			}
+			out := awaitPipeline(t, startDirectUpload(t.Context(), svc, 'b', sp.target))
+			commit, ok := errors.AsType[*CommitError](out.err)
+			if !ok || !errors.Is(out.err, ErrDataSetCorrelationConflict) || errors.Is(out.err, ErrInvalidArgument) ||
+				len(commit.FailedAttempts) != 1 || commit.FailedAttempts[0].Submission != nil || len(sp.writes) != 1 {
+				t.Fatalf("error=%v writes=%d, want a shared identity conflict before submission", out.err, len(sp.writes))
+			}
+		})
 	}
 }

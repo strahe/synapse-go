@@ -77,8 +77,9 @@ type PrepareResult struct {
 // A terminated shared target is priced as a new data set. An explicitly bound
 // terminated target returns [DataSetPDPPaymentTerminatedError].
 // [ErrUploadTargetPending] means the target is not yet stable enough to price.
-// After a failed creation, a successful lookup with no match prices a new
-// data set. This does not establish that retrying the upload is safe.
+// If creation fails without a known data-set reference, a lookup with no
+// match prices a new data set. This does not establish that retrying the
+// upload is safe.
 func (s *Service) Prepare(ctx context.Context, opts *PrepareOptions) (*PrepareResult, error) {
 	if err := s.checkInit(); err != nil {
 		return nil, err
@@ -344,7 +345,7 @@ func (s *Service) prepareBinding(ctx context.Context, bound *DataSetContext, cos
 		return bound, bound.core.checkBoundWrite(ref)
 	}
 	read := func(reader any) (*warmstorage.DataSetInfo, map[string]string, error) {
-		info, md, err := ref.readUploadSnapshot(ctx, reader, s.payerAddr)
+		info, md, err := ref.readUploadSnapshot(ctx, reader, s.payerAddr, cost.shared)
 		if cost.shared && terminatedSharedDataSet(ref, err) {
 			return nil, nil, nil
 		}

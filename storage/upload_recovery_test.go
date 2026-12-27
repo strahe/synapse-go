@@ -7,6 +7,7 @@ import (
 	"io"
 	"math/big"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -40,6 +41,9 @@ func TestUploadRecoveryAfterLostCreateResponse(t *testing.T) {
 				return info
 			}},
 			{name: "unverified conflict", readErr: ErrDataSetCorrelationConflict, wantErr: ErrDataSetCorrelationConflict},
+			{name: "not found with conflict", readErr: errors.Join(warmstorage.ErrNotFound, ErrDataSetCorrelationConflict), wantErr: ErrDataSetCorrelationConflict},
+			{name: "not found with RPC failure", readErr: errors.Join(warmstorage.ErrNotFound, rpcErr), wantErr: rpcErr},
+			{name: "not found with cancellation", readErr: errors.Join(warmstorage.ErrNotFound, context.Canceled), wantErr: context.Canceled},
 			{name: "reader unavailable", readErr: ErrUninitialized, wantErr: ErrUninitialized},
 			{name: "RPC failure", readErr: rpcErr, wantErr: rpcErr},
 			{name: "changed mapping", readErr: errors.Join(warmstorage.ErrNotFound, fwssrecovery.ErrMappingChanged), wantErr: ErrDataSetCorrelationConflict},
@@ -123,6 +127,97 @@ func TestUploadRecoveryAfterLostCreateResponse(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestQueuedUploadWaitsForStableMapping(t *testing.T) {
+	for _, mode := range []string{"direct", "batched"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var batcher *UploadBatcher
+				if mode == "batched" {
+					batcher = chainCheckUploadBatcher(t)
+				}
+				svc := mustNewService(t, Options{UploadBatcher: batcher})
+				sp := newDirectUploadSP(t, 58)
+				release := make(chan struct{})
+				sp.confirmCreate = release
+				sp.reader.findFn = func(context.Context, common.Address, types.BigInt) (*warmstorage.DataSetInfo, error) {
+					if sp.reader.findCalls == 1 {
+						return nil, errors.Join(warmstorage.ErrNotFound, fwssrecovery.ErrMappingChanged)
+					}
+					return sp.reader.info, nil
+				}
+				first := startDirectUpload(t.Context(), svc, 'a', sp.target)
+				synctest.Wait()
+				second := startDirectUpload(t.Context(), svc, 'b', sp.target)
+				synctest.Wait()
+				start := time.Now()
+				close(release)
+				if out := awaitPipeline(t, first); out.err != nil {
+					t.Fatal(out.err)
+				}
+				if out := <-second; out.err != nil || sp.reader.findCalls != 2 || len(sp.writes) != 2 || sp.writes[1].create {
+					t.Fatalf("expected an append after rechecking the mapping, reads=%d writes=%d err=%v", sp.reader.findCalls, len(sp.writes), out.err)
+				}
+				if time.Since(start) < svc.uploadTargets().pollInterval {
+					t.Fatal("retried the mapping before the visibility polling interval")
+				}
+			})
+		})
+	}
+}
+
+func TestSerialUploadDoesNotPollAfterPreflight(t *testing.T) {
+	for _, mode := range []string{"direct", "batched"} {
+		for _, source := range []string{"nonce", "provider"} {
+			t.Run(mode+"/"+source, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var b *UploadBatcher
+					if mode == "batched" {
+						b = chainCheckUploadBatcher(t)
+					}
+					svc := mustNewService(t, Options{UploadBatcher: b})
+					sp := newDirectUploadSP(t, 58)
+					if source == "nonce" {
+						sp.reader.addedFn = recordedPieces(158, 1)
+						sp.client.waitForCreateAndAddFn = func(context.Context, string, time.Duration) (*pdp.AddPiecesStatus, error) {
+							return nil, io.ErrUnexpectedEOF
+						}
+					}
+					sp.upload(t, svc, sp.target, 'a', true)
+					sp.reader.findFn = func(context.Context, common.Address, types.BigInt) (*warmstorage.DataSetInfo, error) {
+						if sp.reader.findCalls == 2 {
+							return nil, errors.Join(warmstorage.ErrNotFound, fwssrecovery.ErrMappingChanged)
+						}
+						return sp.reader.info, nil
+					}
+					out := <-startDirectUpload(t.Context(), svc, 'b', sp.target)
+					if !errors.Is(out.err, ErrDataSetCorrelationConflict) || sp.reader.findCalls != 2 || len(sp.writes) != 1 {
+						t.Fatalf("error=%v reads=%d writes=%d, want conflict without polling or appending", out.err, sp.reader.findCalls, len(sp.writes))
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestVisibilityTimeoutStopsReplacement(t *testing.T) {
+	for _, err := range []error{warmstorage.ErrNotFound, errors.Join(warmstorage.ErrNotFound, fwssrecovery.ErrMappingChanged)} {
+		t.Run(err.Error(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sp := newDirectUploadSP(t, 12)
+				sp.reader.findInfo = nil
+				sp.reader.findErr = err
+				ref := testCommitDataSetRef(12, 112)
+				snapshot := uploadTargetSnapshot{ref: &ref, lookupID: &ref.clientDataSetID}
+				targets := newUploadTargets(t.Context(), time.Second, 3*time.Second)
+				_, _, err := targets.waitSharedDataSetVisible(t.Context(), sp.target, snapshot)
+				if !errors.Is(err, ErrDataSetUnavailable) || !isTargetCheckError(err) || sp.reader.findCalls < 2 {
+					t.Fatalf("expected a target check timeout after polling, reads=%d err=%v", sp.reader.findCalls, err)
+				}
+			})
+		})
 	}
 }
 

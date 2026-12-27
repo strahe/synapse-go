@@ -488,7 +488,7 @@ func (r *ServiceResolver) selectWithRetry(ctx context.Context, opts SelectUpload
 // Discovery can span blocks. Confirm the selected record and metadata together.
 func (r *ServiceResolver) confirmSelection(ctx context.Context, target resolvedUploadContext) error {
 	ref := target.DataSet
-	_, metadata, err := ref.readUploadSnapshot(ctx, r.warmStorage, r.payer)
+	_, metadata, err := ref.readUploadSnapshot(ctx, r.warmStorage, r.payer, false)
 	if err != nil {
 		return &targetCheckError{
 			providerID: ref.ProviderID(),

@@ -82,14 +82,22 @@ func (s *Service) loadDataSetCost(ctx context.Context, payer common.Address, blo
 	if err != nil {
 		return fmt.Errorf("read FWSS record: %w", err)
 	}
-	if err := validateUploadRecord(id, info); err != nil && (!target.shared || !ended) {
-		return err
+	if target.shared {
+		if err := checkRecordID(info, id, true); err != nil {
+			return err
+		}
+	} else if info == nil || !info.DataSetID.Equal(id) {
+		return fmt.Errorf("FWSS reader returned no matching record for data set %s", id)
 	}
-	if err := validateDataSetIdentity(info, payer, ref.Provider.ID, target.clientID); err != nil {
+	if !target.shared || !ended {
+		if err := validateUploadTerms(id, info.PDPEndEpoch, info.HasDefaultStorageTerms()); err != nil {
+			return err
+		}
+	}
+	if err := validateDataSetIdentity(info, payer, ref.Provider.ID, target.clientID, target.shared); err != nil {
 		return err
 	}
 	if ended {
-		// The batcher replaces a terminated shared data set on the next upload.
 		ref.DataSetID = nil
 		return nil
 	}
@@ -129,14 +137,18 @@ func (s *Service) loadDataSetCost(ctx context.Context, payer common.Address, blo
 	return nil
 }
 
-func validateDataSetIdentity(info *warmstorage.DataSetInfo, payer common.Address, providerID types.BigInt, clientID *types.BigInt) error {
+func validateDataSetIdentity(info *warmstorage.DataSetInfo, payer common.Address, providerID types.BigInt, clientID *types.BigInt, shared bool) error {
+	kind := ErrInvalidArgument
+	if shared {
+		kind = ErrDataSetCorrelationConflict
+	}
 	switch {
 	case info.Payer != payer:
-		return fmt.Errorf("%w: data set is not owned by payer %s", ErrInvalidArgument, payer)
+		return fmt.Errorf("%w: data set is not owned by payer %s", kind, payer)
 	case !providerID.IsZero() && !providerID.Equal(info.ProviderID):
-		return fmt.Errorf("%w: provider ID does not match data set", ErrInvalidArgument)
+		return fmt.Errorf("%w: provider ID does not match data set", kind)
 	case clientID != nil && !clientID.Equal(info.ClientDataSetID):
-		return fmt.Errorf("%w: client data set ID does not match data set", ErrInvalidArgument)
+		return fmt.Errorf("%w: client data set ID does not match data set", kind)
 	}
 	return nil
 }

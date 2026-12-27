@@ -258,10 +258,15 @@ func TestPrepareOnlyReplacesMatchingTerminatedTarget(t *testing.T) {
 	reader.info.PDPEndEpoch = 999
 	reader.info.ClientDataSetID = types.NewBigInt(9999)
 	opts := &PrepareOptions{PieceSizes: []uint64{127}, Contexts: []StorageContext{target}}
-	if result, err := svc.Prepare(t.Context(), opts); result != nil || !errors.Is(err, ErrInvalidArgument) {
+	if result, err := svc.Prepare(t.Context(), opts); result != nil || !errors.Is(err, ErrDataSetCorrelationConflict) || errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("mismatched target result=%+v err=%v", result, err)
 	}
 	reader.info.ClientDataSetID = ref.ClientDataSetID()
+	reader.info.DataSetID = testID(43)
+	if result, err := svc.Prepare(t.Context(), opts); result != nil || !errors.Is(err, ErrDataSetCorrelationConflict) {
+		t.Fatalf("wrong data set result=%+v err=%v", result, err)
+	}
+	reader.info.DataSetID = ref.DataSetID()
 	reader.err = errors.New("RPC unavailable")
 	if result, err := svc.Prepare(t.Context(), opts); result != nil || !errors.Is(err, reader.err) {
 		t.Fatalf("leaf read failure result=%+v err=%v", result, err)

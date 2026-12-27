@@ -110,6 +110,14 @@ var errMissingSnapshotReader = &targetCheckError{
 }
 
 func readDataSetSnapshot(ctx context.Context, reader any, id types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
+	info, md, err := fetchDataSetSnapshot(ctx, reader, id)
+	if err == nil && !info.DataSetID.Equal(id) {
+		return nil, nil, &targetCheckError{cause: fmt.Errorf("%w: incomplete snapshot for data set %s", ErrDataSetUnavailable, id)}
+	}
+	return info, md, err
+}
+
+func fetchDataSetSnapshot(ctx context.Context, reader any, id types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
 	r, ok := reader.(DataSetSnapshotReader)
 	if !ok || normalizeOptional(r) == nil {
 		return nil, nil, fmt.Errorf("%w for data set %s", errMissingSnapshotReader, id)
@@ -118,7 +126,7 @@ func readDataSetSnapshot(ctx context.Context, reader any, id types.BigInt) (*war
 	if err != nil {
 		return nil, nil, fmt.Errorf("read data set %s: %w", id, err)
 	}
-	if info == nil || !info.DataSetID.Equal(id) || md == nil {
+	if info == nil || md == nil {
 		return nil, nil, &targetCheckError{cause: fmt.Errorf("%w: incomplete snapshot for data set %s", ErrDataSetUnavailable, id)}
 	}
 	return info, md, nil
@@ -128,6 +136,7 @@ func readDataSetSnapshot(ctx context.Context, reader any, id types.BigInt) (*war
 // A negative write decision survives opening the data set for reads.
 type dataSetBinding struct {
 	payer       common.Address
+	shared      bool
 	endEpoch    types.Epoch
 	unsupported bool
 }
@@ -207,12 +216,12 @@ func (ref DataSetRef) checkWriteTerms(end types.Epoch, defaultTerms bool) error 
 	return ref.conflict(err)
 }
 
-func (ref DataSetRef) readUploadSnapshot(ctx context.Context, reader any, payer common.Address) (*warmstorage.DataSetInfo, map[string]string, error) {
-	info, md, err := readDataSetSnapshot(ctx, reader, ref.dataSetID)
+func (ref DataSetRef) readUploadSnapshot(ctx context.Context, reader any, payer common.Address, shared bool) (*warmstorage.DataSetInfo, map[string]string, error) {
+	info, md, err := fetchDataSetSnapshot(ctx, reader, ref.dataSetID)
 	if err != nil {
 		return nil, nil, ref.uploadReadError(ctx, err)
 	}
-	if err := ref.verifyUploadRecord(info, payer); err != nil {
+	if err := ref.verifyUploadRecord(info, payer, shared); err != nil {
 		return nil, nil, err
 	}
 	return info, md, nil
@@ -222,14 +231,15 @@ func (ref DataSetRef) uploadReadError(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
-	if errors.Is(err, warmstorage.ErrNotFound) || errors.Is(err, ErrDataSetUnavailable) || errors.Is(err, iabi.ErrInconsistentSnapshot) {
+	if errors.Is(err, warmstorage.ErrNotFound) || errors.Is(err, ErrDataSetUnavailable) ||
+		errors.Is(err, ErrDataSetCorrelationConflict) || errors.Is(err, iabi.ErrInconsistentSnapshot) {
 		return ref.conflict(err)
 	}
 	return err
 }
 
-func (ref DataSetRef) verifyUploadRecord(info *warmstorage.DataSetInfo, payer common.Address) error {
-	if err := ref.validateIdentity(info, payer); err != nil {
+func (ref DataSetRef) verifyUploadRecord(info *warmstorage.DataSetInfo, payer common.Address, shared bool) error {
+	if err := ref.checkIdentity(info, payer, shared); err != nil {
 		return ref.conflict(fmt.Errorf("validate data set %s: %w", ref.dataSetID, err))
 	}
 	return ref.checkWriteTerms(info.PDPEndEpoch, info.HasDefaultStorageTerms())
@@ -245,11 +255,15 @@ func (c *DataSetContext) resolveTransfer(ctx context.Context) (*DataSetContext, 
 		}
 		return c, nil
 	}
-	info, md, err := c.ref.readUploadSnapshot(ctx, c.core.dataSetReader, c.core.payer)
+	return c.bindTransfer(ctx, false)
+}
+
+func (c *DataSetContext) bindTransfer(ctx context.Context, shared bool) (*DataSetContext, error) {
+	info, md, err := c.ref.readUploadSnapshot(ctx, c.core.dataSetReader, c.core.payer, shared)
 	if err != nil {
 		return nil, err
 	}
-	target, err := (&ProviderContext{core: c.core}).bindSnapshot(c.ref, md, dataSetBinding{payer: info.Payer})
+	target, err := (&ProviderContext{core: c.core}).bindSnapshot(c.ref, md, dataSetBinding{payer: info.Payer, shared: shared})
 	if err != nil {
 		return nil, c.ref.conflict(err)
 	}
@@ -257,13 +271,17 @@ func (c *DataSetContext) resolveTransfer(ctx context.Context) (*DataSetContext, 
 }
 
 func (ref DataSetRef) validateIdentity(info *warmstorage.DataSetInfo, payer common.Address) error {
-	if info == nil || !info.DataSetID.Equal(ref.dataSetID) {
-		return fmt.Errorf("%w: no matching record", ErrDataSetUnavailable)
+	return ref.checkIdentity(info, payer, false)
+}
+
+func (ref DataSetRef) checkIdentity(info *warmstorage.DataSetInfo, payer common.Address, shared bool) error {
+	if err := checkRecordID(info, ref.dataSetID, shared); err != nil {
+		return err
 	}
 	if payer == (common.Address{}) {
 		payer = info.Payer
 	}
-	return validateDataSetIdentity(info, payer, ref.providerID, &ref.clientDataSetID)
+	return validateDataSetIdentity(info, payer, ref.providerID, &ref.clientDataSetID, shared)
 }
 
 func (c *DataSetContext) bindReadMode(info *warmstorage.DataSetInfo, md map[string]string) (*DataSetContext, error) {
@@ -360,7 +378,11 @@ func resolveSharedTarget(ctx context.Context, parent unboundUploadTarget, ref Da
 	if err != nil {
 		return nil, err
 	}
-	target, err = resolveUploadTarget(ctx, target, parent.ContextIdentity().Payer)
+	if ds, ok := target.(*DataSetContext); ok {
+		target, err = ds.bindTransfer(ctx, true)
+	} else {
+		err = checkUploadDataSet(ctx, target.dataSetReader(), parent.ContextIdentity().Payer, ref, true)
+	}
 	if err != nil {
 		return nil, err
 	}

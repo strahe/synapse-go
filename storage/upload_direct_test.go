@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -52,6 +53,53 @@ func TestDirectUploadSharesDataSetsWithinTheReceivingService(t *testing.T) {
 	sp.upload(t, nil, a, 'g', false)
 	*sp.reader.info = second
 	sp.upload(t, nil, b, 'h', false)
+}
+
+func TestDirectUploadSkipsRecoveryAfterLocalValidationFailure(t *testing.T) {
+	for _, mode := range []string{"service", "standalone"} {
+		t.Run(mode, func(t *testing.T) {
+			sp := newDirectUploadSP(t, 58)
+			sp.reader.findInfo, sp.reader.findErr = nil, io.ErrUnexpectedEOF
+			var svc *Service
+			if mode == "service" {
+				svc = mustNewService(t, Options{})
+			}
+			sp.uploadInvalidMetadata(t, svc)
+			sp.upload(t, svc, sp.target, 'b', true)
+			if sp.reader.findCalls != 0 {
+				t.Fatalf("lookups = %d, want none for an unsent create", sp.reader.findCalls)
+			}
+		})
+	}
+}
+
+func (sp *directUploadSP) uploadInvalidMetadata(t *testing.T, svc *Service) {
+	t.Helper()
+	data := bytes.NewReader(bytes.Repeat([]byte{'b'}, 127))
+	invalid := map[string]string{"a": "1", "b": "2", "c": "3", "d": "4"}
+	var err error
+	if svc == nil {
+		_, err = sp.target.Upload(t.Context(), data, &ContextUploadOptions{PieceMetadata: invalid})
+	} else {
+		_, err = svc.UploadToContexts(t.Context(), data, []StorageContext{sp.target}, &UploadToContextsOptions{PieceMetadata: invalid})
+	}
+	if _, ok := errors.AsType[*CommitError](err); !ok || len(sp.writes) != 0 {
+		t.Fatalf("expected local commit failure, got %v and %d writes", err, len(sp.writes))
+	}
+}
+
+func TestDirectUploadChecksForDataSetAfterProviderRejection(t *testing.T) {
+	sp := newDirectUploadSP(t, 58)
+	sp.client.createAndAddFn = func(context.Context, common.Address, []pdp.AddPieceInput, []byte) (*pdp.CreateDataSetResult, error) {
+		return nil, pdp.ErrTxRejected
+	}
+	sp.reader.findInfo, sp.reader.findErr = nil, io.ErrUnexpectedEOF
+	for _, want := range []error{pdp.ErrTxRejected, io.ErrUnexpectedEOF} {
+		_, err := sp.target.Upload(t.Context(), bytes.NewReader(bytes.Repeat([]byte{'a'}, 127)), nil)
+		if !errors.Is(err, want) {
+			t.Fatalf("upload error = %v, want %v", err, want)
+		}
+	}
 }
 
 func TestDirectUploadStandaloneProviderRetriesAfterTermination(t *testing.T) {
@@ -125,6 +173,32 @@ func TestDirectUploadReusesTargetsInReverseOrder(t *testing.T) {
 			sp.checkPullCommit(t)
 		}
 	})
+}
+
+func TestDirectUploadPreservesPullRecoveryAcrossUnsentCommits(t *testing.T) {
+	svc := mustNewService(t, Options{})
+	primary, secondary := newDirectUploadSP(t, 58), newDirectUploadSP(t, 12)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := svc.UploadToContexts(ctx, bytes.NewReader(bytes.Repeat([]byte{'a'}, 127)), []StorageContext{primary.target, secondary.target}, &UploadToContextsOptions{
+		OnCopyComplete: func(types.BigInt, cid.Cid) { cancel() },
+	})
+	if (err != nil && !errors.Is(err, context.Canceled)) || len(secondary.pulls) != 1 || len(secondary.writes) != 0 {
+		t.Fatalf("expected cancellation after the pull but before the secondary commit, got %v", err)
+	}
+	id, err := decodeCreateAndAddIdentity("test", secondary.pulls[0].ExtraData, testPayer(), false, ReadPublic)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	secondary.reader.findInfo, secondary.reader.findErr = nil, warmstorage.ErrNotFound
+	secondary.uploadInvalidMetadata(t, svc)
+	if !secondary.reader.gotClientDataSetID.Equal(*id) {
+		t.Fatalf("lookup ID = %s, want %s from pull", secondary.reader.gotClientDataSetID, id)
+	}
+	secondary.reader.info.ClientDataSetID = *id
+	secondary.reader.findInfo, secondary.reader.findErr = secondary.reader.info, nil
+	secondary.upload(t, svc, secondary.target, 'b', false)
 }
 
 func TestDirectUploadRecoversInterruptedPull(t *testing.T) {

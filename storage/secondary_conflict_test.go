@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,12 +11,101 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ipfs/go-cid"
 
+	"github.com/strahe/synapse-go/internal/fwssrecovery"
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/types"
 	"github.com/strahe/synapse-go/warmstorage"
 )
+
+func TestUploadSecondaryRecoveryAfterLostCreateResponse(t *testing.T) {
+	mappingChanged := errors.Join(warmstorage.ErrNotFound, fwssrecovery.ErrMappingChanged)
+	for _, batched := range []bool{false, true} {
+		for _, tc := range []struct {
+			name           string
+			preflightMatch bool
+			readErr        error
+			wantErr        error
+			replacements   int
+		}{
+			{"wrong provider", false, nil, ErrDataSetCorrelationConflict, 0},
+			{"snapshot conflict", true, ErrDataSetCorrelationConflict, ErrDataSetCorrelationConflict, 0},
+			{"changed mapping", false, mappingChanged, ErrDataSetCorrelationConflict, 0},
+			{"disappeared", true, warmstorage.ErrNotFound, ErrUploadTargetPending, 0},
+			{"RPC failure", false, io.ErrUnexpectedEOF, io.ErrUnexpectedEOF, 1},
+		} {
+			t.Run(fmt.Sprintf("%s/batched=%t", tc.name, batched), func(t *testing.T) {
+				primary, secondary, spare := newDirectUploadSP(t, 58), newDirectUploadSP(t, 12), newDirectUploadSP(t, 24)
+				resolver := &fakeResolver{
+					contexts:     []StorageContext{primary.target, secondary.target},
+					replacements: []StorageContext{spare.target},
+				}
+				signer := &atomicStorageSigner{StorageSigner: mustTestSigner(t)}
+				opts := Options{Resolver: resolver, MaxSecondaryAttempts: 2}
+				if batched {
+					opts.UploadBatcher = mustUploadBatcher(t, serviceTestIdentity(), signer, WithUploadIdleWait(0))
+				} else {
+					primary.target.core.signer, secondary.target.core.signer, spare.target.core.signer = signer, signer, signer
+				}
+				svc := mustNewService(t, opts)
+
+				create := secondary.client.createAndAddFn
+				secondary.client.createAndAddFn = func(ctx context.Context, addr common.Address, pieces []pdp.AddPieceInput, auth []byte) (*pdp.CreateDataSetResult, error) {
+					_, _ = create(ctx, addr, pieces, auth)
+					return nil, io.ErrUnexpectedEOF
+				}
+				first := awaitPipeline(t, startDirectUpload(t.Context(), svc, 'a', secondary.target))
+				if !errors.Is(first.err, io.ErrUnexpectedEOF) || len(secondary.writes) != 1 {
+					t.Fatalf("expected a lost create response, got %v", first.err)
+				}
+				secondary.client.createAndAddFn = create
+				signaturesPerCreate := signer.calls.Swap(0)
+
+				reader := secondary.reader
+				if !tc.preflightMatch {
+					reader.findInfo, reader.findErr = nil, warmstorage.ErrNotFound
+				}
+				result, err := svc.Upload(t.Context(), bytes.NewReader(bytes.Repeat([]byte{'b'}, 127)), &UploadOptions{
+					Copies: 2,
+					OnStored: func(types.BigInt, cid.Cid) {
+						if errors.Is(tc.readErr, ErrDataSetCorrelationConflict) {
+							reader.snapshotFn = func(context.Context, types.BigInt) (*warmstorage.DataSetInfo, map[string]string, error) {
+								return nil, nil, fmt.Errorf("custom reader: %w", tc.readErr)
+							}
+							return
+						}
+						reader.findInfo, reader.findErr = nil, tc.readErr
+						if tc.readErr == nil {
+							reader.info.ProviderID = testID(13)
+							reader.findInfo = reader.info
+						}
+					},
+				})
+				if err != nil || result.SuccessCount() == 0 || len(result.FailedAttempts) != 1 ||
+					result.Copies[0].Role != CopyRolePrimary || !result.Copies[0].ProviderID.Equal(primary.target.ProviderID()) {
+					t.Fatalf("expected primary success and one failed attempt, got %+v, %v", result, err)
+				}
+				if f := result.FailedAttempts[0]; f.Role != CopyRoleSecondary || f.Stage != CopyStagePresign ||
+					!f.ProviderID.Equal(secondary.target.ProviderID()) || !errors.Is(f.Err, tc.wantErr) {
+					t.Errorf("failure=%+v, want secondary presign failure: %v", f, tc.wantErr)
+				}
+				if len(secondary.pulls) != 0 || len(secondary.writes) != 1 {
+					t.Error("unexpected secondary pull or write")
+				}
+				if calls := signer.calls.Load(); tc.replacements == 0 && calls != signaturesPerCreate {
+					t.Errorf("signatures=%d, want %d for the primary alone", calls, signaturesPerCreate)
+				}
+				if resolver.replacementCalls != tc.replacements || len(spare.writes) != tc.replacements ||
+					result.SuccessCount() != 1+tc.replacements || result.Complete != (tc.replacements == 1) {
+					t.Errorf("replacements=%d spare writes=%d copies=%d complete=%t, want %d replacements",
+						resolver.replacementCalls, len(spare.writes), result.SuccessCount(), result.Complete, tc.replacements)
+				}
+			})
+		}
+	}
+}
 
 func TestUploadSecondaryConflictAfterStore(t *testing.T) {
 	changeTerms := func(r *fakeFWSSDataSetReader) { r.info.StorageTermsID = nil }

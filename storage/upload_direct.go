@@ -28,26 +28,39 @@ func (p *uploadPipeline) releasePull(plan *uploadTargetPlan, sent bool) {
 		return
 	}
 	b := p.service.uploadTargets()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if p.service.uploadBatcher != nil {
-		// A batched pull only borrows the ID. A concurrent batch owns
-		// any active creation and must publish its own result.
-		if sent && (plan.state.phase == sharedUploadTargetIdle || plan.state.phase == sharedUploadTargetLookingUp) && plan.state.ref == nil && plan.state.clientDataSetID.Equal(plan.clientDataSetID) {
-			plan.state.needsLookup = true
-			plan.state.notifyLocked()
-		}
+	if p.service.uploadBatcher == nil {
+		b.releaseDirectCreate(plan.state, sent)
 		return
 	}
-	plan.state.phase = sharedUploadTargetIdle
-	plan.state.needsLookup = sent || plan.state.needsLookup
-	plan.state.notifyLocked()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// A batched pull only borrows the ID. A concurrent batch owns
+	// any active creation and must publish its own result.
+	if sent && (plan.state.phase == sharedUploadTargetIdle || plan.state.phase == sharedUploadTargetLookingUp) && plan.state.ref == nil && plan.state.clientDataSetID.Equal(plan.clientDataSetID) {
+		plan.state.needsLookup = true
+		plan.state.notifyLocked()
+	}
+}
+
+func (b *uploadTargets) releaseDirectCreate(state *sharedUploadTarget, pullSent bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	state.phase = sharedUploadTargetIdle
+	state.needsLookup = pullSent || state.needsLookup
+	state.notifyLocked()
 }
 
 func (b *uploadTargets) commitDirect(ctx context.Context, plan uploadTargetPlan, req CommitRequest) (result *CommitResult, submission *CommitSubmission, err error) {
 	id := plan.createID()
+	request := commitRequest{CommitRequest: req, clientDataSetID: id}
 	if id != nil {
+		var submitting bool
+		request.onSubmitting = func(CommitSubmission) { submitting = true }
 		defer func() {
+			if !submitting && unsentCommit(submission, err) {
+				b.releaseDirectCreate(plan.state, len(req.ExtraData) > 0)
+				return
+			}
 			err = b.finishSharedCreate(plan.state, *id, plan.target.ProviderID(), result, err)
 			if err != nil {
 				result = nil
@@ -60,7 +73,7 @@ func (b *uploadTargets) commitDirect(ctx context.Context, plan uploadTargetPlan,
 	if b.closed() {
 		return nil, nil, ErrClosed
 	}
-	submission, err = plan.target.submitCommit(ctx, commitRequest{CommitRequest: req, clientDataSetID: id})
+	submission, err = plan.target.submitCommit(ctx, request)
 	if err != nil {
 		return nil, submission, err
 	}
@@ -71,12 +84,15 @@ func (b *uploadTargets) commitDirect(ctx context.Context, plan uploadTargetPlan,
 	return result, submission, err
 }
 
+func unsentCommit(submission *CommitSubmission, err error) bool {
+	if err == nil || submission != nil {
+		return false
+	}
+	_, uncertain := errors.AsType[*CommitRecoveryError](err)
+	return !uncertain
+}
+
 func (b *uploadTargets) retireUnsent(plan uploadTargetPlan, submission *CommitSubmission, err error) bool {
-	if err == nil || plan.state == nil || plan.ref == nil || submission != nil {
-		return false
-	}
-	if _, uncertain := errors.AsType[*CommitRecoveryError](err); uncertain {
-		return false
-	}
-	return b.forgetTerminatedSharedDataSet(plan.state, *plan.ref, err)
+	return plan.state != nil && plan.ref != nil && unsentCommit(submission, err) &&
+		b.forgetTerminatedSharedDataSet(plan.key, plan.state, *plan.ref, err)
 }

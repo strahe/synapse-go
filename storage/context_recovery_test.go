@@ -345,7 +345,9 @@ func TestConsumedClientDataSetIDRequiresMatchingChainEvidence(t *testing.T) {
 	if !consumedClientDataSetID(err, payer, id) {
 		t.Fatal("wrapped consumption evidence was lost")
 	}
-	if consumedClientDataSetID(err, common.Address{1}, id) || consumedClientDataSetID(err, payer, types.NewBigInt(8)) ||
+	if consumedClientDataSetID(errors.Join(err, ErrDataSetCorrelationConflict), payer, id) ||
+		consumedClientDataSetID(errors.Join(err, io.ErrUnexpectedEOF), payer, id) ||
+		consumedClientDataSetID(err, common.Address{1}, id) || consumedClientDataSetID(err, payer, types.NewBigInt(8)) ||
 		consumedClientDataSetID(ErrDataSetCorrelationConflict, payer, id) {
 		t.Fatal("unrelated conflict treated as a consumed ID")
 	}

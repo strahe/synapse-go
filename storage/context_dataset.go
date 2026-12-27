@@ -85,11 +85,42 @@ func (c *ProviderContext) FindDataSetByClientDataSetID(
 }
 
 // An inconsistent result is inconclusive for polling, but cannot authorize a new upload.
-var errInconsistentDataSetLookup = fmt.Errorf("%w: inconsistent data-set lookup result", ErrDataSetCorrelationConflict)
+var (
+	errInconsistentDataSetLookup = fmt.Errorf("%w: inconsistent data-set lookup result", ErrDataSetCorrelationConflict)
+	errUnstableDataSetMapping    = fmt.Errorf("%w: %w", errInconsistentDataSetLookup, fwssrecovery.ErrMappingChanged)
+)
+
+// A joined lookup error is conclusive only if every cause belongs to the
+// same protocol outcome. A transport failure cannot prove absence.
+func onlyLookupErrors(err error, allowed ...error) bool {
+	for next := errors.Unwrap(err); next != nil; next = errors.Unwrap(err) {
+		err = next
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		causes := joined.Unwrap()
+		for _, cause := range causes {
+			if !onlyLookupErrors(cause, allowed...) {
+				return false
+			}
+		}
+		return len(causes) > 0
+	}
+	for _, target := range allowed {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
 
 func consumedClientDataSetID(err error, payer common.Address, id types.BigInt) bool {
+	// A joined error may contain evidence for another lookup.
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
+		return false
+	}
 	consumed, ok := errors.AsType[*fwssrecovery.ConsumedClientDataSetIDError](err)
-	return ok && consumed.Payer == payer && consumed.ID.Equal(id)
+	return ok && consumed.Payer == payer && consumed.ID.Equal(id) && errors.Is(consumed.Err, ErrDataSetCorrelationConflict)
 }
 
 func (c *ProviderContext) lookupDataSetByClientDataSetID(
@@ -112,10 +143,16 @@ func (c *ProviderContext) lookupDataSetByClientDataSetID(
 
 	info, err := c.core.dataSetReader.FindDataSetByClientDataSetID(ctx, c.core.payer, clientDataSetID)
 	if errors.Is(err, warmstorage.ErrNotFound) {
-		if info != nil || errors.Is(err, fwssrecovery.ErrMappingChanged) {
+		switch {
+		case !onlyLookupErrors(err, warmstorage.ErrNotFound, fwssrecovery.ErrMappingChanged):
+			return DataSetRef{}, nil, fmt.Errorf("%s: %w", op, err)
+		case info != nil:
 			return DataSetRef{}, nil, fmt.Errorf("%s: %w", op, errInconsistentDataSetLookup)
+		case errors.Is(err, fwssrecovery.ErrMappingChanged):
+			return DataSetRef{}, nil, fmt.Errorf("%s: %w", op, errUnstableDataSetMapping)
+		default:
+			return DataSetRef{}, nil, nil
 		}
-		return DataSetRef{}, nil, nil
 	}
 	if err != nil {
 		return DataSetRef{}, nil, fmt.Errorf("%s: %w", op, err)
@@ -170,7 +207,7 @@ func (c *ProviderContext) confirmRecoveryCorrelation(
 ) error {
 	const op = "storage.ProviderContext.FindDataSetByClientDataSetID"
 	current, err := c.core.dataSetReader.FindDataSetByClientDataSetID(ctx, c.core.payer, clientDataSetID)
-	if err != nil && !errors.Is(err, warmstorage.ErrNotFound) {
+	if err != nil && !onlyLookupErrors(err, warmstorage.ErrNotFound, fwssrecovery.ErrMappingChanged) {
 		return fmt.Errorf("%s: confirm correlation: %w", op, err)
 	}
 	if err != nil || !sameRecoveryCorrelation(first, current) {

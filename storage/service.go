@@ -491,7 +491,8 @@ func (s *Service) Upload(ctx context.Context, r io.Reader, opts *UploadOptions) 
 // Multiple restricted targets require opts.PullAuthorization. Otherwise
 // opts may be nil. When batching is configured, cancellation follows the
 // ownership-transfer contract documented by [Service.Upload].
-// Unbound targets share a data set within this service in both modes.
+// Each unbound target reuses its writable data set across calls to this
+// service, with or without batching.
 // Standalone targets need [WithFWSSDataSetReader] configured on the context.
 func (s *Service) UploadToContexts(ctx context.Context, r io.Reader, contexts []StorageContext, opts *UploadToContextsOptions) (*UploadResult, error) {
 	const op = "storage.Service.UploadToContexts"
@@ -565,7 +566,7 @@ func resolveUploadTarget(ctx context.Context, target StorageContext, payer commo
 			return resolved, nil
 		}
 	}
-	if err := checkUploadDataSet(ctx, target.dataSetReader(), payer, ref); err != nil {
+	if err := checkUploadDataSet(ctx, target.dataSetReader(), payer, ref, false); err != nil {
 		return nil, err
 	}
 	return target, nil
@@ -586,7 +587,7 @@ func (s *Service) resolveUploadTargets(ctx context.Context, op string, contexts 
 		if !bound || s.dsReader == nil || sameDataSetReader(resolved.dataSetReader(), s.dsReader) {
 			continue
 		}
-		if err := checkUploadDataSet(ctx, s.dsReader, s.payerAddr, ref); err != nil {
+		if err := checkUploadDataSet(ctx, s.dsReader, s.payerAddr, ref, false); err != nil {
 			return "", fmt.Errorf("%s: target %d: %w", op, i, err)
 		}
 	}
@@ -597,7 +598,7 @@ func sameDataSetReader(a, b FWSSDataSetReader) bool {
 	return a != nil && reflect.ValueOf(a).Comparable() && a == b
 }
 
-func checkUploadDataSet(ctx context.Context, reader FWSSDataSetReader, payer common.Address, ref DataSetRef) error {
+func checkUploadDataSet(ctx context.Context, reader FWSSDataSetReader, payer common.Address, ref DataSetRef, shared bool) error {
 	id := ref.dataSetID
 	if reader == nil {
 		return fmt.Errorf("%w: no FWSSDataSetReader for data set %s", ErrUninitialized, id)
@@ -606,14 +607,17 @@ func checkUploadDataSet(ctx context.Context, reader FWSSDataSetReader, payer com
 	if err != nil {
 		return fmt.Errorf("validate data set %s: %w", id, ref.uploadReadError(ctx, err))
 	}
-	return ref.verifyUploadRecord(info, payer)
+	return ref.verifyUploadRecord(info, payer, shared)
 }
 
-func validateUploadRecord(id types.BigInt, info *warmstorage.DataSetInfo) error {
-	if info == nil || !info.DataSetID.Equal(id) {
-		return fmt.Errorf("FWSS reader returned no matching record for data set %s", id)
+func checkRecordID(info *warmstorage.DataSetInfo, id types.BigInt, shared bool) error {
+	if info != nil && info.DataSetID.Equal(id) {
+		return nil
 	}
-	return validateUploadTerms(id, info.PDPEndEpoch, info.HasDefaultStorageTerms())
+	if shared && info != nil && !info.DataSetID.IsZero() {
+		return fmt.Errorf("%w: got data set %s, expected %s", ErrDataSetCorrelationConflict, info.DataSetID, id)
+	}
+	return fmt.Errorf("%w: no matching record for data set %s", ErrDataSetUnavailable, id)
 }
 
 func validateUploadTerms(id types.BigInt, end types.Epoch, defaultTerms bool) error {
