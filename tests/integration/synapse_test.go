@@ -1028,27 +1028,13 @@ func TestIntegration(t *testing.T) {
 		if err != nil || !maps.Equal(metadata, uploadMetadata) {
 			t.Fatalf("uploaded metadata = %v, want %v: %v", metadata, uploadMetadata, err)
 		}
-		providers, err := retryIntegrationRead(cctx, func(ctx context.Context) ([]spregistry.PDPProvider, error) {
-			return client.SPRegistry().SelectActivePDPProviders(ctx, spregistry.ProviderFilter{})
-		})
-		if err != nil {
-			t.Fatalf("SelectActivePDPProviders: %v", err)
-		}
-		var excluded []types.BigInt
-		for _, provider := range providers {
-			if !provider.Info.ID.Equal(uploadedProviderID) {
-				excluded = append(excluded, provider.Info.ID)
-			}
-		}
 		selectTarget := func(t *testing.T, ctx context.Context, requested map[string]string, withCDN bool) storage.StorageContext {
 			t.Helper()
 			selection, err := retryIntegrationRead(ctx, func(ctx context.Context) (*storage.UploadContextSelection, error) {
 				return client.Storage().SelectUploadContexts(ctx, storage.SelectUploadContextsOptions{
-					Copies:                 1,
-					DataSetMetadata:        maps.Clone(requested),
-					ExcludeProviderIDs:     excluded,
-					AllowUnendorsedPrimary: true,
-					WithCDN:                &withCDN,
+					ProviderIDs:     []types.BigInt{uploadedProviderID},
+					DataSetMetadata: maps.Clone(requested),
+					WithCDN:         &withCDN,
 				})
 			})
 			if err != nil || selection == nil || !selection.Complete || len(selection.Contexts) != 1 || selection.Contexts[0] == nil {

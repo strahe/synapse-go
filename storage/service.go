@@ -160,7 +160,7 @@ type Options struct {
 	// Resolver also implements ContextResolver, New reuses Resolver.
 	ContextResolver ContextResolver
 
-	// ContextSelector chooses healthy providers and upload targets. When nil and
+	// ContextSelector selects providers and upload targets. When nil and
 	// Resolver also implements ContextSelector, New reuses Resolver.
 	ContextSelector ContextSelector
 

@@ -261,10 +261,31 @@ if !result.Complete {
 }
 ```
 
-If you accept fewer targets after `storage.ErrInsufficientUploadContexts`,
-`UploadToContexts` counts only those targets toward `Complete`. It never
-replaces a failed provider. Keep confirmed copies and
-[check failed attempts](#recovering-submissions) before retrying.
+To choose provider 58 as the primary and 12 as the secondary, replace the
+selection step above with the following call.
+
+```go
+selection, err := client.Storage().SelectUploadContexts(ctx,
+    storage.SelectUploadContextsOptions{
+        ProviderIDs:     []types.BigInt{types.NewBigInt(58), types.NewBigInt(12)},
+        DataSetMetadata: map[string]string{"app": "my-app"},
+    },
+)
+if err != nil {
+    return err
+}
+```
+
+The SDK infers the copy count and keeps the first occurrence of each ID.
+Selection skips approval, endorsement and ping checks. It fails if any
+requested provider is ineligible. After a restart, use the same account,
+provider IDs and metadata to select matching writable data sets once they
+are visible on chain.
+
+If you accept fewer targets after automatic selection returns
+`storage.ErrInsufficientUploadContexts`, `UploadToContexts` counts only those
+targets toward `Complete`. It never replaces a failed provider. Keep confirmed
+copies and [check failed attempts](#recovering-submissions) before retrying.
 
 If sending fails or the receipt wait times out, save the transaction hash
 when available. Use

@@ -969,7 +969,7 @@ func TestServiceResolverResolveUploadContexts_AutoSelectTrustsDetailedSnapshot(t
 
 func TestSelectMatchingDetailedDataSet_PrefersActiveThenLowestID(t *testing.T) {
 	providerID := testID(1)
-	dataSetID, clientDataSetID, metadata := selectMatchingDetailedDataSet(providerID, []*warmstorage.EnhancedDataSetInfo{
+	dataSetID, clientDataSetID, metadata, err := selectMatchingDetailedDataSet(providerID, []*warmstorage.EnhancedDataSetInfo{
 		nil,
 		{},
 		{
@@ -999,7 +999,10 @@ func TestSelectMatchingDetailedDataSet_PrefersActiveThenLowestID(t *testing.T) {
 			HasActivePieces: true,
 			Metadata:        map[string]string{"source": "app"},
 		},
-	}, map[string]string{"source": "app"}, 0)
+	}, map[string]string{"source": "app"}, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if dataSetID == nil || !dataSetID.Equal(testID(2)) {
 		t.Fatalf("DataSetID=%v want 2", dataSetID)
@@ -1069,7 +1072,7 @@ func TestServiceResolverDataSetAcceptsUpload_PropagatesRetryableValidatorError(t
 		dataSetValidator: &fakeDataSetValidator{err: want},
 	}
 
-	ok, err := resolver.dataSetAcceptsUpload(context.Background(), testID(11))
+	ok, err := resolver.dataSetAcceptsUpload(context.Background(), activePrepareDataSetInfo(testID(11)), false)
 	if ok || !errors.Is(err, want) {
 		t.Fatalf("dataSetAcceptsUpload ok=%v err=%v want retryable validator error", ok, err)
 	}
@@ -1082,7 +1085,7 @@ func TestServiceResolverDataSetAcceptsUpload_ClassifiesSkippableErrors(t *testin
 		&warmstorage.DataSetNotManagedError{DataSetID: testID(11)},
 	} {
 		resolver := &ServiceResolver{dataSetValidator: &fakeDataSetValidator{err: err}}
-		ok, gotErr := resolver.dataSetAcceptsUpload(context.Background(), testID(11))
+		ok, gotErr := resolver.dataSetAcceptsUpload(context.Background(), activePrepareDataSetInfo(testID(11)), false)
 		if ok || gotErr != nil {
 			t.Fatalf("dataSetAcceptsUpload(%T) = (%t, %v), want false, nil", err, ok, gotErr)
 		}
@@ -1090,7 +1093,7 @@ func TestServiceResolverDataSetAcceptsUpload_ClassifiesSkippableErrors(t *testin
 
 	want := errors.New("ABI decode failed")
 	resolver := &ServiceResolver{dataSetValidator: &fakeDataSetValidator{err: want}}
-	ok, err := resolver.dataSetAcceptsUpload(context.Background(), testID(11))
+	ok, err := resolver.dataSetAcceptsUpload(context.Background(), activePrepareDataSetInfo(testID(11)), false)
 	if ok || !errors.Is(err, want) {
 		t.Fatalf("dataSetAcceptsUpload = (%t, %v), want propagated unknown error", ok, err)
 	}
@@ -1568,6 +1571,7 @@ func testPDPProvider(id types.BigInt, serviceURL string) spregistry.PDPProvider 
 			Payee:           common.HexToAddress(fmt.Sprintf("0x%040x", n+100)),
 			IsActive:        true,
 		},
+		Product:  spregistry.ServiceProduct{ProductType: spregistry.ProductTypePDP, IsActive: true, CapabilityKeys: []string{"serviceURL"}},
 		Offering: spregistry.PDPOffering{ServiceURL: serviceURL},
 	}
 }
@@ -2021,5 +2025,201 @@ func TestServiceResolverResolveUploadContexts_AutoSelectTraversesPagedApprovedPr
 	}
 	if !got[0].ProviderID().Equal(testID(999)) {
 		t.Fatalf("provider=%s want 999", got[0].ProviderID())
+	}
+}
+
+type requestedProviderSource struct {
+	*fakePDPProviderSource
+	requested []types.BigInt
+}
+
+func (s *requestedProviderSource) GetPDPProvider(ctx context.Context, id types.BigInt) (*spregistry.PDPProvider, error) {
+	s.requested = append(s.requested, id)
+	return s.fakePDPProviderSource.GetPDPProvider(ctx, id)
+}
+
+func TestExplicitProviderSelectionKeepsOrder(t *testing.T) {
+	ids := []types.BigInt{testID(58), testID(12), testID(58)}
+	var approved, active, endorsed, details, pings atomic.Int32
+	info := activePrepareDataSetInfo(testID(112))
+	info.ProviderID = testID(12)
+	fixture := serviceResolverFixture{
+		activeProviders: []spregistry.PDPProvider{
+			testPDPProvider(testID(12), "https://second.example.com"),
+			testPDPProvider(testID(58), "https://first.example.com"),
+		},
+		detailedDataSets: []*warmstorage.EnhancedDataSetInfo{{
+			DataSetInfo: *info, Metadata: map[string]string{"app": "archive"}, IsLive: true, IsManaged: true, HasActivePieces: true,
+		}},
+		approvedProviderCalls: &approved, activeProviderCalls: &active, endorsementCalls: &endorsed, dataSetDetailsCalls: &details,
+		providerPing: func(context.Context, string) error { pings.Add(1); return errors.New("unexpected ping") },
+	}
+	r := newTestServiceResolver(t, fixture)
+	registry := &requestedProviderSource{fakePDPProviderSource: &fakePDPProviderSource{fixture: fixture}}
+	r.spRegistry = registry
+	r.newContext = func(provider Provider, opts ContextFactoryOptions) (*ProviderContext, error) {
+		return newTestContextForSelection(t, provider, opts, &fakePDPProviderClient{}, WithPayer(testPayer()), WithRecordKeeper(testRecordKeeper()), WithChainID(serviceTestIdentity().ChainID))
+	}
+	svc := mustNewService(t, Options{Resolver: r})
+	for _, copies := range []int{0, 2, 3} {
+		opts := SelectUploadContextsOptions{ProviderIDs: ids, Copies: copies, DataSetMetadata: map[string]string{"app": "archive"}}
+		for _, entry := range []string{"service", "select", "resolve"} {
+			t.Run(fmt.Sprintf("%s/copies=%d", entry, copies), func(t *testing.T) {
+				details.Store(0)
+				registry.requested = nil
+				var selected *UploadContextSelection
+				var targets []StorageContext
+				var err error
+				switch entry {
+				case "service":
+					selected, err = svc.SelectUploadContexts(t.Context(), opts)
+				case "select":
+					selected, err = r.SelectUploadContexts(t.Context(), opts)
+				case "resolve":
+					targets, err = r.ResolveUploadContexts(t.Context(), opts)
+				}
+				if copies == 3 {
+					if selected != nil || targets != nil || !errors.Is(err, ErrInvalidArgument) || len(registry.requested) != 0 {
+						t.Fatalf("unexpected result: %+v %+v %v", selected, targets, err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if entry != "resolve" {
+					if selected == nil || !selected.Complete || selected.RequestedCopies != 2 {
+						t.Fatalf("selection=%+v", selected)
+					}
+					targets = selected.Contexts
+				}
+				if !equalBigInts(registry.requested, ids[:2]) || details.Load() != 1 || len(targets) != 2 || !targets[0].ProviderID().Equal(ids[0]) || !targets[1].ProviderID().Equal(ids[1]) {
+					t.Fatalf("requested=%v, catalog reads=%d, targets=%v", registry.requested, details.Load(), providerIDs(targets))
+				}
+				if _, ok := targets[0].(*ProviderContext); !ok {
+					t.Fatalf("expected unbound primary, got %T", targets[0])
+				}
+				if ref, ok := targets[1].DataSetRef(); !ok || !ref.DataSetID().Equal(info.DataSetID) {
+					t.Fatalf("secondary ref=%v", ref)
+				}
+			})
+		}
+	}
+	if approved.Load() != 0 || active.Load() != 0 || endorsed.Load() != 0 || pings.Load() != 0 {
+		t.Fatalf("automatic queries: approved=%d active=%d endorsed=%d pings=%d", approved.Load(), active.Load(), endorsed.Load(), pings.Load())
+	}
+}
+
+func TestExplicitSelectionRejectsUnavailableProvider(t *testing.T) {
+	for name, change := range map[string]func(*spregistry.PDPProvider){
+		"unregistered":          nil,
+		"wrong provider":        func(p *spregistry.PDPProvider) { p.Info.ID = testID(77) },
+		"zero provider address": func(p *spregistry.PDPProvider) { p.Info.ServiceProvider = common.Address{} },
+		"inactive provider":     func(p *spregistry.PDPProvider) { p.Info.IsActive = false },
+		"inactive product":      func(p *spregistry.PDPProvider) { p.Product.IsActive = false },
+		"wrong product":         func(p *spregistry.PDPProvider) { p.Product.ProductType = 1 },
+		"no capabilities":       func(p *spregistry.PDPProvider) { p.Product.CapabilityKeys = nil },
+		"no endpoint":           func(p *spregistry.PDPProvider) { p.Offering.ServiceURL = "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			providers := map[string]*spregistry.PDPProvider{testIDKey(58): ptrPDPProvider(testPDPProvider(testID(58), "https://first.example.com"))}
+			if change != nil {
+				provider := testPDPProvider(testID(12), "https://second.example.com")
+				change(&provider)
+				providers[testIDKey(12)] = &provider
+			}
+			r := newTestServiceResolver(t, serviceResolverFixture{providersByID: providers})
+			opts := SelectUploadContextsOptions{ProviderIDs: []types.BigInt{testID(58), testID(12)}}
+			if got, err := r.SelectUploadContexts(t.Context(), opts); got != nil || err == nil || errors.Is(err, ErrInsufficientUploadContexts) {
+				t.Fatalf("returned partial or substituted selection: %+v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestExplicitSelectionChecksMatchingBasicRecords(t *testing.T) {
+	id := testID(58)
+	opts := SelectUploadContextsOptions{ProviderIDs: []types.BigInt{id}, DataSetMetadata: map[string]string{"source": "archive"}}
+	rpcErr := errors.New("RPC unavailable")
+	for _, tc := range []struct {
+		name      string
+		validator DataSetValidator
+		terms     *common.Hash
+		wantErr   error
+	}{
+		{"no validator", nil, new(common.Hash), ErrUninitialized},
+		{"unconfigured verifier", &fakeDataSetValidator{err: warmstorage.ErrPDPVerifierNotConfigured}, new(common.Hash), warmstorage.ErrPDPVerifierNotConfigured},
+		{"RPC error", &fakeDataSetValidator{err: rpcErr}, new(common.Hash), rpcErr},
+		{"unknown terms", allowAllDataSetValidator{}, nil, ErrUnsupportedStorageTerms},
+		{"non-default terms", nil, &common.Hash{1}, nil},
+		{"not live", &fakeDataSetValidator{err: ErrDataSetUnavailable}, new(common.Hash), nil},
+		{"not managed", &fakeDataSetValidator{err: &warmstorage.DataSetNotManagedError{}}, new(common.Hash), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := activitySelectionFixture(id, []types.BigInt{testID(1)})
+			fixture.clientDataSets[0].StorageTermsID = tc.terms
+			fixture.dataSetMetadata[testIDKey(1)] = opts.DataSetMetadata
+			r := newTestServiceResolver(t, fixture)
+			r.dataSetValidator = tc.validator
+			selection, err := r.SelectUploadContexts(t.Context(), opts)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("got %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantErr != nil {
+				if selection != nil {
+					t.Fatal("returned targets without verifying writability")
+				}
+			} else if selection == nil || len(selection.Contexts) != 1 || dataSetIDOf(selection.Contexts[0]) != nil {
+				t.Fatalf("expected new target: %+v", selection)
+			}
+		})
+	}
+}
+
+func TestExplicitSelectionUsesLaterCatalogPages(t *testing.T) {
+	ids := make([]types.BigInt, selectorListPageSize+1)
+	for i := range ids {
+		ids[i] = testID(uint64(i + 1))
+	}
+	fixture := activitySelectionFixture(testID(58), ids)
+	for _, ds := range fixture.clientDataSets[:selectorListPageSize] {
+		ds.PDPEndEpoch = 1
+	}
+	last := ids[len(ids)-1]
+	catalog := newActivityDataSetCatalog(fixture)
+	catalog.activeByID[idconv.Key(last)] = true
+	r := newActivityServiceResolver(t, catalog, nil)
+	targets, err := r.ResolveUploadContexts(t.Context(), SelectUploadContextsOptions{ProviderIDs: []types.BigInt{testID(58)}, DataSetMetadata: map[string]string{"source": "app"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireSelectedDataSet(t, targets, last)
+}
+
+func TestExplicitSelectionRejectsInconclusiveDetails(t *testing.T) {
+	id := testID(58)
+	opts := SelectUploadContextsOptions{ProviderIDs: []types.BigInt{id}}
+	info := activePrepareDataSetInfo(testID(101))
+	info.ProviderID = id
+	for _, tc := range []struct {
+		name       string
+		terms      *common.Hash
+		verifierID types.BigInt
+		want       error
+	}{
+		{"unknown terms", nil, info.DataSetID, ErrUnsupportedStorageTerms},
+		{"wrong verifier ID", new(common.Hash), testID(102), ErrDataSetCorrelationConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			record := *info
+			record.StorageTermsID = tc.terms
+			r := newTestServiceResolver(t, serviceResolverFixture{
+				activeProviders:  []spregistry.PDPProvider{testPDPProvider(id, "https://provider.example.com")},
+				detailedDataSets: []*warmstorage.EnhancedDataSetInfo{{DataSetInfo: record, PDPVerifierDataSetID: tc.verifierID, IsLive: true, IsManaged: true}},
+			})
+			if result, err := r.SelectUploadContexts(t.Context(), opts); result != nil || !errors.Is(err, tc.want) {
+				t.Fatalf("got %+v, %v, want %v", result, err, tc.want)
+			}
+		})
 	}
 }

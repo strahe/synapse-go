@@ -82,5 +82,5 @@ funding transaction.
 - **Recovery.** Distinguish unsent writes, unknown outcomes and confirmed
   failures. Preserve available hashes, submission records and correlation IDs.
   Retry an uncertain write automatically only if the protocol prevents
-  duplicate effects. Document [what to save and when](../storage/doc.go#L295)
+  duplicate effects. Document [what to save and when](../storage/doc.go#L297)
   and the limits of recovery.

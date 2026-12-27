@@ -105,6 +105,42 @@ func TestRestrictedSelectionProbesOnlyForRestrictedUploads(t *testing.T) {
 	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("rate limit cause lost: %v", err)
 	}
+
+	t.Run("explicit providers", func(t *testing.T) {
+		providers := slices.Clone(fixture.activeProviders)
+		providers[2].Offering.ServiceURL = "http://sp-3.example.com"
+		explicit := newTestServiceResolver(t, serviceResolverFixture{
+			activeProviders: providers,
+			providerPing: func(context.Context, string) error {
+				t.Error("pinged an explicit provider")
+				return nil
+			},
+		})
+		explicit.newContext = resolver.newContext
+		for i := range probes {
+			probes[i].Store(0)
+		}
+		opts := SelectUploadContextsOptions{
+			ProviderIDs: []types.BigInt{testID(4), testID(5)}, DataSetMetadata: map[string]string{"read": "restricted"},
+		}
+		got, err := explicit.SelectUploadContexts(ctx, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ids := providerIDs(got.Contexts); !slices.Equal(ids, []string{"4", "5"}) || probes[3].Load() != 1 || probes[4].Load() != 1 {
+			t.Fatalf("providers=%v version probes=%d,%d", ids, probes[3].Load(), probes[4].Load())
+		}
+		for _, id := range []types.BigInt{testID(1), testID(3)} {
+			opts.ProviderIDs[1] = id
+			got, err := explicit.SelectUploadContexts(ctx, opts)
+			if got != nil || !errors.Is(err, pdp.ErrRestrictedUnsupported) {
+				t.Fatalf("incompatible secondary %s: selection=%v err=%v", id, got, err)
+			}
+		}
+		if probes[0].Load() != 1 || probes[2].Load() != 0 {
+			t.Fatalf("old version probes=%d HTTP probes=%d", probes[0].Load(), probes[2].Load())
+		}
+	})
 }
 
 func TestUploadToContextsRechecksRestrictedProviders(t *testing.T) {
@@ -188,6 +224,13 @@ func TestRestrictedReuseChecksSnapshotBeforeVersion(t *testing.T) {
 	_, err := r.SelectUploadContexts(t.Context(), SelectUploadContextsOptions{Copies: 1, ReadMode: ReadRestricted})
 	if !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("snapshot conflict: %v", err)
+	}
+	r.endorsements = nil
+	got, err := r.SelectUploadContexts(t.Context(), SelectUploadContextsOptions{
+		ProviderIDs: []types.BigInt{info.ProviderID}, ReadMode: ReadRestricted,
+	})
+	if got != nil || !isTargetCheckError(err) || !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("explicit snapshot conflict: selection=%v err=%v", got, err)
 	}
 }
 

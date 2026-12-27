@@ -197,6 +197,31 @@ func TestRestrictedSelectionRetriesTransientSnapshotError(t *testing.T) {
 	})
 }
 
+func TestRestrictedExplicitSelectionRetriesTransientSnapshotError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var reads int
+		r := newSnapshotProbeResolver(t, 2, func(_ context.Context, id types.BigInt) error {
+			if !id.Equal(testID(2)) {
+				return fmt.Errorf("unexpected snapshot for data set %s", id)
+			}
+			reads++
+			if reads == 1 {
+				return io.ErrUnexpectedEOF
+			}
+			return nil
+		})
+		targets, err := r.ResolveUploadContexts(t.Context(), SelectUploadContextsOptions{
+			ProviderIDs: []types.BigInt{testID(2)}, ReadMode: ReadRestricted,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ref, bound := targets[0].DataSetRef(); !bound || !ref.DataSetID().Equal(testID(2)) || reads != 2 {
+			t.Fatalf("ref=%v bound=%t reads=%d, want data set 2 after one retry", ref, bound, reads)
+		}
+	})
+}
+
 func TestRestrictedSelectionCancelsSpeculativeSnapshot(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		started := make(chan struct{})

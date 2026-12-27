@@ -222,14 +222,16 @@
 // [Service.SelectProviderContext], explicit provider or data-set contexts, and
 // replacement selection do not query endorsements.
 //
-// Standalone [ServiceResolver] users configure the single-method
-// [EndorsedProviderSource] through [ServiceResolverOptions.Endorsements]. With
-// that source configured, the zero-value selection policy is strict. Without
-// it, strict selection returns [ErrEndorsementsNotConfigured] when upload
-// selection runs; setting AllowUnendorsedPrimary continues normally with the
-// approved pool. A nil slice with a nil source error is an
-// empty set, while source errors remain query errors. Standalone callers may
-// provide their own [EndorsedProviderSource] implementation.
+// For automatic selection, standalone [ServiceResolver] users configure
+// [ServiceResolverOptions.Endorsements] or set AllowUnendorsedPrimary.
+// Otherwise selection returns [ErrEndorsementsNotConfigured]. A nil list
+// without an error is an empty endorsement set. Query errors propagate.
+//
+// To choose all providers in order, pass [SelectUploadContextsOptions.ProviderIDs]
+// to [Service.SelectUploadContexts]. The resolver checks registration, active
+// PDP service and restricted access support without approval, endorsement or
+// ping checks. Each provider reuses a matching writable data set when one is
+// visible on chain. Selection fails as a group if a target cannot be verified.
 //
 // # Upload flow
 //
@@ -254,8 +256,8 @@
 //
 // For an exact preflight and upload, use the same context instances throughout:
 //
-//  1. Call [Service.SelectUploadContexts]. A non-empty partial selection is
-//     returned with [InsufficientUploadContextsError].
+//  1. Call [Service.SelectUploadContexts]. Automatic selection may return a
+//     partial result with [InsufficientUploadContextsError].
 //  2. Pass the selected contexts to [Service.Prepare].
 //  3. Execute the returned [PrepareTransaction], if any.
 //  4. Pass the same contexts, in the desired primary-to-secondary order, to

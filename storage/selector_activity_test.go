@@ -310,7 +310,7 @@ func TestServiceResolverProviderIDActivitySelectionFiltersCandidates(t *testing.
 	catalog.activeByID[testIDKey(3)] = true
 	resolver := newActivityServiceResolver(t, catalog, nil)
 
-	dataSetID, _, _, err := resolver.selectMatchingDataSetWithWritable(
+	dataSetID, _, _, err := resolver.selectMatchingDataSet(
 		context.Background(),
 		providerID,
 		[]*warmstorage.DataSetInfo{
@@ -324,7 +324,7 @@ func TestServiceResolverProviderIDActivitySelectionFiltersCandidates(t *testing.
 		false,
 	)
 	if err != nil {
-		t.Fatalf("selectMatchingDataSetWithWritable: %v", err)
+		t.Fatalf("selectMatchingDataSet: %v", err)
 	}
 	if dataSetID == nil || !dataSetID.Equal(testID(3)) {
 		t.Fatalf("dataSetID=%v, want 3", dataSetID)

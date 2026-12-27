@@ -302,9 +302,14 @@ func TestServiceResolverRejectsStaleDiscovery(t *testing.T) {
 				dataSetsByID:    map[string]*warmstorage.DataSetInfo{testIDKey(11): &current},
 				dataSetMetadata: map[string]map[string]string{testIDKey(11): metadata},
 			})
-			selection, err := resolver.SelectUploadContexts(t.Context(), SelectUploadContextsOptions{Copies: 1})
-			if err == nil || selection != nil {
-				t.Fatalf("accepted stale target: %v", selection)
+			for _, opts := range []SelectUploadContextsOptions{
+				{Copies: 1},
+				{ProviderIDs: []types.BigInt{info.ProviderID}},
+			} {
+				selection, err := resolver.SelectUploadContexts(t.Context(), opts)
+				if err == nil || selection != nil {
+					t.Fatalf("accepted stale target with %+v: %v", opts, selection)
+				}
 			}
 		})
 	}

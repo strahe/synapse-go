@@ -245,6 +245,13 @@ func TestFactoryReadModeOnManualBinding(t *testing.T) {
 				verify("open", target, err)
 				target, err = tc.selector.SelectProviderContext(ctx, SelectProviderContextOptions{ReadMode: mode, DataSetMetadata: md})
 				verify("select provider", target, err)
+				if md == nil {
+					result, err := tc.selector.SelectUploadContexts(ctx, SelectUploadContextsOptions{ProviderIDs: []types.BigInt{ref.ProviderID()}, ReadMode: mode})
+					if err != nil || result == nil || len(result.Contexts) != 1 {
+						t.Fatalf("explicit selection=%+v error=%v", result, err)
+					}
+					verify("explicit upload", result.Contexts[0].(*ProviderContext), nil)
+				}
 				for _, copies := range []int{1, 2} {
 					result, err := tc.selector.SelectUploadContexts(ctx, SelectUploadContextsOptions{Copies: copies, ReadMode: mode, DataSetMetadata: md})
 					var wantErr error
