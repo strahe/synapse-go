@@ -212,13 +212,18 @@ func (s *Service) prepareCosts(ctx context.Context, opts *PrepareOptions) (*cost
 	if s.costCalc == nil {
 		return nil, fmt.Errorf("%w: no CostCalculator configured", ErrUninitialized)
 	}
-	var snapshots []batchTargetSnapshot
+	var snapshots []uploadTargetSnapshot
 	if b := s.uploadBatcher; b != nil {
 		var release func()
 		ctx, release = b.bindContext(ctx)
 		defer release()
 		var err error
-		snapshots, err = b.snapshotCostTargets(opts.Contexts)
+		for _, target := range opts.Contexts {
+			if err := b.validateTarget(target); err != nil {
+				return nil, err
+			}
+		}
+		snapshots, err = b.targets.snapshotCostTargets(opts.Contexts)
 		if err != nil {
 			return nil, err
 		}
@@ -236,7 +241,7 @@ func (s *Service) prepareCosts(ctx context.Context, opts *PrepareOptions) (*cost
 	}
 	err = uploadBatchContextError(ctx, err)
 	if s.uploadBatcher != nil {
-		if targetErr := s.uploadBatcher.checkCostTargets(snapshots); targetErr != nil {
+		if targetErr := s.uploadBatcher.targets.checkCostTargets(snapshots); targetErr != nil {
 			if err == nil || errors.Is(targetErr, ErrClosed) {
 				return nil, targetErr
 			}
@@ -249,7 +254,7 @@ func (s *Service) prepareCosts(ctx context.Context, opts *PrepareOptions) (*cost
 	return summary, nil
 }
 
-func (s *Service) prepareRefs(ctx context.Context, opts *PrepareOptions, snapshots []batchTargetSnapshot) ([]ContextCostRef, error) {
+func (s *Service) prepareRefs(ctx context.Context, opts *PrepareOptions, snapshots []uploadTargetSnapshot) ([]ContextCostRef, error) {
 	const op = "prepare upload"
 	refs := make([]ContextCostRef, len(opts.Contexts))
 	targets := slices.Clone(opts.Contexts)
@@ -261,7 +266,7 @@ func (s *Service) prepareRefs(ctx context.Context, opts *PrepareOptions, snapsho
 			if snapshots == nil {
 				continue
 			}
-			parent := target.(uploadBatchUnboundTarget)
+			parent := target.(unboundUploadTarget)
 			ref, err := snapshots[i].resolve(ctx, parent)
 			if ref != nil && terminatedSharedDataSet(*ref, err) {
 				continue

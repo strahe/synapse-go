@@ -123,6 +123,7 @@ type DataSetRef struct {
 	providerID      types.BigInt
 	dataSetID       types.BigInt
 	clientDataSetID types.BigInt
+	verifiedByNonce bool // Local to a create result, outside the data-set identity.
 }
 
 // ContextIdentity identifies the account and chain configuration used by a

@@ -521,7 +521,9 @@ func (s *Service) validateUploadContextsWritable(ctx context.Context, contexts [
 			return fmt.Errorf("target %d: %w", i, err)
 		}
 		if _, bound := target.DataSetRef(); !bound && s.uploadBatcher != nil {
-			if err := s.uploadBatcher.checkSharedUpload(ctx, target); err != nil {
+			var err error
+			contexts[i], err = s.uploadBatcher.targets.checkSharedUpload(ctx, target)
+			if err != nil {
 				return err
 			}
 		}

@@ -74,7 +74,8 @@ func (c *contextCore) upload(ctx context.Context, op string, target StorageConte
 	var transfer *uploadBatchTransfer
 	if reservation != nil {
 		if ref == nil {
-			if err := c.uploadBatcher.checkSharedUpload(ctx, target); err != nil {
+			target, err = c.uploadBatcher.targets.checkSharedUpload(ctx, target)
+			if err != nil {
 				return nil, uploadBatchContextError(ctx, err)
 			}
 		}

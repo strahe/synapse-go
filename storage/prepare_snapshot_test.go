@@ -66,11 +66,11 @@ func TestPreparePinsSnapshotAndReusesRecord(t *testing.T) {
 			switch {
 			case tc.shared:
 				target = provider
-				key, _, err := uploadBatchTargetKey(target)
+				key, _, err := uploadTargetKey(target)
 				if err != nil {
 					t.Fatal(err)
 				}
-				b.newTargets[key] = &uploadBatchNewTarget{clientDataSetID: ref.ClientDataSetID(), ref: &ref, refVisible: true, changed: make(chan struct{})}
+				b.targets.byKey[key] = &sharedUploadTarget{clientDataSetID: ref.ClientDataSetID(), ref: &ref, refVisible: true, changed: make(chan struct{})}
 			case tc.confirmed:
 				target, err = provider.bindSnapshot(ref, map[string]string{}, dataSetBinding{payer: svc.payerAddr})
 			default:
@@ -128,11 +128,11 @@ func TestPrepareValidatesEffectiveTargetBeforeFunding(t *testing.T) {
 			provider := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(svc.dsReader), WithReadMode(ReadPublic))
 			var target StorageContext = provider
 			if tc.shared {
-				key, _, err := uploadBatchTargetKey(target)
+				key, _, err := uploadTargetKey(target)
 				if err != nil {
 					t.Fatal(err)
 				}
-				b.newTargets[key] = &uploadBatchNewTarget{clientDataSetID: ref.ClientDataSetID(), ref: &ref, refVisible: true, changed: make(chan struct{})}
+				b.targets.byKey[key] = &sharedUploadTarget{clientDataSetID: ref.ClientDataSetID(), ref: &ref, refVisible: true, changed: make(chan struct{})}
 			} else {
 				var err error
 				target, err = provider.ForDataSet(ref)
@@ -142,7 +142,7 @@ func TestPrepareValidatesEffectiveTargetBeforeFunding(t *testing.T) {
 			}
 			result, err := svc.Prepare(t.Context(), &PrepareOptions{PieceSizes: []uint64{1}, Contexts: []StorageContext{target}})
 			if tc.shared {
-				checkErr := b.checkSharedUpload(t.Context(), provider)
+				_, checkErr := b.targets.checkSharedUpload(t.Context(), provider)
 				if !errors.Is(checkErr, tc.wantErr) {
 					t.Fatalf("upload preflight: %v, want %v", checkErr, tc.wantErr)
 				}
@@ -198,7 +198,7 @@ func TestPrepareChecksIndependentSnapshotBeforeFunding(t *testing.T) {
 func TestPrepareRequiresVerifiedTerminationForReplacement(t *testing.T) {
 	for _, verified := range []bool{false, true} {
 		svc, b, target, key, ref := prepareSharedFixture(t)
-		b.newTargets[key] = &uploadBatchNewTarget{clientDataSetID: ref.ClientDataSetID(), needsLookup: true, changed: make(chan struct{})}
+		b.targets.byKey[key] = &sharedUploadTarget{clientDataSetID: ref.ClientDataSetID(), needsLookup: true, changed: make(chan struct{})}
 		var termination error = &DataSetPDPPaymentTerminatedError{DataSetID: ref.DataSetID(), PDPEndEpoch: 42}
 		if verified {
 			termination = ref.checkWriteTerms(42, true)
@@ -228,17 +228,17 @@ func TestSharedTargetRejectsUnverifiedTermination(t *testing.T) {
 		return nil, nil, ended
 	}}
 	target := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(reader))
-	key, _, err := uploadBatchTargetKey(target)
+	key, _, err := uploadTargetKey(target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	state := &uploadBatchNewTarget{clientDataSetID: ref.ClientDataSetID(), ref: &ref, refVisible: true, changed: make(chan struct{})}
-	b.newTargets[key] = state
+	state := &sharedUploadTarget{clientDataSetID: ref.ClientDataSetID(), ref: &ref, refVisible: true, changed: make(chan struct{})}
+	b.targets.byKey[key] = state
 	result, err := svc.Prepare(t.Context(), &PrepareOptions{PieceSizes: []uint64{1}, Contexts: []StorageContext{target}})
 	if result != nil || !errors.Is(err, ended) {
 		t.Fatalf("prepare=%v err=%v", result, err)
 	}
-	if err := b.checkSharedUpload(t.Context(), target); !errors.Is(err, ended) || state.ref == nil || !state.ref.Equal(ref) {
+	if _, err := b.targets.checkSharedUpload(t.Context(), target); !errors.Is(err, ended) || state.ref == nil || !state.ref.Equal(ref) {
 		t.Fatalf("preflight=%v ref=%v", err, state.ref)
 	}
 }

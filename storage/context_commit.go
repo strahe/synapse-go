@@ -999,6 +999,15 @@ func (c *contextCore) waitForCommit(
 	return result, nil
 }
 
+// A failed confirmation can still identify the shared data set.
+type verifiedCreateError struct {
+	ref   DataSetRef
+	cause error
+}
+
+func (e *verifiedCreateError) Error() string { return e.cause.Error() }
+func (e *verifiedCreateError) Unwrap() error { return e.cause }
+
 func (c *contextCore) waitForValidatedCommit(
 	ctx context.Context,
 	op string,
@@ -1010,11 +1019,24 @@ func (c *contextCore) waitForValidatedCommit(
 	if check == nil || !c.canCheckCommitRecord() {
 		return c.pollProviderCommit(ctx, op, ref, statusURL, clientDataSetID)
 	}
-	status, err := c.reconcileCommit(ctx, op, ref, statusURL, clientDataSetID, *check)
-	if err != nil {
-		return nil, err
+	state := commitReconciliation{check: *check}
+	status, err := c.reconcileCommit(ctx, op, ref, statusURL, clientDataSetID, &state)
+	var result *CommitResult
+	if err == nil {
+		result, err = commitResultFromStatus(op, status)
 	}
-	return commitResultFromStatus(op, status)
+	if ref != nil || state.verifiedCreate == nil {
+		return result, err
+	}
+	verified := *state.verifiedCreate
+	if err == nil && !result.DataSet.Equal(verified) {
+		err = fmt.Errorf("%s: %w: provider confirmation differs from the verified create record", op, ErrDataSetCorrelationConflict)
+	}
+	if err != nil {
+		return nil, &verifiedCreateError{ref: verified, cause: err}
+	}
+	result.DataSet.verifiedByNonce = true
+	return result, nil
 }
 
 // pollProviderCommit waits on provider status alone.
@@ -1051,21 +1073,19 @@ func (c *contextCore) pollProviderCommit(
 // A batch keeps its target and piece IDs until a reorg, even if the
 // provider withdraws its confirmation.
 type commitReconciliation struct {
-	check       commitChainCheck
-	dataSetID   *types.BigInt
-	pieceIDs    []types.BigInt
-	confirmed   *CommitStatus
-	matched     *CommitStatus
-	providerErr error
-	recordErr   error
+	check     commitChainCheck
+	dataSetID *types.BigInt
+	pieceIDs  []types.BigInt
+	confirmed *CommitStatus
+	matched   *CommitStatus
+	// A read failure can prevent confirming a batch without invalidating
+	// the data-set identity already verified by its nonce.
+	verifiedCreate *DataSetRef
+	providerErr    error
+	recordErr      error
 }
 
 func (s *commitReconciliation) observeBatch(op string, obs commitObservation) error {
-	if obs.reorged {
-		s.dataSetID, s.pieceIDs = nil, nil
-		s.confirmed, s.matched = nil, nil
-		return nil
-	}
 	if status := obs.status; status != nil && status.State == CommitStateConfirmed {
 		if !s.matchesAssignment(status) {
 			return fmt.Errorf("%s: %w: provider changed the confirmed batch", op, ErrDataSetCorrelationConflict)
@@ -1104,15 +1124,24 @@ func (s *commitReconciliation) matchesAssignment(status *CommitStatus) bool {
 
 func (s *commitReconciliation) observeRecord(op string, chain commitRoundChain, record *CommitStatus) error {
 	if chain != commitChainMatch {
-		if s.check.pieceCount > 1 || chain == commitChainNone {
+		if chain == commitChainNone || chain == commitChainConflict {
+			s.verifiedCreate = nil
+			s.matched = nil
+		} else if s.check.pieceCount > 1 {
 			s.matched = nil
 		}
 		return nil
 	}
+	if record.Kind == CommitKindCreateAndAdd {
+		if s.verifiedCreate != nil && !s.verifiedCreate.Equal(*record.DataSet) {
+			return fmt.Errorf("%s: %w: create record changed data set", op, ErrDataSetCorrelationConflict)
+		}
+		s.verifiedCreate = record.DataSet
+	}
+	s.matched = record
 	if !s.matchesAssignment(record) {
 		return fmt.Errorf("%s: %w: provider batch differs from add-pieces record", op, ErrDataSetCorrelationConflict)
 	}
-	s.matched = record
 	return nil
 }
 
@@ -1157,7 +1186,11 @@ func (c *contextCore) readCommitRound(
 	if !wait && sp == commitSPPending {
 		return status, nil
 	}
-	if batch {
+	if obs.reorged {
+		state.dataSetID, state.pieceIDs = nil, nil
+		state.confirmed, state.matched = nil, nil
+		state.verifiedCreate = nil
+	} else if batch {
 		if err := state.observeBatch(op, obs); err != nil {
 			return nil, errors.Join(err, statusErr)
 		}
@@ -1222,11 +1255,10 @@ func (c *contextCore) reconcileCommit(
 	ref *DataSetRef,
 	statusURL string,
 	clientDataSetID types.BigInt,
-	check commitChainCheck,
+	state *commitReconciliation,
 ) (*CommitStatus, error) {
-	state := commitReconciliation{check: check}
 	for {
-		status, err := c.readCommitRound(ctx, op, ref, statusURL, clientDataSetID, &state, true)
+		status, err := c.readCommitRound(ctx, op, ref, statusURL, clientDataSetID, state, true)
 		if err != nil {
 			return nil, err
 		}

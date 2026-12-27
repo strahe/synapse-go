@@ -355,7 +355,7 @@ func validatePullAuthorization(mode ReadMode, copies int, authorize AuthorizeFun
 	return nil
 }
 
-func resolveSharedTarget(ctx context.Context, parent uploadBatchUnboundTarget, ref DataSetRef) (StorageContext, error) {
+func resolveSharedTarget(ctx context.Context, parent unboundUploadTarget, ref DataSetRef) (StorageContext, error) {
 	target, err := parent.forDataSet(ref)
 	if err != nil {
 		return nil, err

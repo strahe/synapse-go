@@ -7,6 +7,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 
+	"github.com/strahe/synapse-go/internal/fwssrecovery"
 	ityped "github.com/strahe/synapse-go/internal/typeddata"
 	"github.com/strahe/synapse-go/pdp"
 	"github.com/strahe/synapse-go/types"
@@ -77,7 +78,18 @@ func (c *ProviderContext) FindDataSetByClientDataSetID(
 	clientDataSetID types.BigInt,
 ) (DataSetRef, bool, error) {
 	ref, info, err := c.lookupDataSetByClientDataSetID(ctx, clientDataSetID)
+	if errors.Is(err, errInconsistentDataSetLookup) {
+		return DataSetRef{}, false, nil
+	}
 	return ref, info != nil, err
+}
+
+// An inconsistent result is inconclusive for polling, but cannot authorize a new upload.
+var errInconsistentDataSetLookup = fmt.Errorf("%w: inconsistent data-set lookup result", ErrDataSetCorrelationConflict)
+
+func consumedClientDataSetID(err error, payer common.Address, id types.BigInt) bool {
+	consumed, ok := errors.AsType[*fwssrecovery.ConsumedClientDataSetIDError](err)
+	return ok && consumed.Payer == payer && consumed.ID.Equal(id)
 }
 
 func (c *ProviderContext) lookupDataSetByClientDataSetID(
@@ -100,6 +112,9 @@ func (c *ProviderContext) lookupDataSetByClientDataSetID(
 
 	info, err := c.core.dataSetReader.FindDataSetByClientDataSetID(ctx, c.core.payer, clientDataSetID)
 	if errors.Is(err, warmstorage.ErrNotFound) {
+		if info != nil || errors.Is(err, fwssrecovery.ErrMappingChanged) {
+			return DataSetRef{}, nil, fmt.Errorf("%s: %w", op, errInconsistentDataSetLookup)
+		}
 		return DataSetRef{}, nil, nil
 	}
 	if err != nil {
@@ -155,14 +170,11 @@ func (c *ProviderContext) confirmRecoveryCorrelation(
 ) error {
 	const op = "storage.ProviderContext.FindDataSetByClientDataSetID"
 	current, err := c.core.dataSetReader.FindDataSetByClientDataSetID(ctx, c.core.payer, clientDataSetID)
-	if errors.Is(err, warmstorage.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, warmstorage.ErrNotFound) {
 		return fmt.Errorf("%s: confirm correlation: %w", op, err)
 	}
-	if !sameRecoveryCorrelation(first, current) {
-		return nil
+	if err != nil || !sameRecoveryCorrelation(first, current) {
+		return fmt.Errorf("%s: %w", op, errInconsistentDataSetLookup)
 	}
 	return fmt.Errorf("%s: %w: %s", op, ErrDataSetCorrelationConflict, detail)
 }

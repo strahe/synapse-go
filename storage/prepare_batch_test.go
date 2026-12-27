@@ -10,6 +10,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/strahe/synapse-go/costs"
+	"github.com/strahe/synapse-go/internal/fwssrecovery"
 	"github.com/strahe/synapse-go/types"
 )
 
@@ -17,37 +18,39 @@ func TestPrepareSharedTargetStates(t *testing.T) {
 	lookupErr := errors.New("chain unavailable")
 	for _, tc := range []struct {
 		name                           string
-		phase                          uploadBatchNewTargetPhase
+		phase                          sharedUploadTargetPhase
 		created, visible, found, ended bool
+		consumed                       bool
 		lookupErr                      error
 		wantNew                        bool
 		wantErr                        error
 	}{
-		{name: "creating", phase: uploadBatchNewTargetCreating, wantErr: ErrUploadTargetPending},
-		{name: "submitted", phase: uploadBatchNewTargetSubmitted, wantErr: ErrUploadTargetPending},
-		{name: "lookup in progress", phase: uploadBatchNewTargetLookingUp, wantErr: ErrUploadTargetPending},
+		{name: "creating", phase: sharedUploadTargetCreating, wantErr: ErrUploadTargetPending},
+		{name: "submitted", phase: sharedUploadTargetSubmitted, wantErr: ErrUploadTargetPending},
+		{name: "lookup in progress", phase: sharedUploadTargetLookingUp, wantErr: ErrUploadTargetPending},
 		{name: "created, not yet visible", created: true, wantErr: ErrUploadTargetPending},
 		{name: "created, now visible", created: true, found: true},
 		{name: "active", created: true, visible: true},
 		{name: "terminated", created: true, visible: true, ended: true, wantNew: true},
 		{name: "recovered", found: true},
 		{name: "failed and not found", wantNew: true},
-		{name: "consumed ID", lookupErr: ErrDataSetCorrelationConflict, wantNew: true},
+		{name: "consumed ID", consumed: true, wantNew: true},
+		{name: "unverified conflict", lookupErr: ErrDataSetCorrelationConflict, wantErr: ErrDataSetCorrelationConflict},
 		{name: "failed lookup", lookupErr: lookupErr, wantErr: lookupErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc, b, target, key, ref := prepareSharedFixture(t)
-			state := &uploadBatchNewTarget{
+			state := &sharedUploadTarget{
 				clientDataSetID: ref.ClientDataSetID(),
 				phase:           tc.phase,
 				changed:         make(chan struct{}),
-				needsLookup:     !tc.created && tc.phase == uploadBatchNewTargetIdle,
+				needsLookup:     !tc.created && tc.phase == sharedUploadTargetIdle,
 				refVisible:      tc.visible,
 			}
 			if tc.created {
 				state.ref = &ref
 			}
-			b.newTargets[key] = state
+			b.targets.byKey[key] = state
 			original := *state
 			if tc.ended {
 				reader := svc.dataSetCostReader.(*prepareCostReader)
@@ -59,6 +62,9 @@ func TestPrepareSharedTargetStates(t *testing.T) {
 				calls++
 				if !id.Equal(ref.ClientDataSetID()) {
 					t.Fatal("changed lookup ID")
+				}
+				if tc.consumed {
+					return DataSetRef{}, false, &fwssrecovery.ConsumedClientDataSetIDError{Payer: target.ContextIdentity().Payer, ID: id, Err: ErrDataSetCorrelationConflict}
 				}
 				return ref, tc.found, tc.lookupErr
 			}
@@ -75,7 +81,7 @@ func TestPrepareSharedTargetStates(t *testing.T) {
 				t.Fatalf("result=%+v refs=%+v want new=%v", result, gotRefs, tc.wantNew)
 			}
 			expectedCalls := 0
-			if tc.phase == uploadBatchNewTargetIdle && !tc.visible {
+			if tc.phase == sharedUploadTargetIdle && !tc.visible {
 				expectedCalls = 1
 			}
 			if calls != expectedCalls || state.ref != original.ref || state.phase != original.phase ||
@@ -92,7 +98,7 @@ func prepareSharedFixture(t *testing.T) (*Service, *UploadBatcher, *fakeUploadCo
 	identity := serviceTestIdentity()
 	b := mustUploadBatcher(t, identity, mustTestSigner(t))
 	target := sharedBatchTestTarget(identity, 1)
-	key, _, err := uploadBatchTargetKey(target)
+	key, _, err := uploadTargetKey(target)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,13 +114,13 @@ func prepareSharedFixture(t *testing.T) (*Service, *UploadBatcher, *fakeUploadCo
 
 func TestPrepareDoesNotAllocateSharedTarget(t *testing.T) {
 	svc, b, target, key, ref := prepareSharedFixture(t)
-	b.newTargets[key] = &uploadBatchNewTarget{ref: &ref, refVisible: true, changed: make(chan struct{})}
+	b.targets.byKey[key] = &sharedUploadTarget{ref: &ref, refVisible: true, changed: make(chan struct{})}
 	for _, md := range []map[string]string{{"source": "other"}, {"withCDN": ""}} {
 		target.dataSetMetadata = md
 		if _, err := svc.Prepare(t.Context(), &PrepareOptions{PieceSizes: []uint64{127}, Contexts: []StorageContext{target}}); err != nil {
 			t.Fatal(err)
 		}
-		if !svc.costCalc.(*stubCostCalc).gotRefs[0].IsNewDataSet || len(b.newTargets) != 1 || b.nextReservation != 0 {
+		if !svc.costCalc.(*stubCostCalc).gotRefs[0].IsNewDataSet || len(b.targets.byKey) != 1 || b.nextReservation != 0 {
 			t.Fatal("Prepare reused another key, allocated state or reserved an upload")
 		}
 	}
@@ -124,8 +130,8 @@ func TestPrepareSharedTargetChangesDuringLookup(t *testing.T) {
 	for _, action := range []string{"target changed", "canceled", "closed"} {
 		t.Run(action, func(t *testing.T) {
 			svc, b, target, key, ref := prepareSharedFixture(t)
-			state := &uploadBatchNewTarget{clientDataSetID: ref.ClientDataSetID(), ref: &ref, changed: make(chan struct{})}
-			b.newTargets[key] = state
+			state := &sharedUploadTarget{clientDataSetID: ref.ClientDataSetID(), ref: &ref, changed: make(chan struct{})}
+			b.targets.byKey[key] = state
 			started, release := make(chan struct{}), make(chan struct{})
 			target.findDataSetFn = func(ctx context.Context, _ types.BigInt) (DataSetRef, bool, error) {
 				close(started)
@@ -153,10 +159,10 @@ func TestPrepareSharedTargetChangesDuringLookup(t *testing.T) {
 			var want error
 			switch action {
 			case "target changed":
-				b.mu.Lock()
+				b.targets.mu.Lock()
 				state.ref = nil
 				state.notifyLocked()
-				b.mu.Unlock()
+				b.targets.mu.Unlock()
 				close(release)
 				want = ErrUploadTargetPending
 			case "canceled":
@@ -187,18 +193,18 @@ func TestPrepareRechecksSharedTargetAfterFailure(t *testing.T) {
 		for _, action := range []string{"stable", "changed", "closed"} {
 			t.Run(stage+"/"+action, func(t *testing.T) {
 				svc, b, target, key, ref := prepareSharedFixture(t)
-				state := &uploadBatchNewTarget{
+				state := &sharedUploadTarget{
 					clientDataSetID: ref.ClientDataSetID(), ref: &ref,
 					refVisible: stage == "pricing", changed: make(chan struct{}),
 				}
-				b.newTargets[key] = state
+				b.targets.byKey[key] = state
 				fail := func() error {
 					switch action {
 					case "changed":
-						b.mu.Lock()
+						b.targets.mu.Lock()
 						state.ref = nil
 						state.notifyLocked()
-						b.mu.Unlock()
+						b.targets.mu.Unlock()
 					case "closed":
 						if err := b.Close(); err != nil {
 							t.Fatal(err)
@@ -228,11 +234,11 @@ func TestSharedUploadChecksTermsBeforeStore(t *testing.T) {
 	svc, b, _, _, ref := prepareSharedFixture(t)
 	reader := &fakeFWSSDataSetReader{info: matchingRecoveryDataSetInfo(testProvider(), ref.DataSetID(), ref.ClientDataSetID())}
 	target := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithUploadBatcher(b), WithFWSSDataSetReader(reader))
-	key, _, err := uploadBatchTargetKey(target)
+	key, _, err := uploadTargetKey(target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b.newTargets[key] = &uploadBatchNewTarget{ref: &ref, refVisible: true, changed: make(chan struct{})}
+	b.targets.byKey[key] = &sharedUploadTarget{ref: &ref, refVisible: true, changed: make(chan struct{})}
 	input := &readCountingReader{}
 	if _, err := target.Upload(t.Context(), input, nil); !errors.Is(err, ErrUnsupportedStorageTerms) {
 		t.Fatalf("context upload: %v", err)
@@ -247,7 +253,7 @@ func TestSharedUploadChecksTermsBeforeStore(t *testing.T) {
 
 func TestPrepareOnlyReplacesMatchingTerminatedTarget(t *testing.T) {
 	svc, b, target, key, ref := prepareSharedFixture(t)
-	b.newTargets[key] = &uploadBatchNewTarget{ref: &ref, refVisible: true, changed: make(chan struct{})}
+	b.targets.byKey[key] = &sharedUploadTarget{ref: &ref, refVisible: true, changed: make(chan struct{})}
 	reader := svc.dataSetCostReader.(*prepareCostReader)
 	reader.info.PDPEndEpoch = 999
 	reader.info.ClientDataSetID = types.NewBigInt(9999)

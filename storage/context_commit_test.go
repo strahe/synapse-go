@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -1887,6 +1888,51 @@ func TestWaitForCommitTrustsOnlyCurrentChainState(t *testing.T) {
 	})
 }
 
+func TestSharedCreateTracksNonceVerification(t *testing.T) {
+	pieces := []cid.Cid{batchTestPiece(t, "first").PieceCID, batchTestPiece(t, "second").PieceCID}
+	for _, tc := range []struct {
+		name         string
+		pieceIDs     []uint64
+		providerErr  error
+		wantVerified bool
+	}{
+		{"provider only", []uint64{8}, nil, false},
+		{"single piece recovered from chain", []uint64{8}, errors.New("status unavailable"), true},
+		{"batch confirmed by both", []uint64{8, 9}, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clientID := types.NewBigInt(7)
+			reader := &fakeFWSSDataSetReader{
+				info:    matchingRecoveryDataSetInfo(testProvider(), types.NewBigInt(42), clientID),
+				addedFn: recordedPieces(42, tc.pieceIDs...),
+			}
+			client := &fakePDPProviderClient{
+				waitForCreateAndAddFn: func(context.Context, string, time.Duration) (*pdp.AddPiecesStatus, error) {
+					if tc.providerErr != nil {
+						return nil, tc.providerErr
+					}
+					return confirmedAddStatus(common.HexToHash("0xbb"), tc.pieceIDs...), nil
+				},
+			}
+			target := mustWritableProviderContext(t, client, WithFWSSDataSetReader(reader))
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			result, err := target.waitForCommit(ctx, CommitSubmission{
+				Kind: CommitKindCreateAndAdd, TransactionID: chainCheckTx,
+				StatusURL:  "https://sp.example.com/pdp/data-sets/created/" + chainCheckTx,
+				ProviderID: target.ProviderID(), Identity: target.ContextIdentity(),
+				ClientDataSetID: &clientID, Nonce: new(types.NewBigInt(99)), PieceCIDs: pieces[:len(tc.pieceIDs)],
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !result.DataSet.Equal(testDataSetRef(types.NewBigInt(42), clientID)) || result.DataSet.verifiedByNonce != tc.wantVerified {
+				t.Fatalf("data set=%+v, want 42 with nonce verification=%t", result.DataSet, tc.wantVerified)
+			}
+		})
+	}
+}
+
 func TestWaitForCreateAndAddConfirmsFromVerifiedRecord(t *testing.T) {
 	t.Parallel()
 	statusURL := "https://sp.example.com/pdp/data-sets/created/" + chainCheckTx
@@ -2265,6 +2311,108 @@ func TestCommitNonceChecksProviderPieceCount(t *testing.T) {
 			if !errors.Is(err, pdp.ErrInvalidStatus) || reader.addedCalls != 0 {
 				t.Fatalf("error=%v record reads=%d, want pdp.ErrInvalidStatus without a chain read", err, reader.addedCalls)
 			}
+		})
+	}
+}
+
+func TestSharedCreateRejectsChangedProviderConfirmation(t *testing.T) {
+	pieces := []cid.Cid{batchTestPiece(t, "one").PieceCID, batchTestPiece(t, "two").PieceCID}
+	ids := []uint64{8, 9}
+	for _, tc := range []struct {
+		name             string
+		count, confirmed int
+		pendingFirst     bool
+		wantErr          error
+	}{
+		{"single piece", 1, 1, true, ErrDataSetCorrelationConflict},
+		{"wrong piece count", 1, 2, true, pdp.ErrInvalidStatus},
+		{"batch", 2, 2, false, ErrDataSetCorrelationConflict},
+		{"batch after pending add", 2, 2, true, ErrDataSetCorrelationConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				id := types.NewBigInt(7)
+				reader := &fakeFWSSDataSetReader{
+					info:    matchingRecoveryDataSetInfo(testProvider(), types.NewBigInt(55), id),
+					addedFn: recordedPieces(55, ids[:tc.count]...),
+				}
+				client := &fakePDPProviderClient{waitForCreateAndAddFn: func(context.Context, string, time.Duration) (*pdp.AddPiecesStatus, error) {
+					if tc.pendingFirst && reader.addedCalls == 0 {
+						status := pendingAddStatus()
+						status.DataSetID = types.NewBigInt(55)
+						return status, nil
+					}
+					status := confirmedAddStatus(common.HexToHash("0xbb"), ids[:tc.confirmed]...)
+					status.DataSetID = types.NewBigInt(56)
+					return status, nil
+				}}
+				target := mustWritableProviderContext(t, client, WithFWSSDataSetReader(reader))
+				ctx, cancel := context.WithTimeout(t.Context(), 2*commitPollInterval)
+				defer cancel()
+				result, err := target.waitForCommit(ctx, CommitSubmission{
+					Kind: CommitKindCreateAndAdd, TransactionID: chainCheckTx, StatusURL: "https://sp.example.com/pdp/data-sets/created/" + chainCheckTx,
+					ProviderID: target.ProviderID(), Identity: target.ContextIdentity(), ClientDataSetID: &id, Nonce: new(types.NewBigInt(99)),
+					PieceCIDs: pieces[:tc.count],
+				})
+				state := &sharedUploadTarget{clientDataSetID: id, changed: make(chan struct{})}
+				targets := newUploadTargets(context.Background(), time.Second, time.Minute)
+				err = targets.finishSharedCreate(state, id, target.ProviderID(), result, err)
+				recovery, ok := errors.AsType[*CommitRecoveryError](err)
+				if result != nil || !errors.Is(err, tc.wantErr) || !ok || recovery.Submission() == nil || len(recovery.PieceCIDs()) != tc.count {
+					t.Fatalf("result=%+v error=%v, want a recoverable %v", result, err, tc.wantErr)
+				}
+				if reader.addedCalls != 1 || !state.refVisible || state.ref == nil || !state.ref.Equal(testDataSetRef(types.NewBigInt(55), id)) {
+					t.Fatalf("state=%+v reads=%d, want verified data set 55", state, reader.addedCalls)
+				}
+				reader.findInfo = matchingRecoveryDataSetInfo(testProvider(), types.NewBigInt(56), id)
+				var snapshot uploadTargetSnapshot
+				snapshot.captureLocked(state)
+				if ref, err := snapshot.resolve(ctx, target); ref != nil || !errors.Is(err, ErrDataSetCorrelationConflict) {
+					t.Fatalf("recovered data set=%+v error=%v, want a conflict", ref, err)
+				}
+			})
+		})
+	}
+}
+
+func TestSharedCreateDiscardsInvalidatedRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		readErr error
+		reorg   bool
+		wantErr error
+	}{
+		{"nonce disappeared", warmstorage.ErrNotFound, false, context.DeadlineExceeded},
+		{"nonce conflicted", ErrDataSetCorrelationConflict, false, ErrDataSetCorrelationConflict},
+		{"reorg with no reader", warmstorage.ErrClosed, true, pdp.ErrTxRejected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				id := types.NewBigInt(7)
+				reader := &fakeFWSSDataSetReader{info: matchingRecoveryDataSetInfo(testProvider(), types.NewBigInt(42), id)}
+				reader.addedFn = func(ctx context.Context, payer common.Address, nonce types.BigInt, count int) (*warmstorage.AddedPieces, error) {
+					if reader.addedCalls == 1 {
+						return recordedPieces(42, 8)(ctx, payer, nonce, count)
+					}
+					return nil, tc.readErr
+				}
+				client := &fakePDPProviderClient{waitForCreateAndAddFn: func(context.Context, string, time.Duration) (*pdp.AddPiecesStatus, error) {
+					status := pendingAddStatus()
+					if tc.reorg && reader.addedCalls > 0 {
+						status.TxStatus = "reorged"
+						return status, pdp.ErrTxRejected
+					}
+					return status, nil
+				}}
+				target := mustWritableProviderContext(t, client, WithFWSSDataSetReader(reader))
+				ctx, cancel := context.WithTimeout(t.Context(), commitPollInterval+time.Second)
+				defer cancel()
+				url := "https://sp.example.com/pdp/data-sets/created/" + chainCheckTx
+				result, err := target.WaitForCreateAndAdd(ctx, url, id, WithCommitNonce(types.NewBigInt(99), 1))
+				if _, verified := errors.AsType[*verifiedCreateError](err); verified || result != nil || !errors.Is(err, tc.wantErr) || reader.addedCalls != 2 {
+					t.Fatalf("result=%+v error=%v verified=%t, want %v without a reference", result, err, verified, tc.wantErr)
+				}
+			})
 		})
 	}
 }

@@ -165,16 +165,16 @@ func TestSharedUploadRejectsConflictingTermination(t *testing.T) {
 	record.PDPEndEpoch = 123
 	reader := &fakeFWSSDataSetReader{info: record}
 	target := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(reader))
-	key, _, err := uploadBatchTargetKey(target)
+	key, _, err := uploadTargetKey(target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b.newTargets[key] = &uploadBatchNewTarget{ref: &ref, refVisible: true, changed: make(chan struct{})}
-	if err := b.checkSharedUpload(t.Context(), target); !errors.Is(err, ErrInvalidArgument) {
+	b.targets.byKey[key] = &sharedUploadTarget{ref: &ref, refVisible: true, changed: make(chan struct{})}
+	if _, err := b.targets.checkSharedUpload(t.Context(), target); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("termination on another target: %v", err)
 	}
 	record.ClientDataSetID = ref.ClientDataSetID()
-	if err := b.checkSharedUpload(t.Context(), target); err != nil {
+	if _, err := b.targets.checkSharedUpload(t.Context(), target); err != nil {
 		t.Fatalf("matching termination should allow replacement: %v", err)
 	}
 }
