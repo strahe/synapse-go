@@ -32,9 +32,12 @@ Each package below may import others on this list only from lower-numbered layer
    caller's targets and their order.
 2. The SDK streams the piece to the primary provider. Secondary providers
    pull it from the primary. These pulls can overlap the primary commit.
-3. The SDK queues each copy for commit as it becomes ready. The
-   [batcher](../storage/upload_batcher.go) can combine compatible uploads
-   into one on-chain transaction.
+3. [Shared upload targets](../storage/upload_targets.go) coordinate creation
+   and recovery for unbound contexts. Direct uploads resolve the primary
+   after storage and each secondary before signing its pull. Waiting for a
+   shared target does not use a commit slot. The
+   [batcher](../storage/upload_batcher.go) groups compatible pieces and
+   resolves their shared target at submission.
 4. [The upload pipeline](../storage/service_upload.go) returns confirmed
    copies and failed attempts. One confirmed copy suffices for a nil error.
    `UploadResult.Complete` reports whether all copies requested by this call
@@ -65,7 +68,8 @@ funding transaction.
   Low-level methods handle protocol details such as bounded read retries
   but stop at the requested step. `Store` never commits a piece.
 - **Estimates.** When given upload contexts, `Prepare` accounts for data sets
-  the batcher reuses without changing the original contexts. While a shared
+  the service reuses in either commit mode. It reads a snapshot and checks
+  for changes after pricing, leaving the contexts untouched. While a shared
   data set is being created, `Prepare` returns `ErrUploadTargetPending` for
   that target, but uploads can wait for confirmation. Precomputed costs
   bypass target resolution in `Prepare`. Funding must honor the deposit,
@@ -76,5 +80,5 @@ funding transaction.
 - **Recovery.** Distinguish unsent writes, unknown outcomes and confirmed
   failures. Preserve available hashes, submission records and correlation IDs.
   Retry an uncertain write automatically only if the protocol prevents
-  duplicate effects. Document [what to save and when](../storage/doc.go#L276)
+  duplicate effects. Document [what to save and when](../storage/doc.go#L295)
   and the limits of recovery.

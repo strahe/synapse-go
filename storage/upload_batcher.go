@@ -1137,21 +1137,21 @@ func (task *uploadBatchTask) wait(ctx context.Context, onSubmitted func(string))
 
 // authorizePull returns the pull target and authorization for a secondary,
 // using the shared data set for unbound targets.
-func (b *UploadBatcher) authorizePull(ctx context.Context, target StorageContext, pieces []PieceInput) (StorageContext, []byte, error) {
+func (b *UploadBatcher) authorizePull(ctx context.Context, target StorageContext, pieces []PieceInput) (uploadTargetPlan, []byte, error) {
 	if err := b.validateTarget(target); err != nil {
-		return nil, nil, err
+		return uploadTargetPlan{}, nil, err
 	}
 	resolved, err := resolveUploadTarget(ctx, target, b.identity.Payer)
 	if err != nil {
-		return nil, nil, err
+		return uploadTargetPlan{}, nil, err
 	}
 	return b.authorizeResolvedPull(ctx, resolved, pieces)
 }
 
-func (b *UploadBatcher) authorizeResolvedPull(ctx context.Context, target StorageContext, pieces []PieceInput) (StorageContext, []byte, error) {
+func (b *UploadBatcher) authorizeResolvedPull(ctx context.Context, target StorageContext, pieces []PieceInput) (uploadTargetPlan, []byte, error) {
 	const op = "storage.UploadBatcher.authorizePull"
 	if err := b.validateTarget(target); err != nil {
-		return nil, nil, err
+		return uploadTargetPlan{}, nil, err
 	}
 	auth := commitAuthorization{
 		identity:                  b.identity,
@@ -1162,13 +1162,13 @@ func (b *UploadBatcher) authorizeResolvedPull(ctx context.Context, target Storag
 	}
 	plan, err := b.targets.planUpload(ctx, target, false)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%s: %w", op, err)
+		return uploadTargetPlan{}, nil, fmt.Errorf("%s: %w", op, err)
 	}
 	extraData, _, err := presignCommitAuthorization(ctx, op, auth, plan.ref, pieces, plan.createID())
 	if err != nil {
-		return nil, nil, err
+		return uploadTargetPlan{}, nil, err
 	}
-	return plan.target, extraData, nil
+	return plan, extraData, nil
 }
 
 // Flush waits for uploads started before this call to reach the batcher,

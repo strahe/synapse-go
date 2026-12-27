@@ -1305,10 +1305,15 @@ func TestProviderContextUploadCommitFailureKeepsSubmission(t *testing.T) {
 		},
 	}
 
-	_, err = mustWritableProviderContext(t, client).Upload(context.Background(), bytes.NewReader(data), nil)
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		target := mustWritableProviderContext(t, client, WithFWSSDataSetReader(defaultTermsReader{}))
+		_, err = target.Upload(ctx, bytes.NewReader(data), nil)
+	})
 	commitErr, ok := errors.AsType[*CommitError](err)
-	if !ok {
-		t.Fatalf("Upload error=%v, want CommitError", err)
+	if !ok || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Upload error=%v, want CommitError wrapping the confirmation deadline", err)
 	}
 	if commitErr.PieceCID != info.CIDv2 || commitErr.Size != int64(len(data)) {
 		t.Fatalf("CommitError piece=%s size=%d, want %s and %d", commitErr.PieceCID, commitErr.Size, info.CIDv2, len(data))

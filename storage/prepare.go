@@ -69,11 +69,11 @@ type PrepareResult struct {
 // of PieceSizes across the supplied contexts. A missing or mismatched payer,
 // chain ID or [Options.RecordKeeper] returns [ErrInvalidArgument]. Pricing an
 // existing data set without [Options.DataSetCostReader] or [Options.PaymentToken]
-// returns [ErrUninitialized]. Unconfirmed bindings also require a
-// [DataSetSnapshotReader] on the context. Supplying [PrepareOptions.Costs]
-// skips these checks.
+// returns [ErrUninitialized]. Contexts require the same readers as uploads.
+// Supplying [PrepareOptions.Costs] skips target resolution and these checks.
 //
-// An unbound context uses the service batcher's shared target when available.
+// Prepare prices the same shared data sets as [Service.UploadToContexts],
+// including when batching is disabled.
 // A terminated shared target is priced as a new data set. An explicitly bound
 // terminated target returns [DataSetPDPPaymentTerminatedError].
 // [ErrUploadTargetPending] means the target is not yet stable enough to price.
@@ -212,21 +212,27 @@ func (s *Service) prepareCosts(ctx context.Context, opts *PrepareOptions) (*cost
 	if s.costCalc == nil {
 		return nil, fmt.Errorf("%w: no CostCalculator configured", ErrUninitialized)
 	}
-	var snapshots []uploadTargetSnapshot
+	for i, target := range opts.Contexts {
+		if err := checkUploadReader(target); err != nil {
+			return nil, fmt.Errorf("contexts[%d]: %w", i, err)
+		}
+	}
+	targets := s.uploadTargets()
+	var release func()
 	if b := s.uploadBatcher; b != nil {
-		var release func()
-		ctx, release = b.bindContext(ctx)
-		defer release()
-		var err error
 		for _, target := range opts.Contexts {
 			if err := b.validateTarget(target); err != nil {
 				return nil, err
 			}
 		}
-		snapshots, err = b.targets.snapshotCostTargets(opts.Contexts)
-		if err != nil {
-			return nil, err
-		}
+		ctx, release = b.bindContext(ctx)
+	} else {
+		ctx, release = targets.lookupContext(ctx)
+	}
+	defer release()
+	snapshots, err := targets.snapshotCostTargets(opts.Contexts)
+	if err != nil {
+		return nil, err
 	}
 	if err := uploadBatchContextError(ctx, nil); err != nil {
 		return nil, err
@@ -240,13 +246,11 @@ func (s *Service) prepareCosts(ctx context.Context, opts *PrepareOptions) (*cost
 		})
 	}
 	err = uploadBatchContextError(ctx, err)
-	if s.uploadBatcher != nil {
-		if targetErr := s.uploadBatcher.targets.checkCostTargets(snapshots); targetErr != nil {
-			if err == nil || errors.Is(targetErr, ErrClosed) {
-				return nil, targetErr
-			}
-			return nil, errors.Join(targetErr, err)
+	if targetErr := targets.checkCostTargets(snapshots); targetErr != nil {
+		if err == nil || errors.Is(targetErr, ErrClosed) {
+			return nil, targetErr
 		}
+		return nil, errors.Join(targetErr, err)
 	}
 	if err != nil {
 		return nil, err
@@ -263,9 +267,6 @@ func (s *Service) prepareRefs(ctx context.Context, opts *PrepareOptions, snapsho
 		refs[i].Provider = target.GetProviderInfo()
 		dataSet, bound := target.DataSetRef()
 		if !bound {
-			if snapshots == nil {
-				continue
-			}
 			parent := target.(unboundUploadTarget)
 			ref, err := snapshots[i].resolve(ctx, parent)
 			if ref != nil && terminatedSharedDataSet(*ref, err) {

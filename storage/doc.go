@@ -67,13 +67,37 @@
 // Only the application can grant access to a wider scope. Downloads return
 // the stored bytes for the caller to verify and decrypt.
 //
+// # Upload targets
+//
+// High-level uploads and [Service.Prepare] with contexts require a
+// [FWSSDataSetReader] on each target. Unbound and offline-bound contexts
+// also require [DataSetSnapshotReader]. The root client supplies both.
+// Standalone callers use [WithFWSSDataSetReader] on the context.
+//
+// A service and the contexts it creates reuse a writable data set for the
+// same provider, service URL, payee, CDN setting and data-set metadata.
+// File metadata may vary. Reuse applies with or without batching and leaves
+// the original [ProviderContext] unbound. [ProviderContext.CreateAndAdd]
+// creates an independent data set.
+//
+// A manually constructed context uses its own state for direct Upload calls.
+// Passing it to [Service.UploadToContexts] uses the receiving service's state.
+// Services and contexts using the same [UploadBatcher] share its state.
+//
+// While one upload creates the data set, other uploads can wait and
+// [Service.Prepare] returns [ErrUploadTargetPending]. After an uncertain
+// creation or an interrupted pull that may have delivered a create
+// authorization, the SDK checks the original client data-set ID on chain.
+// Reusing that ID guards against a second creation. Finding the data set
+// does not confirm which pieces were added. See Submission recovery.
+//
 // # Upload batching
 //
 // The root synapse Client enables commit batching for high-level Upload calls
-// by default. Uploads to the same target with the same access to commit
-// records share a three-second idle wait. A slow transfer, including a copy
-// waiting for a busy provider to accept its pull, can delay submission
-// indefinitely. At most four batches are signed and submitted at once.
+// by default. Compatible uploads share a three-second idle wait.
+// A slow transfer, including a copy waiting for a busy provider to accept
+// its pull, can delay submission indefinitely. At most four batches are
+// signed and submitted at once.
 // Confirmation waits do not consume that limit. Configure the root coordinator
 // with [synapse.WithUploadBatching], or disable it with
 // [synapse.WithoutUploadBatching].
@@ -89,11 +113,8 @@
 // Compatible uploads share a window only when their immutable target matches.
 // Existing data sets match by provider, complete DataSetRef, and exact service
 // URL. New data sets also require the same payee, CDN setting, and data-set
-// metadata. Uploads to the same new target share one data set for the
-// coordinator's lifetime, across windows and sequential uploads, without
-// binding or mutating the source ProviderContext.
-// Uploads with different layout cutoffs or different access to commit records
-// use separate windows but still share the same data set.
+// metadata. Uploads with different layout cutoffs or different preflight
+// references use separate windows.
 // Unbound targets reserve creation space in every window so a terminated shared
 // data set can be replaced without exceeding the message-size limit.
 //
@@ -139,9 +160,8 @@
 //
 // Standalone users can construct [UploadBatcher] with [NewUploadBatcher] and
 // inject it through [Options.UploadBatcher] or [WithUploadBatcher]. The caller
-// owns an injected coordinator and must flush or close it. With no injected
-// coordinator, standalone services and contexts retain immediate per-upload
-// commits.
+// owns an injected coordinator and must flush or close it. Without a
+// coordinator, standalone services and contexts commit each copy separately.
 //
 // During a multi-copy Service upload, the primary and every secondary
 // participate in batching. Replicas from one Upload call are not guaranteed to
@@ -254,8 +274,7 @@
 // [Options.RecordKeeper]. It supplies [Options.DataSetCostReader] when the
 // resolved PDPVerifier address is nonzero. New targets, refs with explicit
 // state and precomputed costs do not require this reader.
-// Existing uploads require known default USDFC terms and a reader on the
-// target context. See [WithFWSSDataSetReader].
+// Appends require known default USDFC terms.
 //
 // UploadToContexts does not select replacements. The first context stores the
 // reader; later contexts pull from it, waiting while a provider's pull queue is

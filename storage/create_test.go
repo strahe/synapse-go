@@ -107,8 +107,9 @@ func TestServiceNewProviderContextResolvesDefaultsAndCopiesInputs(t *testing.T) 
 	if err != nil {
 		t.Fatalf("NewProviderContext: %v", err)
 	}
-	if got != want {
-		t.Fatalf("got=%p want=%p", got, want)
+	if got == want || got.core.targets != svc.uploadTargets() || want.core.targets == got.core.targets ||
+		!got.ProviderID().Equal(want.ProviderID()) || got.ServiceURL() != want.ServiceURL() || got.CDNEnabled() != want.CDNEnabled() {
+		t.Fatal("service context must keep the provider and use the service's own upload state")
 	}
 }
 
@@ -383,7 +384,7 @@ func TestServiceSelectUploadContextsPreservesUsablePartialSelection(t *testing.T
 	if !errors.As(err, &insufficient) || insufficient.Requested != 2 || insufficient.Available != 1 {
 		t.Fatalf("error=%#v", err)
 	}
-	if selection == nil || len(selection.Contexts) != 1 || selection.Contexts[0] != ctx1 || selection.Complete {
+	if selection == nil || len(selection.Contexts) != 1 || !selection.Contexts[0].ProviderID().Equal(ctx1.ProviderID()) || selection.Contexts[0].(*ProviderContext).core.targets != svc.uploadTargets() || selection.Complete {
 		t.Fatalf("selection=%+v", selection)
 	}
 }

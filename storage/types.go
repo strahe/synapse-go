@@ -315,7 +315,7 @@ type FailedAttempt struct {
 	Role       CopyRole
 	Stage      CopyStage // pipeline stage where the failure occurred
 	Err        error
-	Explicit   bool // true when the provider was caller-specified (no auto-retry)
+	Explicit   bool // true when the caller specified the provider (no provider replacement)
 	// Submission is set when the SDK validated and registered the commit
 	// handle before this attempt ended. Nil means the handle is unknown, not
 	// that the provider rejected the submission; it does not imply retrying is

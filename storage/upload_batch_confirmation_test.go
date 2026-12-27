@@ -31,23 +31,31 @@ func streamBatchTestPiece(_ context.Context, r io.Reader, _ pdp.UploadPieceStrea
 	return &pdp.UploadStreamingResult{PieceCID: info.CIDv2, Size: int64(info.RawSize)}, nil
 }
 
-func TestUploadBatcherSeparatesCommitChecksOnSharedDataSet(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		order [3]int
-	}{
-		{"provider first", [3]int{0, 1, 2}},
-		{"reader first", [3]int{1, 0, 2}},
+func TestBatchedUploadRequiresReaderBeforeStore(t *testing.T) {
+	provider := &fakePDPProviderClient{uploadStreamingFn: streamBatchTestPiece}
+	target := mustWritableProviderContext(t, provider, WithUploadBatcher(chainCheckUploadBatcher(t)), WithFWSSDataSetReader(nil))
+	bound, err := target.ForDataSet(testDataSetRef(types.NewBigInt(42), types.NewBigInt(7)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, upload := range map[string]func(context.Context, io.Reader, *ContextUploadOptions) (*UploadResult, error){
+		"unbound": target.Upload, "offline binding": bound.Upload,
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				checkSharedDataSetConfirmation(t, tc.order)
-			})
+		t.Run(name, func(t *testing.T) {
+			input := &readCountingReader{}
+			result, err := upload(t.Context(), input, nil)
+			if result != nil || !errors.Is(err, ErrUninitialized) || input.reads != 0 {
+				t.Fatalf("result=%+v err=%v reads=%d, want ErrUninitialized before reading", result, err, input.reads)
+			}
 		})
 	}
 }
 
-func checkSharedDataSetConfirmation(t *testing.T, order [3]int) {
+func TestUploadBatcherChecksAppendsToSharedDataSet(t *testing.T) {
+	synctest.Test(t, checkSharedDataSetConfirmation)
+}
+
+func checkSharedDataSetConfirmation(t *testing.T) {
 	t.Helper()
 	batcher := chainCheckUploadBatcher(t)
 	id := types.NewBigInt(42)
@@ -94,37 +102,37 @@ func checkSharedDataSetConfirmation(t *testing.T, order [3]int) {
 			return confirmedAddStatus(common.HexToHash(chainCheckTx), 18, 19), nil
 		},
 	}
-	var uploads [3]struct {
-		release chan struct{}
-		result  *UploadResult
-		err     error
+	newTarget := func() *ProviderContext {
+		return mustWritableProviderContext(t, provider, WithUploadBatcher(batcher), WithFWSSDataSetReader(reader))
 	}
+	first, err := newTarget().Upload(t.Context(), bytes.NewReader(make([]byte, 256)), nil)
+	if err != nil || first == nil || !first.Complete || len(first.Copies) != 1 ||
+		!first.Copies[0].IsNewDataSet || !first.Copies[0].DataSetID.Equal(id) || !first.Copies[0].PieceID.Equal(types.NewBigInt(7)) {
+		t.Fatalf("first upload result=%+v, err=%v, want piece 7 in new data set 42", first, err)
+	}
+	var uploads [2]struct {
+		result *UploadResult
+		err    error
+	}
+	release := make(chan struct{})
 	var wg sync.WaitGroup
-	for i, r := range []FWSSDataSetReader{nil, reader, reader} {
+	for i := range uploads {
 		u := &uploads[i]
-		u.release = make(chan struct{})
-		target := mustWritableProviderContext(t, provider, WithUploadBatcher(batcher), WithFWSSDataSetReader(r))
+		target := newTarget()
 		wg.Go(func() {
-			data := bytes.NewReader(bytes.Repeat([]byte{byte(i)}, 256))
+			data := bytes.NewReader(bytes.Repeat([]byte{byte(i + 1)}, 256))
 			u.result, u.err = target.Upload(t.Context(), data, &ContextUploadOptions{
-				OnStored: func(types.BigInt, cid.Cid) { <-u.release },
+				OnStored: func(types.BigInt, cid.Cid) { <-release },
 			})
 		})
-	}
-	// Keep the reader window open until the provider-only upload has created the data set.
-	synctest.Wait()
-	for _, i := range order {
-		close(uploads[i].release)
 		synctest.Wait()
 	}
+	close(release)
 	wg.Wait()
 	if creates != 1 || adds != 1 || reader.addedCalls != 1 {
 		t.Fatalf("creates=%d, adds=%d, nonce lookups=%d, want one each", creates, adds, reader.addedCalls)
 	}
-	if u := uploads[0]; u.err != nil || u.result == nil || len(u.result.Copies) != 1 || !u.result.Copies[0].PieceID.Equal(types.NewBigInt(7)) {
-		t.Fatalf("provider-only upload result=%+v, err=%v, want piece 7", u.result, u.err)
-	}
-	for _, u := range uploads[1:] {
+	for _, u := range uploads {
 		if u.result != nil || !errors.Is(u.err, ErrDataSetCorrelationConflict) {
 			t.Errorf("reader upload result=%+v, err=%v, want correlation conflict", u.result, u.err)
 		}

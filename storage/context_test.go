@@ -893,6 +893,49 @@ func TestDataSetContextCommitRejectsEndedAndValidatorFailuresBeforeAddPieces(t *
 	})
 }
 
+func TestContextUploadRequiresSnapshotReaderBeforeStore(t *testing.T) {
+	ref := testDataSetRef(testID(42), testID(7))
+	for _, tc := range []struct {
+		name   string
+		reader FWSSDataSetReader
+	}{
+		{"missing reader", nil},
+		{"records only", struct{ FWSSDataSetReader }{defaultTermsReader{ref: ref}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			signer := &atomicStorageSigner{StorageSigner: mustTestSigner(t)}
+			client := &fakePDPProviderClient{uploadStreamingFn: streamBatchTestPiece}
+			provider, err := newProviderContext(testProvider(), client, signer,
+				WithPayer(testPayer()), WithChainID(serviceTestIdentity().ChainID),
+				WithRecordKeeper(testRecordKeeper()), WithFWSSDataSetReader(tc.reader))
+			if err != nil {
+				t.Fatal(err)
+			}
+			bound, err := provider.ForDataSet(ref)
+			if err != nil {
+				t.Fatal(err)
+			}
+			input := &readCountingReader{}
+			if result, err := provider.Upload(t.Context(), input, nil); result != nil || !errors.Is(err, ErrUninitialized) {
+				t.Fatalf("unbound upload: result=%v err=%v", result, err)
+			}
+			if result, err := bound.Upload(t.Context(), input, nil); result != nil || !errors.Is(err, ErrUninitialized) {
+				t.Fatalf("offline binding: result=%v err=%v", result, err)
+			}
+			calc := &stubCostCalc{}
+			svc := mustNewService(t, Options{CostCalculator: calc, FWSSDataSetReader: defaultTermsReader{}})
+			for _, target := range []StorageContext{provider, bound} {
+				if quote, err := svc.Prepare(t.Context(), &PrepareOptions{PieceSizes: []uint64{127}, Contexts: []StorageContext{target}}); quote != nil || !errors.Is(err, ErrUninitialized) || len(calc.gotRefs) != 0 {
+					t.Fatalf("Prepare(%T) = %+v, %v, want missing reader before pricing", target, quote, err)
+				}
+			}
+			if input.reads != 0 || signer.calls.Load() != 0 {
+				t.Fatalf("reads=%d signatures=%d, want none", input.reads, signer.calls.Load())
+			}
+		})
+	}
+}
+
 func TestDataSetContextUploadRejectsEndedExistingDataSetBeforeStore(t *testing.T) {
 	dataSetID := types.NewBigInt(13269)
 	storeCalled := false
@@ -905,7 +948,8 @@ func TestDataSetContextUploadRejectsEndedExistingDataSetBeforeStore(t *testing.T
 			return nil, nil
 		},
 	}
-	c := mustWritableDataSetContext(t, client, testDataSetRef(dataSetID, types.NewBigInt(99)), WithFWSSDataSetReader(reader))
+	c := mustWritableDataSetContext(t, client, testDataSetRef(dataSetID, types.NewBigInt(99)),
+		WithFWSSDataSetReader(struct{ FWSSDataSetReader }{reader}))
 	_, err := c.Upload(context.Background(), bytes.NewReader([]byte("payload")), nil)
 	requireDataSetPDPPaymentTerminated(t, err, dataSetID, 3778900)
 	if storeCalled {

@@ -8,11 +8,13 @@ import (
 	"github.com/strahe/synapse-go/internal/redact"
 )
 
-// Upload stores a single copy and commits it to a new data set. opts may be
-// nil. With batching, it commits to the data set the batcher shares for this
-// provider, data-set metadata, and CDN setting. Successful admission transfers
-// ownership to the batcher; later caller cancellation stops waiting but not the
-// commit.
+// Upload stores one copy and reuses the target's writable data set across
+// calls. The context remains unbound. Use [ProviderContext.CreateAndAdd] for
+// an independent creation. Upload requires [WithFWSSDataSetReader] with
+// [DataSetSnapshotReader] support. opts may be nil.
+//
+// With batching, successful admission transfers ownership to the batcher.
+// Later caller cancellation stops waiting but does not cancel the commit.
 func (c *ProviderContext) Upload(ctx context.Context, r io.Reader, opts *ContextUploadOptions) (*UploadResult, error) {
 	return c.core.upload(ctx, "storage.ProviderContext.Upload", c, nil, r, opts)
 }
@@ -62,23 +64,28 @@ func (c *contextCore) upload(ctx context.Context, op string, target StorageConte
 		defer releaseContext()
 	}
 
+	if err := checkUploadReader(target); err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
+	if c.targets.closed() {
+		return nil, ErrClosed
+	}
 	resolved, err := c.resolveWritableTarget(ctx, op, ref)
 	if err != nil {
 		return nil, uploadBatchContextError(ctx, err)
 	}
-	if resolved != c {
-		c = resolved
+	c = resolved.forUpload()
+	if ref == nil {
+		target = &ProviderContext{core: c}
+		target, err = c.targets.checkSharedUpload(ctx, target)
+		if err != nil {
+			return nil, uploadBatchContextError(ctx, err)
+		}
+	} else {
 		target = &DataSetContext{core: c, ref: *ref}
 	}
-	c = c.forUpload()
 	var transfer *uploadBatchTransfer
 	if reservation != nil {
-		if ref == nil {
-			target, err = c.uploadBatcher.targets.checkSharedUpload(ctx, target)
-			if err != nil {
-				return nil, uploadBatchContextError(ctx, err)
-			}
-		}
 		var err error
 		transfer, err = reservation.beginTransfer(target)
 		if err != nil {
@@ -128,12 +135,16 @@ func (c *contextCore) upload(ctx context.Context, op string, target StorageConte
 	)
 	batched := c.uploadBatcher != nil
 	if !batched {
-		submission, err = c.submitCommit(ctx, op, ref, commitRequest{CommitRequest: CommitRequest{
-			Pieces:      pieceInputs,
-			OnSubmitted: onCommitSubmitted,
-		}})
-		if err == nil {
-			commit, err = c.waitForSubmission(ctx, op, ref, *submission, true)
+		for attempt := 0; ; attempt++ {
+			var plan uploadTargetPlan
+			plan, err = c.targets.planUpload(ctx, target, true)
+			if err != nil {
+				break
+			}
+			commit, submission, err = c.targets.commitDirect(ctx, plan, CommitRequest{Pieces: pieceInputs, OnSubmitted: onCommitSubmitted})
+			if attempt != 0 || ctx.Err() != nil || !c.targets.retireUnsent(plan, submission, err) {
+				break
+			}
 		}
 	} else {
 		task, enqueueErr := c.uploadBatcher.enqueue(ctx, reservation.seq, target, pieceInputs[0], transfer)

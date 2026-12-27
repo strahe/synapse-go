@@ -71,7 +71,7 @@ func TestBatchRecoveryRetainsFirstRecord(t *testing.T) {
 				t.Fatal(err)
 			}
 			newID, err := decodeCreateAndAddIdentity("test", auth, testPayer(), false, ReadPublic)
-			if _, bound := pull.DataSetRef(); err != nil || bound || newID.Equal(id) {
+			if _, bound := pull.target.DataSetRef(); err != nil || bound || newID.Equal(id) {
 				t.Fatalf("expected replacement for terminated data set, id=%v bound=%v err=%v", newID, bound, err)
 			}
 		})

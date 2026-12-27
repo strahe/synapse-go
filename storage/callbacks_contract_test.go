@@ -451,6 +451,7 @@ func TestContextUpload_CallbackPanicReachesCaller(t *testing.T) {
 				WithPayer(testPayer()),
 				WithRecordKeeper(testRecordKeeper()),
 				WithChainID(types.ChainID(314159)),
+				WithFWSSDataSetReader(defaultTermsReader{}),
 				WithLogger(slog.New(logs)),
 			)
 			if err != nil {
@@ -552,6 +553,7 @@ func TestContextUpload_Callbacks(t *testing.T) {
 		WithPayer(testPayer()),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
+		WithFWSSDataSetReader(defaultTermsReader{}),
 	)
 	if err != nil {
 		t.Fatalf("NewContext: %v", err)
@@ -660,6 +662,7 @@ func TestContextUploadRejectsUnexpectedConfirmedPieceCount(t *testing.T) {
 		WithPayer(testPayer()),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
+		WithFWSSDataSetReader(defaultTermsReader{}),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -712,6 +715,7 @@ func TestContextUpload_CallbacksAllowZeroPieceID(t *testing.T) {
 		WithPayer(testPayer()),
 		WithRecordKeeper(testRecordKeeper()),
 		WithChainID(types.ChainID(314159)),
+		WithFWSSDataSetReader(defaultTermsReader{}),
 	)
 	if err != nil {
 		t.Fatalf("NewContext: %v", err)

@@ -1533,7 +1533,7 @@ func TestUploadBatcherCloseCancelsHighLevelStoreAndFlushReservationWait(t *testi
 			return nil, ctx.Err()
 		},
 	}
-	target := mustWritableProviderContext(t, client, WithUploadBatcher(batcher))
+	target := mustWritableProviderContext(t, client, WithUploadBatcher(batcher), WithFWSSDataSetReader(defaultTermsReader{}))
 	uploadDone := make(chan error, 1)
 	go func() {
 		_, err := target.Upload(context.Background(), bytes.NewReader(bytes.Repeat([]byte("close-store"), 128)), nil)
@@ -1602,7 +1602,7 @@ func TestProviderContextUploadCancellationRetainsAcceptedSlotForFlush(t *testing
 			}, nil
 		},
 	}
-	target := mustWritableProviderContext(t, client, WithUploadBatcher(batcher))
+	target := mustWritableProviderContext(t, client, WithUploadBatcher(batcher), WithFWSSDataSetReader(defaultTermsReader{}))
 	ctx, cancel := context.WithCancel(context.Background())
 	uploadDone := make(chan error, 1)
 	go func() {
@@ -2106,7 +2106,7 @@ func TestProviderContextUploadCancelInOnStoredReturnsCommitError(t *testing.T) {
 			return nil, errors.New("create-and-add must not run after cancel")
 		},
 	}
-	target := mustWritableProviderContext(t, client)
+	target := mustWritableProviderContext(t, client, WithFWSSDataSetReader(defaultTermsReader{}))
 	_, err = target.Upload(ctx, bytes.NewReader(data), &ContextUploadOptions{
 		OnStored: func(types.BigInt, cid.Cid) {
 			stored = true
@@ -2473,7 +2473,7 @@ func TestProviderContextUploadUsesInjectedBatcher(t *testing.T) {
 			}, nil
 		},
 	}
-	target := mustWritableProviderContext(t, client, WithUploadBatcher(batcher))
+	target := mustWritableProviderContext(t, client, WithUploadBatcher(batcher), WithFWSSDataSetReader(defaultTermsReader{}))
 	result, err := target.Upload(context.Background(), bytes.NewReader(data), nil)
 	if err != nil {
 		t.Fatalf("Upload: %v", err)
@@ -3649,12 +3649,12 @@ func TestBatchPullValidatesRecoveredTargetBeforeSigning(t *testing.T) {
 				t.Fatalf("authorizePull error=%v want %v", err, tc.wantErr)
 			}
 			if tc.wantErr != nil {
-				if pull != nil || auth != nil || signer.calls.Load() != 0 {
+				if pull.target != nil || auth != nil || signer.calls.Load() != 0 {
 					t.Fatal("signed an unsupported append")
 				}
 				return
 			}
-			ref, bound := pull.DataSetRef()
+			ref, bound := pull.target.DataSetRef()
 			if tc.ended {
 				id, err := decodeCreateAndAddIdentity("test", auth, testPayer(), false, ReadPublic)
 				if err != nil || bound || id.Equal(info.ClientDataSetID) {

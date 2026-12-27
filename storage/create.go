@@ -84,7 +84,18 @@ func (s *Service) NewProviderContext(ctx context.Context, providerID types.BigIn
 	if err := s.validateProviderContext(op, storageCtx, providerID); err != nil {
 		return nil, err
 	}
-	return storageCtx.withBindingOptions(op, resolved.ReadMode, opts.DataSetMetadata, opts.WithCDN == nil)
+	return s.uploadProvider(storageCtx).withBindingOptions(op, resolved.ReadMode, opts.DataSetMetadata, opts.WithCDN == nil)
+}
+
+// A resolver may cache the original context or serve more than one service.
+func (s *Service) uploadProvider(provider *ProviderContext) *ProviderContext {
+	if provider.core.targets == s.uploadTargets() {
+		return provider
+	}
+	core := *provider.core
+	core.targets = s.uploadTargets()
+	core.uploadBatcher = s.uploadBatcher
+	return &ProviderContext{core: &core}
 }
 
 // A factory may share a provider across calls. Keep explicit read and CDN
@@ -194,7 +205,7 @@ func (s *Service) SelectProviderContext(ctx context.Context, opts SelectProvider
 	if err := validateExcludedStorageContexts(op, []StorageContext{storageCtx}, resolved.ExcludeProviderIDs); err != nil {
 		return nil, err
 	}
-	return storageCtx.withBindingOptions(op, resolved.ReadMode, opts.DataSetMetadata, opts.WithCDN == nil)
+	return s.uploadProvider(storageCtx).withBindingOptions(op, resolved.ReadMode, opts.DataSetMetadata, opts.WithCDN == nil)
 }
 
 // SelectUploadContexts selects targets for Prepare and UploadToContexts. A
@@ -229,7 +240,7 @@ func (s *Service) SelectUploadContexts(ctx context.Context, opts SelectUploadCon
 			return nil, fmt.Errorf("%s: contexts[%d]: %w", op, i, err)
 		}
 		if provider, ok := resolvedTarget.(*ProviderContext); ok {
-			resolvedTarget, err = provider.withBindingOptions(op, resolved.ReadMode, opts.DataSetMetadata, opts.WithCDN == nil)
+			resolvedTarget, err = s.uploadProvider(provider).withBindingOptions(op, resolved.ReadMode, opts.DataSetMetadata, opts.WithCDN == nil)
 		} else {
 			err = validateTargetReadMode(op, resolvedTarget, resolved.ReadMode)
 		}
