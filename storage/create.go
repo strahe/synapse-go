@@ -49,17 +49,20 @@ type SelectUploadContextsOptions struct {
 	ExcludeProviderIDs []types.BigInt
 	DataSetMetadata    map[string]string
 	ReadMode           ReadMode
-	// AllowUnendorsedPrimary selects the primary from the full approved-provider
-	// pool without an endorsement read. The zero value requires endorsement.
+	// AllowUnendorsedPrimary lets automatic selection use the full approved
+	// pool for the primary without an endorsement read. By default, automatic
+	// selection requires an endorsed primary.
 	AllowUnendorsedPrimary bool
 	WithCDN                *bool
 }
 
 // UploadContextSelection contains the targets selected for one upload.
+// Only automatic selection can return a partial result.
 type UploadContextSelection struct {
 	// Contexts contains unique targets in primary-to-secondary order.
 	Contexts []StorageContext
-	// RequestedCopies is the requested copy count passed to the selector.
+	// RequestedCopies is the requested copy count. With ProviderIDs it is
+	// the number of distinct IDs, even when Copies was omitted.
 	RequestedCopies int
 	// Complete reports whether Contexts contains exactly RequestedCopies targets.
 	Complete bool
@@ -302,6 +305,9 @@ func (opts SelectUploadContextsOptions) checkExplicitTarget(target StorageContex
 			return fmt.Errorf("%w: unverified data-set context", ErrInvalidArgument)
 		}
 		return ds.core.checkBoundWrite(ref)
+	}
+	if target.GetProviderInfo().Payee == (common.Address{}) {
+		return fmt.Errorf("%w: zero provider payee", ErrInvalidArgument)
 	}
 	return nil
 }

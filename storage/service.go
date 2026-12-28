@@ -93,6 +93,11 @@ type ContextResolver interface {
 // must use the Service payer, chain ID, and record keeper, must honor requested
 // provider exclusions, and must not contain duplicate providers.
 //
+// With ProviderIDs, SelectUploadContexts must verify that each provider
+// and its PDP product are active and that each reused data set is live,
+// writable and managed by the configured FWSS contract. For restricted
+// access, verify each provider's version before returning the selection.
+//
 // SelectUploadContexts must set RequestedCopies to opts.Copies. A complete
 // selection contains exactly that many contexts and sets Complete to true. A
 // selection with ProviderIDs must match the provider order, full data-set
@@ -495,6 +500,8 @@ func (s *Service) Upload(ctx context.Context, r io.Reader, opts *UploadOptions) 
 // ownership-transfer contract documented by [Service.Upload].
 // Each unbound target reuses its writable data set across calls to this
 // service, with or without batching.
+// For a bound primary, the configured [DataSetValidator] runs before the
+// first read from r and again before commit.
 // Standalone targets need [WithFWSSDataSetReader] configured on the context.
 func (s *Service) UploadToContexts(ctx context.Context, r io.Reader, contexts []StorageContext, opts *UploadToContextsOptions) (*UploadResult, error) {
 	const op = "storage.Service.UploadToContexts"
@@ -531,6 +538,11 @@ func (s *Service) UploadToContexts(ctx context.Context, r io.Reader, contexts []
 	}
 	if r == nil {
 		return nil, fmt.Errorf("%s: %w: nil reader", op, ErrInvalidArgument)
+	}
+	if primary, ok := contexts[0].(*DataSetContext); ok {
+		if err := primary.core.validateDataSet(ctx, op, &primary.ref); err != nil {
+			return nil, uploadBatchContextError(ctx, err)
+		}
 	}
 	return s.uploadWithContexts(ctx, op, r, contexts, uploadOptionsFromUploadToContexts(opts), len(contexts), false, reservation)
 }

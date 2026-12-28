@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/strahe/synapse-go/internal/contracts/pdpverifier"
 	"github.com/strahe/synapse-go/internal/idconv"
 	"github.com/strahe/synapse-go/internal/redact"
 	"github.com/strahe/synapse-go/internal/retry"
@@ -161,7 +163,9 @@ type ServiceResolverOptions struct {
 	// transient failures.
 	ProviderPing func(context.Context, string) error
 	// NewContext builds contexts for selected providers. Restricted selection
-	// also uses it to check candidate versions through their own PDP clients.
+	// checks candidate versions through their own PDP clients. With ProviderIDs,
+	// the factory must preserve the registered provider and PDP endpoint,
+	// and any configured payer must match Payer.
 	NewContext ContextFactory
 }
 
@@ -559,6 +563,29 @@ func (r *ServiceResolver) providerContextFromFactory(op string, provider Provide
 	return providerCtx, nil
 }
 
+func (r *ServiceResolver) checkExplicitProvider(target *ProviderContext, registered Provider) error {
+	if payer := target.core.payer; payer != (common.Address{}) && payer != r.payer {
+		return fmt.Errorf("%w: factory payer does not match resolver payer", ErrInvalidArgument)
+	}
+	got := target.core.provider
+	if got.ServiceURL != registered.ServiceURL || got.ServiceProvider != registered.ServiceProvider || got.Payee != registered.Payee {
+		return fmt.Errorf("%w: factory provider does not match registration", ErrInvalidArgument)
+	}
+	if client, ok := target.core.client.(*pdp.Client); ok {
+		base, err := url.Parse(registered.ServiceURL)
+		if err != nil {
+			return fmt.Errorf("%w: invalid registered service URL", ErrInvalidArgument)
+		}
+		if !strings.HasSuffix(base.Path, "/") {
+			base.Path += "/"
+		}
+		if endpoint := client.BaseURL(); endpoint == nil || endpoint.String() != base.String() {
+			return fmt.Errorf("%w: PDP client endpoint does not match registration", ErrInvalidArgument)
+		}
+	}
+	return nil
+}
+
 func (r *ServiceResolver) buildStorageContexts(op string, selections []resolvedUploadContext, opts SelectUploadContextsOptions) ([]StorageContext, error) {
 	contexts := make([]StorageContext, 0, len(selections))
 	for _, selection := range selections {
@@ -572,6 +599,11 @@ func (r *ServiceResolver) buildStorageContexts(op string, selections []resolvedU
 			})
 			if err != nil {
 				return nil, err
+			}
+		}
+		if len(opts.ProviderIDs) > 0 {
+			if err := r.checkExplicitProvider(providerCtx, selection.Provider); err != nil {
+				return nil, fmt.Errorf("%s: provider %s: %w", op, selection.Provider.ID, err)
 			}
 		}
 		if selection.DataSet == nil {
@@ -637,7 +669,7 @@ func (r *ServiceResolver) listUploadDataSets(ctx context.Context, providers map[
 	sets := uploadDataSets{explicit: explicit}
 	if r.dataSetDetails != nil {
 		details, err := r.dataSetDetails.GetClientDataSetsWithDetails(ctx, r.payer, true)
-		if err != nil && !errors.Is(err, warmstorage.ErrPDPVerifierNotConfigured) && !errors.Is(err, ErrDataSetUnavailable) {
+		if err != nil && !canFallBackToBasicCatalog(err, explicit) {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				err = ctxErr
 			}
@@ -654,6 +686,13 @@ func (r *ServiceResolver) listUploadDataSets(ctx context.Context, providers map[
 	}
 	sets.basic = basic
 	return sets, nil
+}
+
+func canFallBackToBasicCatalog(err error, explicit bool) bool {
+	if explicit {
+		return onlyLookupErrors(err, warmstorage.ErrPDPVerifierNotConfigured, ErrDataSetUnavailable)
+	}
+	return errors.Is(err, warmstorage.ErrPDPVerifierNotConfigured) || errors.Is(err, ErrDataSetUnavailable)
 }
 
 func (r *ServiceResolver) matchUploadTarget(ctx context.Context, provider spregistry.PDPProvider, sets uploadDataSets, requested map[string]string) (resolvedUploadContext, error) {
@@ -1346,18 +1385,33 @@ func (r *ServiceResolver) dataSetAcceptsUpload(ctx context.Context, dataSet *war
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return false, err
 		}
-		if errors.Is(err, ErrDataSetUnavailable) {
-			return false, nil
-		}
 		if !explicit && errors.Is(err, warmstorage.ErrPDPVerifierNotConfigured) {
 			return false, nil
 		}
-		if _, ok := errors.AsType[*warmstorage.DataSetNotManagedError](err); ok {
+		_, unmanaged := errors.AsType[*warmstorage.DataSetNotManagedError](err)
+		if (unmanaged || errors.Is(err, ErrDataSetUnavailable)) && (!explicit || onlyDataSetRejections(err)) {
 			return false, nil
 		}
 		return false, err
 	}
 	return true, nil
+}
+
+// WarmStorage joins a not-live error with its original PDP revert. An
+// independent failure in the same error tree leaves writability unknown.
+func onlyDataSetRejections(err error) bool {
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
+		causes := joined.Unwrap()
+		for _, cause := range causes {
+			if !onlyDataSetRejections(cause) {
+				return false
+			}
+		}
+		return len(causes) > 0
+	}
+	_, unmanaged := errors.AsType[*warmstorage.DataSetNotManagedError](err)
+	return unmanaged || errors.Is(err, ErrDataSetUnavailable) || pdpverifier.IsDataSetUnavailable(err)
 }
 
 func buildResolvedUploadContext(provider spregistry.PDPProvider, dataSetID, clientDataSetID *types.BigInt, metadata map[string]string) (resolvedUploadContext, error) {

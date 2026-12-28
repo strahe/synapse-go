@@ -228,10 +228,10 @@
 // without an error is an empty endorsement set. Query errors propagate.
 //
 // To choose all providers in order, pass [SelectUploadContextsOptions.ProviderIDs]
-// to [Service.SelectUploadContexts]. The resolver checks registration, active
-// PDP service and restricted access support without approval, endorsement or
-// ping checks. Each provider reuses a matching writable data set when one is
-// visible on chain. Selection fails as a group if a target cannot be verified.
+// to [Service.SelectUploadContexts]. [ServiceResolver] checks registration
+// and active PDP service, skipping approval, endorsement and ping checks.
+// Only restricted uploads require a version check. Providers reuse matching
+// writable data sets on chain. Any unverified target fails the selection.
 //
 // # Upload flow
 //
@@ -491,10 +491,7 @@
 // return these contexts. [DownloadContext] and [CDNRetriever] accept custom
 // piece retrieval implementations.
 //
-// A custom ContextSelector must return contexts matching the Service identity
-// and requested exclusions. Complete selections contain exactly the requested
-// number of unique providers. Partial selections contain at least one target
-// and return [InsufficientUploadContextsError] with counts matching the result.
+// See [ContextSelector] for target checks, provider order and partial results.
 //
 // [costs.MultiContextCosts]: https://pkg.go.dev/github.com/strahe/synapse-go/costs#MultiContextCosts
 // [signer.StorageSigner]: https://pkg.go.dev/github.com/strahe/synapse-go/signer#StorageSigner

@@ -174,9 +174,13 @@ func TestFactoryReadModeOnManualBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	provider := shared.GetProviderInfo()
+	registered := testPDPProvider(provider.ID, provider.ServiceURL)
+	registered.Info.ServiceProvider = provider.ServiceProvider
+	registered.Info.Payee = provider.Payee
 	resolver := newTestServiceResolver(t, serviceResolverFixture{
 		approvedProviderIDs: []types.BigInt{shared.ProviderID()},
-		activeProviders:     []spregistry.PDPProvider{testPDPProvider(shared.ProviderID(), shared.ServiceURL())},
+		activeProviders:     []spregistry.PDPProvider{registered},
 	})
 	resolver.newContext = func(_ Provider, opts ContextFactoryOptions) (*ProviderContext, error) {
 		if len(opts.DataSetMetadata) == 0 {
@@ -437,7 +441,10 @@ func TestServiceSelectUploadContextsChecksExplicitTargetOptions(t *testing.T) {
 	target := func(md map[string]string, opts ...ContextOption) *ProviderContext {
 		return mustWritableProviderContext(t, &fakePDPProviderClient{}, append(opts, WithDataSetMetadata(md))...)
 	}
+	noPayee := target(want)
+	noPayee.core.provider.Payee = common.Address{}
 	for name, selected := range map[string]StorageContext{
+		"zero payee":     noPayee,
 		"missing source": target(map[string]string{"app": "archive"}),
 		"extra metadata": target(map[string]string{"source": "sdk", "app": "archive", "env": "dev"}),
 		"wrong payer":    target(want, WithPayer(common.HexToAddress("0x9999"))),

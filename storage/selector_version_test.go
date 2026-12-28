@@ -143,6 +143,51 @@ func TestRestrictedSelectionProbesOnlyForRestrictedUploads(t *testing.T) {
 	})
 }
 
+func TestExplicitSelectionChecksFactoryBeforeVersion(t *testing.T) {
+	id := testID(58)
+	registered := testPDPProvider(id, "https://sp.example.com/current")
+	for _, mismatch := range []string{"payer", "service URL", "provider", "payee", "client host", "client path", "uninitialized client"} {
+		t.Run(mismatch, func(t *testing.T) {
+			r := newTestServiceResolver(t, serviceResolverFixture{activeProviders: []spregistry.PDPProvider{registered}})
+			r.newContext = func(p Provider, opts ContextFactoryOptions) (*ProviderContext, error) {
+				payer, endpoint := r.payer, p.ServiceURL
+				switch mismatch {
+				case "payer":
+					payer = common.HexToAddress("0x1234")
+				case "service URL":
+					p.ServiceURL = "https://old.example.com"
+				case "provider":
+					p.ServiceProvider = common.HexToAddress("0x1234")
+				case "payee":
+					p.Payee = common.HexToAddress("0x1234")
+				case "client host":
+					endpoint = "https://old.example.com/current"
+				case "client path":
+					endpoint = "https://sp.example.com/old"
+				case "uninitialized client":
+					return NewProviderContext(p, new(pdp.Client), nil, WithReadMode(opts.ReadMode))
+				}
+				client, err := pdp.New(endpoint, pdp.WithHTTPClient(&http.Client{
+					Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+						t.Errorf("unexpected request to %s", req.URL)
+						return nil, errors.New("unexpected probe")
+					}),
+				}), pdp.WithMaxRetries(0))
+				if err != nil {
+					return nil, err
+				}
+				return NewProviderContext(p, client, nil, WithPayer(payer), WithReadMode(opts.ReadMode))
+			}
+			got, err := r.SelectUploadContexts(t.Context(), SelectUploadContextsOptions{
+				ProviderIDs: []types.BigInt{id}, ReadMode: ReadRestricted,
+			})
+			if got != nil || !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("selection=%v err=%v", got, err)
+			}
+		})
+	}
+}
+
 func TestUploadToContextsRechecksRestrictedProviders(t *testing.T) {
 	var probes [2]int
 	var sessions int

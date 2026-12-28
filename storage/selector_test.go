@@ -2141,6 +2141,7 @@ func TestExplicitSelectionChecksMatchingBasicRecords(t *testing.T) {
 	id := testID(58)
 	opts := SelectUploadContextsOptions{ProviderIDs: []types.BigInt{id}, DataSetMetadata: map[string]string{"source": "archive"}}
 	rpcErr := errors.New("RPC unavailable")
+	revert := errors.Join(&warmstorage.DataSetNotLiveError{DataSetID: testID(1)}, errors.New("execution reverted: DataSetNotFound()"))
 	for _, tc := range []struct {
 		name      string
 		validator DataSetValidator
@@ -2154,6 +2155,10 @@ func TestExplicitSelectionChecksMatchingBasicRecords(t *testing.T) {
 		{"non-default terms", nil, &common.Hash{1}, nil},
 		{"not live", &fakeDataSetValidator{err: ErrDataSetUnavailable}, new(common.Hash), nil},
 		{"not managed", &fakeDataSetValidator{err: &warmstorage.DataSetNotManagedError{}}, new(common.Hash), nil},
+		{"known PDP revert", &fakeDataSetValidator{err: revert}, new(common.Hash), nil},
+		{"RPC error and revert", &fakeDataSetValidator{err: fmt.Errorf("validate: %w", errors.Join(rpcErr, revert))}, new(common.Hash), rpcErr},
+		{"not managed and conflict", &fakeDataSetValidator{err: errors.Join(&warmstorage.DataSetNotManagedError{}, ErrDataSetCorrelationConflict)}, new(common.Hash), ErrDataSetCorrelationConflict},
+		{"not live and missing verifier", &fakeDataSetValidator{err: errors.Join(ErrDataSetUnavailable, warmstorage.ErrPDPVerifierNotConfigured)}, new(common.Hash), warmstorage.ErrPDPVerifierNotConfigured},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := activitySelectionFixture(id, []types.BigInt{testID(1)})
@@ -2171,6 +2176,31 @@ func TestExplicitSelectionChecksMatchingBasicRecords(t *testing.T) {
 				}
 			} else if selection == nil || len(selection.Contexts) != 1 || dataSetIDOf(selection.Contexts[0]) != nil {
 				t.Fatalf("expected new target: %+v", selection)
+			}
+		})
+	}
+}
+
+func TestExplicitSelectionDetailsFallback(t *testing.T) {
+	id := testID(58)
+	rpcErr := errors.New("RPC unavailable")
+	for _, tc := range []struct {
+		name    string
+		details error
+		wantErr error
+	}{
+		{"unavailable", fmt.Errorf("details: %w", ErrDataSetUnavailable), nil},
+		{"missing verifier", warmstorage.ErrPDPVerifierNotConfigured, nil},
+		{"unavailable and RPC error", errors.Join(ErrDataSetUnavailable, rpcErr), rpcErr},
+		{"missing verifier and conflict", errors.Join(warmstorage.ErrPDPVerifierNotConfigured, ErrDataSetCorrelationConflict), ErrDataSetCorrelationConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := activitySelectionFixture(id, nil)
+			fixture.dataSetDetailsErr = tc.details
+			r := newTestServiceResolver(t, fixture)
+			result, err := r.SelectUploadContexts(t.Context(), SelectUploadContextsOptions{ProviderIDs: []types.BigInt{id}})
+			if !errors.Is(err, tc.wantErr) || (result == nil) != (tc.wantErr != nil) {
+				t.Fatalf("selection=%+v, err=%v, want %v", result, err, tc.wantErr)
 			}
 		})
 	}
