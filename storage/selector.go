@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"golang.org/x/sync/errgroup"
 
+	"github.com/strahe/synapse-go/internal/contracts/pdpverifier"
 	"github.com/strahe/synapse-go/internal/idconv"
 	"github.com/strahe/synapse-go/internal/redact"
 	"github.com/strahe/synapse-go/internal/retry"
@@ -161,14 +163,17 @@ type ServiceResolverOptions struct {
 	// transient failures.
 	ProviderPing func(context.Context, string) error
 	// NewContext builds contexts for selected providers. Restricted selection
-	// also uses it to check candidate versions through their own PDP clients.
+	// checks candidate versions through their own PDP clients. With ProviderIDs,
+	// the factory must preserve the registered provider and PDP endpoint,
+	// and any configured payer must match Payer.
 	NewContext ContextFactory
 }
 
 // ServiceResolver opens explicit targets and selects providers and data sets
 // for uploads. With a known cutoff, compact matches precede legacy matches.
 // Within each layout, active pieces precede empty matches when the catalog
-// reports activity. Providers retain their stable order inside each layout group.
+// reports activity. Automatic selection keeps provider order within each
+// layout group. Explicit selection keeps the caller's provider order.
 type ServiceResolver struct {
 	legacyPieceStorageIDLimit uint64
 	payer                     common.Address
@@ -211,8 +216,9 @@ var (
 
 // NewServiceResolver constructs a ServiceResolver. Payer, SPRegistry,
 // WarmStorage, and NewContext are required. DataSetValidator, DataSetDetails,
-// and active-piece reads are optional and auto-detected from WarmStorage when
-// available and configured. ProviderPing is optional and defaults to a PDP
+// and active-piece reads are auto-detected from WarmStorage when available.
+// For explicit providers, a matching data set from the basic catalog requires
+// a DataSetValidator. ProviderPing is optional and defaults to a PDP
 // ping with up to two retries for transient failures.
 func NewServiceResolver(opts ServiceResolverOptions) (*ServiceResolver, error) {
 	if opts.Payer == (common.Address{}) {
@@ -227,11 +233,11 @@ func NewServiceResolver(opts ServiceResolverOptions) (*ServiceResolver, error) {
 	if opts.NewContext == nil {
 		return nil, fmt.Errorf("storage.NewServiceResolver: %w: nil NewContext", ErrInvalidArgument)
 	}
-	validator := opts.DataSetValidator
+	validator := normalizeOptional(opts.DataSetValidator)
 	if validator == nil {
 		validator, _ = opts.WarmStorage.(DataSetValidator)
 	}
-	details := opts.DataSetDetails
+	details := normalizeOptional(opts.DataSetDetails)
 	if details == nil {
 		details, _ = opts.WarmStorage.(DataSetDetailsCatalog)
 	}
@@ -254,8 +260,8 @@ func NewServiceResolver(opts ServiceResolverOptions) (*ServiceResolver, error) {
 		warmStorage:               opts.WarmStorage,
 		cdnRetriever:              normalizeOptional(opts.CDNRetriever),
 		dataSetActivity:           activity,
-		dataSetValidator:          validator,
-		dataSetDetails:            details,
+		dataSetValidator:          normalizeOptional(validator),
+		dataSetDetails:            normalizeOptional(details),
 		providerPing:              providerPing,
 		newContext:                opts.NewContext,
 	}, nil
@@ -383,20 +389,25 @@ func (r *ServiceResolver) SelectProviderContext(ctx context.Context, opts Select
 	})
 }
 
-// SelectUploadContexts selects writable targets in stable provider order.
-// Only data sets with known default storage terms can be reused.
+// SelectUploadContexts reuses writable data sets with default storage terms.
+// ProviderIDs fixes the provider order and bypasses automatic approval,
+// endorsement and ping checks. Restricted targets still require a compatible
+// provider version.
 func (r *ServiceResolver) SelectUploadContexts(ctx context.Context, opts SelectUploadContextsOptions) (*UploadContextSelection, error) {
 	const op = "storage.ServiceResolver.SelectUploadContexts"
-	opts = SelectUploadContextsOptions{
-		Copies:                 opts.Copies,
-		ExcludeProviderIDs:     cloneBigIntSlice(opts.ExcludeProviderIDs),
-		DataSetMetadata:        cloneStringMap(opts.DataSetMetadata),
-		ReadMode:               opts.ReadMode,
-		AllowUnendorsedPrimary: opts.AllowUnendorsedPrimary,
-		WithCDN:                copyBoolPtr(opts.WithCDN),
+	opts = opts.clone()
+	if err := opts.normalizeProviders(); err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
 	}
-	if opts.Copies <= 0 {
-		return nil, fmt.Errorf("%s: %w: Copies must be greater than zero", op, ErrInvalidArgument)
+	if len(opts.ProviderIDs) > 0 {
+		metadata, mode, err := normalizedDataSetMetadata(opts.DataSetMetadata, resolveBoolDefault(opts.WithCDN, false), opts.ReadMode)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", op, err)
+		}
+		opts.DataSetMetadata = metadata
+		if _, specified := metadata[readMetadataKey]; specified {
+			opts.ReadMode = mode
+		}
 	}
 	selections, err := r.selectWithRetry(ctx, opts, true)
 	if err != nil {
@@ -405,6 +416,21 @@ func (r *ServiceResolver) SelectUploadContexts(ctx context.Context, opts SelectU
 	contexts, err := r.buildStorageContexts(op, selections, opts)
 	if err != nil {
 		return nil, err
+	}
+	if len(opts.ProviderIDs) > 0 {
+		for i, target := range contexts {
+			if err := opts.checkExplicitTarget(target); err != nil {
+				return nil, fmt.Errorf("%s: contexts[%d]: %w", op, i, err)
+			}
+			if opts.ReadMode == ReadRestricted {
+				versionCtx, cancel := context.WithTimeout(ctx, providerPingTimeout)
+				err := target.checkUploadSupport(versionCtx)
+				cancel()
+				if err != nil {
+					return nil, fmt.Errorf("%s: provider %s: %w", op, target.ProviderID(), err)
+				}
+			}
+		}
 	}
 	result := &UploadContextSelection{
 		Contexts:        contexts,
@@ -417,11 +443,9 @@ func (r *ServiceResolver) SelectUploadContexts(ctx context.Context, opts SelectU
 	return result, nil
 }
 
-// ResolveUploadContexts selects contexts for an automatic upload.
+// ResolveUploadContexts returns the selected contexts, including partial
+// selections in automatic mode.
 func (r *ServiceResolver) ResolveUploadContexts(ctx context.Context, opts SelectUploadContextsOptions) ([]StorageContext, error) {
-	if opts.Copies <= 0 {
-		return nil, fmt.Errorf("storage.ServiceResolver.ResolveUploadContexts: %w: Copies must be greater than zero", ErrInvalidArgument)
-	}
 	selection, err := r.SelectUploadContexts(ctx, opts)
 	if err != nil && (selection == nil || !errors.Is(err, ErrInsufficientUploadContexts)) {
 		return nil, err
@@ -458,7 +482,13 @@ func (r *ServiceResolver) SelectReplacement(ctx context.Context, opts SelectProv
 
 func (r *ServiceResolver) selectWithRetry(ctx context.Context, opts SelectUploadContextsOptions, reuseDataSets bool) ([]resolvedUploadContext, error) {
 	return retry.Do(ctx, func(ctx context.Context) ([]resolvedUploadContext, error) {
-		selections, err := r.autoSelect(ctx, opts, reuseDataSets)
+		var selections []resolvedUploadContext
+		var err error
+		if len(opts.ProviderIDs) > 0 {
+			selections, err = r.selectExplicit(ctx, opts)
+		} else {
+			selections, err = r.autoSelect(ctx, opts, reuseDataSets)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -533,6 +563,29 @@ func (r *ServiceResolver) providerContextFromFactory(op string, provider Provide
 	return providerCtx, nil
 }
 
+func (r *ServiceResolver) checkExplicitProvider(target *ProviderContext, registered Provider) error {
+	if payer := target.core.payer; payer != (common.Address{}) && payer != r.payer {
+		return fmt.Errorf("%w: factory payer does not match resolver payer", ErrInvalidArgument)
+	}
+	got := target.core.provider
+	if got.ServiceURL != registered.ServiceURL || got.ServiceProvider != registered.ServiceProvider || got.Payee != registered.Payee {
+		return fmt.Errorf("%w: factory provider does not match registration", ErrInvalidArgument)
+	}
+	if client, ok := target.core.client.(*pdp.Client); ok {
+		base, err := url.Parse(registered.ServiceURL)
+		if err != nil {
+			return fmt.Errorf("%w: invalid registered service URL", ErrInvalidArgument)
+		}
+		if !strings.HasSuffix(base.Path, "/") {
+			base.Path += "/"
+		}
+		if endpoint := client.BaseURL(); endpoint == nil || endpoint.String() != base.String() {
+			return fmt.Errorf("%w: PDP client endpoint does not match registration", ErrInvalidArgument)
+		}
+	}
+	return nil
+}
+
 func (r *ServiceResolver) buildStorageContexts(op string, selections []resolvedUploadContext, opts SelectUploadContextsOptions) ([]StorageContext, error) {
 	contexts := make([]StorageContext, 0, len(selections))
 	for _, selection := range selections {
@@ -548,6 +601,11 @@ func (r *ServiceResolver) buildStorageContexts(op string, selections []resolvedU
 				return nil, err
 			}
 		}
+		if len(opts.ProviderIDs) > 0 {
+			if err := r.checkExplicitProvider(providerCtx, selection.Provider); err != nil {
+				return nil, fmt.Errorf("%s: provider %s: %w", op, selection.Provider.ID, err)
+			}
+		}
 		if selection.DataSet == nil {
 			contexts = append(contexts, providerCtx)
 			continue
@@ -559,6 +617,105 @@ func (r *ServiceResolver) buildStorageContexts(op string, selections []resolvedU
 		contexts = append(contexts, dataSetCtx)
 	}
 	return contexts, nil
+}
+
+func (r *ServiceResolver) selectExplicit(ctx context.Context, opts SelectUploadContextsOptions) ([]resolvedUploadContext, error) {
+	const op = "storage.ServiceResolver.SelectUploadContexts"
+	providers := make([]spregistry.PDPProvider, 0, len(opts.ProviderIDs))
+	requested := make(map[string]struct{}, len(opts.ProviderIDs))
+	for _, id := range opts.ProviderIDs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		provider, err := r.spRegistry.GetPDPProvider(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("%s: get provider %s: %w", op, id, err)
+		}
+		if provider == nil || !provider.Info.ID.Equal(id) {
+			return nil, fmt.Errorf("%s: %w: expected provider %s", op, ErrInvalidArgument, id)
+		}
+		if provider.Info.ServiceProvider == (common.Address{}) || !provider.Info.IsActive ||
+			provider.Product.ProductType != spregistry.ProductTypePDP || !provider.Product.IsActive ||
+			len(provider.Product.CapabilityKeys) == 0 || provider.Offering.ServiceURL == "" {
+			return nil, fmt.Errorf("%s: provider %s has no active PDP offering: %w", op, id, spregistry.ErrNotFound)
+		}
+		requested[idconv.Key(id)] = struct{}{}
+		providers = append(providers, *provider)
+	}
+	dataSets, err := r.listUploadDataSets(ctx, requested, true)
+	if err != nil {
+		return nil, err
+	}
+	selections := make([]resolvedUploadContext, 0, len(providers))
+	for _, provider := range providers {
+		selection, err := r.matchUploadTarget(ctx, provider, dataSets, opts.DataSetMetadata)
+		if err != nil {
+			return nil, err
+		}
+		selections = append(selections, selection)
+	}
+	return selections, nil
+}
+
+// All providers in a selection attempt use the same payer catalog.
+type uploadDataSets struct {
+	detailed map[string][]*warmstorage.EnhancedDataSetInfo
+	basic    []*warmstorage.DataSetInfo
+	explicit bool
+}
+
+func (r *ServiceResolver) listUploadDataSets(ctx context.Context, providers map[string]struct{}, explicit bool) (uploadDataSets, error) {
+	const op = "storage.ServiceResolver.SelectUploadContexts"
+	sets := uploadDataSets{explicit: explicit}
+	if r.dataSetDetails != nil {
+		details, err := r.dataSetDetails.GetClientDataSetsWithDetails(ctx, r.payer, true)
+		if err != nil && !canFallBackToBasicCatalog(err, explicit) {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				err = ctxErr
+			}
+			return sets, fmt.Errorf("%s: get client data set details: %w", op, err)
+		}
+		if err == nil && (explicit || len(details) > 0) {
+			sets.detailed = detailedCandidateProviders(details, providers)
+			return sets, nil
+		}
+	}
+	basic, err := r.getAllClientDataSets(ctx)
+	if err != nil {
+		return sets, fmt.Errorf("%s: get client data sets: %w", op, err)
+	}
+	sets.basic = basic
+	return sets, nil
+}
+
+func canFallBackToBasicCatalog(err error, explicit bool) bool {
+	if explicit {
+		return onlyLookupErrors(err, warmstorage.ErrPDPVerifierNotConfigured, ErrDataSetUnavailable)
+	}
+	return errors.Is(err, warmstorage.ErrPDPVerifierNotConfigured) || errors.Is(err, ErrDataSetUnavailable)
+}
+
+func (r *ServiceResolver) matchUploadTarget(ctx context.Context, provider spregistry.PDPProvider, sets uploadDataSets, requested map[string]string) (resolvedUploadContext, error) {
+	id := provider.Info.ID
+	var dataSetID, clientID *types.BigInt
+	var metadata map[string]string
+	var err error
+	if detailed := sets.detailed[idconv.Key(id)]; len(detailed) > 0 {
+		dataSetID, clientID, metadata, err = selectMatchingDetailedDataSet(id, detailed, requested, r.legacyPieceStorageIDLimit, sets.explicit)
+	} else if len(sets.basic) > 0 {
+		dataSetID, clientID, metadata, err = r.selectMatchingDataSet(ctx, id, sets.basic, requested, sets.explicit)
+	}
+	if err != nil {
+		return resolvedUploadContext{}, err
+	}
+	if dataSetID == nil {
+		metadata = requested
+	}
+	selection, err := buildResolvedUploadContext(provider, dataSetID, clientID, metadata)
+	if err != nil {
+		return resolvedUploadContext{}, fmt.Errorf("storage.ServiceResolver.ResolveUploadContexts: provider %s: %w", id, err)
+	}
+	return selection, nil
 }
 
 func (r *ServiceResolver) autoSelect(ctx context.Context, opts SelectUploadContextsOptions, reuseDataSets bool) ([]resolvedUploadContext, error) {
@@ -608,31 +765,12 @@ func (r *ServiceResolver) autoSelect(ctx context.Context, opts SelectUploadConte
 		approvedSet[idconv.Key(id)] = struct{}{}
 	}
 
-	var detailedDataSets []*warmstorage.EnhancedDataSetInfo
-	if reuseDataSets && r.dataSetDetails != nil {
-		detailedDataSets, err = r.dataSetDetails.GetClientDataSetsWithDetails(ctx, r.payer, true)
+	var dataSets uploadDataSets
+	if reuseDataSets {
+		dataSets, err = r.listUploadDataSets(ctx, selectableProviderSet(providers, approvedSet), false)
 		if err != nil {
-			if errors.Is(err, warmstorage.ErrPDPVerifierNotConfigured) || errors.Is(err, ErrDataSetUnavailable) {
-				detailedDataSets = nil
-			} else {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					err = ctxErr
-				}
-				return nil, fmt.Errorf("storage.ServiceResolver.SelectUploadContexts: get client data set details: %w", err)
-			}
+			return nil, err
 		}
-	}
-	var basicDataSets []*warmstorage.DataSetInfo
-	if reuseDataSets && len(detailedDataSets) == 0 {
-		basicDataSets, err = r.getAllClientDataSets(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("storage.ServiceResolver.SelectUploadContexts: get client data sets: %w", err)
-		}
-	}
-	var providersWithDetails map[string][]*warmstorage.EnhancedDataSetInfo
-	if len(detailedDataSets) > 0 {
-		selectableProviders := selectableProviderSet(providers, approvedSet)
-		providersWithDetails = detailedCandidateProviders(detailedDataSets, selectableProviders)
 	}
 	withDataSet := make([]*autoSelectCandidate, 0, min(count, len(providers)))
 	withLegacyDataSet := make([]*autoSelectCandidate, 0, min(count, len(providers)))
@@ -649,26 +787,13 @@ func (r *ServiceResolver) autoSelect(ctx context.Context, opts SelectUploadConte
 		}
 		seenProviderIDs[providerKey] = struct{}{}
 
-		var dataSetID, clientDataSetID *types.BigInt
-		var metadata map[string]string
-		if providerDataSets, ok := providersWithDetails[providerKey]; ok {
-			dataSetID, clientDataSetID, metadata = selectMatchingDetailedDataSet(provider.Info.ID, providerDataSets, requestedMetadata, r.legacyPieceStorageIDLimit)
-		} else if reuseDataSets && len(basicDataSets) > 0 {
-			dataSetID, clientDataSetID, metadata, err = r.selectMatchingDataSetWithWritable(ctx, provider.Info.ID, basicDataSets, requestedMetadata, true)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if dataSetID == nil {
-			metadata = requestedMetadata
-		}
-		selection, err := buildResolvedUploadContext(*provider, dataSetID, clientDataSetID, metadata)
+		selection, err := r.matchUploadTarget(ctx, *provider, dataSets, requestedMetadata)
 		if err != nil {
-			return nil, fmt.Errorf("storage.ServiceResolver.ResolveUploadContexts: provider %s: %w", provider.Info.ID, err)
+			return nil, err
 		}
 		candidate := &autoSelectCandidate{resolvedUploadContext: selection}
-		if dataSetID != nil {
-			if isLegacyDataSet(*dataSetID, r.legacyPieceStorageIDLimit) {
+		if selection.DataSet != nil {
+			if isLegacyDataSet(selection.DataSet.dataSetID, r.legacyPieceStorageIDLimit) {
 				withLegacyDataSet = append(withLegacyDataSet, candidate)
 			} else {
 				withDataSet = append(withDataSet, candidate)
@@ -927,13 +1052,21 @@ func (r *ServiceResolver) getAllApprovedProviderIDs(ctx context.Context) ([]type
 	}
 }
 
-func (r *ServiceResolver) selectMatchingDataSetWithWritable(ctx context.Context, providerID types.BigInt, dataSets []*warmstorage.DataSetInfo, requestedMetadata map[string]string, requireWritable bool) (*types.BigInt, *types.BigInt, map[string]string, error) {
+func (r *ServiceResolver) selectMatchingDataSet(ctx context.Context, providerID types.BigInt, dataSets []*warmstorage.DataSetInfo, requestedMetadata map[string]string, explicit bool) (*types.BigInt, *types.BigInt, map[string]string, error) {
 	matching := make([]*warmstorage.DataSetInfo, 0, len(dataSets))
 	for _, dataSet := range dataSets {
-		if dataSet == nil || !dataSet.HasDefaultStorageTerms() {
+		if dataSet == nil || !dataSet.ProviderID.Equal(providerID) || dataSet.PDPEndEpoch != 0 {
 			continue
 		}
-		if dataSet.DataSetID.IsZero() || !dataSet.ProviderID.Equal(providerID) || dataSet.PDPEndEpoch != 0 {
+		// An explicit target with unknown terms needs a metadata check
+		// before deciding whether the missing terms matter.
+		if !dataSet.HasDefaultStorageTerms() && (!explicit || dataSet.StorageTermsID != nil) {
+			continue
+		}
+		if dataSet.DataSetID.IsZero() {
+			if explicit {
+				return nil, nil, nil, fmt.Errorf("%w: zero data set ID for provider %s", ErrDataSetCorrelationConflict, providerID)
+			}
 			continue
 		}
 		matching = append(matching, dataSet)
@@ -952,9 +1085,9 @@ func (r *ServiceResolver) selectMatchingDataSetWithWritable(ctx context.Context,
 	}
 	selectTier := func(tier []*warmstorage.DataSetInfo) (*types.BigInt, *types.BigInt, map[string]string, error) {
 		if r.dataSetActivity == nil {
-			return r.selectFirstMatchingDataSet(ctx, tier, requestedMetadata, requireWritable)
+			return r.selectFirstMatchingDataSet(ctx, tier, requestedMetadata, explicit)
 		}
-		return r.selectPreferredMatchingDataSet(ctx, tier, requestedMetadata, requireWritable)
+		return r.selectPreferredMatchingDataSet(ctx, tier, requestedMetadata, explicit)
 	}
 	if r.legacyPieceStorageIDLimit != 0 {
 		legacyStart := len(matching)
@@ -978,21 +1111,19 @@ func (r *ServiceResolver) selectMatchingDataSetWithWritable(ctx context.Context,
 	return selectTier(matching)
 }
 
-func (r *ServiceResolver) selectFirstMatchingDataSet(ctx context.Context, matching []*warmstorage.DataSetInfo, requestedMetadata map[string]string, requireWritable bool) (*types.BigInt, *types.BigInt, map[string]string, error) {
+func (r *ServiceResolver) selectFirstMatchingDataSet(ctx context.Context, matching []*warmstorage.DataSetInfo, requestedMetadata map[string]string, explicit bool) (*types.BigInt, *types.BigInt, map[string]string, error) {
 	for _, dataSet := range matching {
 		metadata, err := r.warmStorage.GetAllDataSetMetadata(ctx, dataSet.DataSetID)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("storage.ServiceResolver.ResolveUploadContexts: get data set metadata %s: %w", dataSet.DataSetID.String(), err)
 		}
 		if metadataMatches(metadata, requestedMetadata) {
-			if requireWritable {
-				ok, err := r.dataSetAcceptsUpload(ctx, dataSet.DataSetID)
-				if err != nil {
-					return nil, nil, nil, fmt.Errorf("storage.ServiceResolver.ResolveUploadContexts: validate data set %s: %w", dataSet.DataSetID.String(), err)
-				}
-				if !ok {
-					continue
-				}
+			ok, err := r.dataSetAcceptsUpload(ctx, dataSet, explicit)
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("storage.ServiceResolver.ResolveUploadContexts: validate data set %s: %w", dataSet.DataSetID.String(), err)
+			}
+			if !ok {
+				continue
 			}
 			dsID := dataSet.DataSetID
 			return &dsID, copyClientDataSetIDPtr(dataSet.ClientDataSetID), metadata, nil
@@ -1007,7 +1138,7 @@ type evaluatedDataSet struct {
 	metadata map[string]string
 }
 
-func (r *ServiceResolver) selectPreferredMatchingDataSet(ctx context.Context, matching []*warmstorage.DataSetInfo, requestedMetadata map[string]string, requireWritable bool) (*types.BigInt, *types.BigInt, map[string]string, error) {
+func (r *ServiceResolver) selectPreferredMatchingDataSet(ctx context.Context, matching []*warmstorage.DataSetInfo, requestedMetadata map[string]string, explicit bool) (*types.BigInt, *types.BigInt, map[string]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, nil, err
 	}
@@ -1049,14 +1180,12 @@ func (r *ServiceResolver) selectPreferredMatchingDataSet(ctx context.Context, ma
 			}
 			mu.Unlock()
 
-			if requireWritable {
-				ok, err := r.dataSetAcceptsUpload(groupCtx, dataSet.DataSetID)
-				if err != nil {
-					return fmt.Errorf("storage.ServiceResolver.ResolveUploadContexts: validate data set %s: %w", dataSet.DataSetID.String(), err)
-				}
-				if !ok {
-					return nil
-				}
+			ok, err := r.dataSetAcceptsUpload(groupCtx, dataSet, explicit)
+			if err != nil {
+				return fmt.Errorf("storage.ServiceResolver.ResolveUploadContexts: validate data set %s: %w", dataSet.DataSetID.String(), err)
+			}
+			if !ok {
+				return nil
 			}
 
 			mu.Lock()
@@ -1187,14 +1316,11 @@ func detailedCandidateProviders(dataSets []*warmstorage.EnhancedDataSetInfo, sel
 	return out
 }
 
-func selectMatchingDetailedDataSet(providerID types.BigInt, dataSets []*warmstorage.EnhancedDataSetInfo, requestedMetadata map[string]string, legacyLimit uint64) (*types.BigInt, *types.BigInt, map[string]string) {
+func selectMatchingDetailedDataSet(providerID types.BigInt, dataSets []*warmstorage.EnhancedDataSetInfo, requestedMetadata map[string]string, legacyLimit uint64, explicit bool) (*types.BigInt, *types.BigInt, map[string]string, error) {
 	var best *warmstorage.EnhancedDataSetInfo
 	var bestHasPieces bool
 	for _, dataSet := range dataSets {
-		if dataSet == nil || !dataSet.HasDefaultStorageTerms() {
-			continue
-		}
-		if dataSet.DataSetID.IsZero() || !dataSet.ProviderID.Equal(providerID) {
+		if dataSet == nil || !dataSet.ProviderID.Equal(providerID) {
 			continue
 		}
 		if dataSet.PDPEndEpoch != 0 || !dataSet.IsLive || !dataSet.IsManaged {
@@ -1202,6 +1328,21 @@ func selectMatchingDetailedDataSet(providerID types.BigInt, dataSets []*warmstor
 		}
 		if !metadataMatches(dataSet.Metadata, requestedMetadata) {
 			continue
+		}
+		if explicit && dataSet.StorageTermsID == nil {
+			return nil, nil, nil, fmt.Errorf("data set %s: %w", dataSet.DataSetID, ErrUnsupportedStorageTerms)
+		}
+		if !dataSet.HasDefaultStorageTerms() {
+			continue
+		}
+		if dataSet.DataSetID.IsZero() {
+			if explicit {
+				return nil, nil, nil, fmt.Errorf("%w: zero data set ID for provider %s", ErrDataSetCorrelationConflict, providerID)
+			}
+			continue
+		}
+		if explicit && !dataSet.PDPVerifierDataSetID.IsZero() && !dataSet.PDPVerifierDataSetID.Equal(dataSet.DataSetID) {
+			return nil, nil, nil, fmt.Errorf("data set %s: %w", dataSet.DataSetID, ErrDataSetCorrelationConflict)
 		}
 		hasPieces := dataSet.HasActivePieces
 		if best != nil {
@@ -1221,13 +1362,20 @@ func selectMatchingDetailedDataSet(providerID types.BigInt, dataSets []*warmstor
 		}
 	}
 	if best == nil {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
-	return resolvedDetailedDataSet(best)
+	return copyBigIntPtr(&best.DataSetID), copyClientDataSetIDPtr(best.ClientDataSetID), best.Metadata, nil
 }
 
-func (r *ServiceResolver) dataSetAcceptsUpload(ctx context.Context, dataSetID types.BigInt) (bool, error) {
+func (r *ServiceResolver) dataSetAcceptsUpload(ctx context.Context, dataSet *warmstorage.DataSetInfo, explicit bool) (bool, error) {
+	if explicit && dataSet.StorageTermsID == nil {
+		return false, ErrUnsupportedStorageTerms
+	}
+	dataSetID := dataSet.DataSetID
 	if r.dataSetValidator == nil {
+		if explicit {
+			return false, fmt.Errorf("%w: missing data set validator", ErrUninitialized)
+		}
 		return false, nil
 	}
 	if err := r.dataSetValidator.ValidateDataSet(ctx, dataSetID); err != nil {
@@ -1237,13 +1385,11 @@ func (r *ServiceResolver) dataSetAcceptsUpload(ctx context.Context, dataSetID ty
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return false, err
 		}
-		if errors.Is(err, ErrDataSetUnavailable) {
+		if !explicit && errors.Is(err, warmstorage.ErrPDPVerifierNotConfigured) {
 			return false, nil
 		}
-		if errors.Is(err, warmstorage.ErrPDPVerifierNotConfigured) {
-			return false, nil
-		}
-		if _, ok := errors.AsType[*warmstorage.DataSetNotManagedError](err); ok {
+		_, unmanaged := errors.AsType[*warmstorage.DataSetNotManagedError](err)
+		if (unmanaged || errors.Is(err, ErrDataSetUnavailable)) && (!explicit || onlyDataSetRejections(err)) {
 			return false, nil
 		}
 		return false, err
@@ -1251,9 +1397,21 @@ func (r *ServiceResolver) dataSetAcceptsUpload(ctx context.Context, dataSetID ty
 	return true, nil
 }
 
-func resolvedDetailedDataSet(dataSet *warmstorage.EnhancedDataSetInfo) (*types.BigInt, *types.BigInt, map[string]string) {
-	dsID := dataSet.DataSetID
-	return &dsID, copyClientDataSetIDPtr(dataSet.ClientDataSetID), dataSet.Metadata
+// WarmStorage joins a not-live error with its original PDP revert. An
+// independent failure in the same error tree leaves writability unknown.
+func onlyDataSetRejections(err error) bool {
+	var joined interface{ Unwrap() []error }
+	if errors.As(err, &joined) {
+		causes := joined.Unwrap()
+		for _, cause := range causes {
+			if !onlyDataSetRejections(cause) {
+				return false
+			}
+		}
+		return len(causes) > 0
+	}
+	_, unmanaged := errors.AsType[*warmstorage.DataSetNotManagedError](err)
+	return unmanaged || errors.Is(err, ErrDataSetUnavailable) || pdpverifier.IsDataSetUnavailable(err)
 }
 
 func buildResolvedUploadContext(provider spregistry.PDPProvider, dataSetID, clientDataSetID *types.BigInt, metadata map[string]string) (resolvedUploadContext, error) {

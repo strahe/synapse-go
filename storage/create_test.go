@@ -174,9 +174,13 @@ func TestFactoryReadModeOnManualBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	provider := shared.GetProviderInfo()
+	registered := testPDPProvider(provider.ID, provider.ServiceURL)
+	registered.Info.ServiceProvider = provider.ServiceProvider
+	registered.Info.Payee = provider.Payee
 	resolver := newTestServiceResolver(t, serviceResolverFixture{
 		approvedProviderIDs: []types.BigInt{shared.ProviderID()},
-		activeProviders:     []spregistry.PDPProvider{testPDPProvider(shared.ProviderID(), shared.ServiceURL())},
+		activeProviders:     []spregistry.PDPProvider{registered},
 	})
 	resolver.newContext = func(_ Provider, opts ContextFactoryOptions) (*ProviderContext, error) {
 		if len(opts.DataSetMetadata) == 0 {
@@ -245,6 +249,13 @@ func TestFactoryReadModeOnManualBinding(t *testing.T) {
 				verify("open", target, err)
 				target, err = tc.selector.SelectProviderContext(ctx, SelectProviderContextOptions{ReadMode: mode, DataSetMetadata: md})
 				verify("select provider", target, err)
+				if md == nil {
+					result, err := tc.selector.SelectUploadContexts(ctx, SelectUploadContextsOptions{ProviderIDs: []types.BigInt{ref.ProviderID()}, ReadMode: mode})
+					if err != nil || result == nil || len(result.Contexts) != 1 {
+						t.Fatalf("explicit selection=%+v error=%v", result, err)
+					}
+					verify("explicit upload", result.Contexts[0].(*ProviderContext), nil)
+				}
 				for _, copies := range []int{1, 2} {
 					result, err := tc.selector.SelectUploadContexts(ctx, SelectUploadContextsOptions{Copies: copies, ReadMode: mode, DataSetMetadata: md})
 					var wantErr error
@@ -365,6 +376,139 @@ func TestServiceContextConstructorsRequireExplicitNonZeroIDs(t *testing.T) {
 	}
 }
 
+func TestServiceSelectUploadContextsExplicitProviders(t *testing.T) {
+	svc := newTestService()
+	ids := []types.BigInt{testID(58), testID(12), testID(58)}
+	primary := testProviderContextWithID(t, ids[0], serviceTestIdentity())
+	secondary := testProviderContextWithID(t, ids[1], serviceTestIdentity())
+	targets := []StorageContext{primary, secondary}
+	svc.contextSelector = &fakeContextSelector{uploadFn: func(_ context.Context, opts SelectUploadContextsOptions) (*UploadContextSelection, error) {
+		if opts.Copies != 2 || !equalBigInts(opts.ProviderIDs, ids[:2]) || opts.AllowUnendorsedPrimary {
+			t.Fatalf("selector options=%+v", opts)
+		}
+		opts.ProviderIDs[0], opts.ProviderIDs[1] = opts.ProviderIDs[1], opts.ProviderIDs[0]
+		return &UploadContextSelection{Contexts: targets, RequestedCopies: 2, Complete: true}, nil
+	}}
+	opts := SelectUploadContextsOptions{ProviderIDs: ids, AllowUnendorsedPrimary: true}
+	for _, copies := range []int{0, 2} {
+		opts.Copies = copies
+		got, err := svc.SelectUploadContexts(t.Context(), opts)
+		if err != nil || got == nil || !got.Complete || got.RequestedCopies != 2 || len(got.Contexts) != 2 ||
+			!got.Contexts[0].ProviderID().Equal(testID(58)) || !got.Contexts[1].ProviderID().Equal(testID(12)) {
+			t.Fatalf("copies=%d selection=%+v error=%v", copies, got, err)
+		}
+		if !equalBigInts(ids, []types.BigInt{testID(58), testID(12), testID(58)}) {
+			t.Fatalf("selector changed caller IDs: %v", ids)
+		}
+	}
+	targets = []StorageContext{secondary, primary}
+	if got, err := svc.SelectUploadContexts(t.Context(), opts); got != nil || !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("accepted reordered targets: %v, %v", got, err)
+	}
+	targets = []StorageContext{primary}
+	if got, err := svc.SelectUploadContexts(t.Context(), opts); got != nil || !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("accepted missing secondary: %v, %v", got, err)
+	}
+}
+
+func TestServiceSelectUploadContextsRejectsInvalidProviderOptions(t *testing.T) {
+	svc := newTestService()
+	svc.contextSelector = &fakeContextSelector{}
+	ids := []types.BigInt{testID(58), testID(12), testID(58)}
+	for name, opts := range map[string]SelectUploadContextsOptions{
+		"empty without copies": {ProviderIDs: []types.BigInt{}},
+		"negative copies":      {ProviderIDs: ids, Copies: -1},
+		"too few copies":       {ProviderIDs: ids, Copies: 1},
+		"too many copies":      {ProviderIDs: ids, Copies: 3},
+		"zero ID":              {ProviderIDs: []types.BigInt{testID(58), testID(0)}},
+		"exclusions":           {ProviderIDs: ids, ExcludeProviderIDs: []types.BigInt{testID(7)}},
+	} {
+		if got, err := svc.SelectUploadContexts(t.Context(), opts); got != nil || !errors.Is(err, ErrInvalidArgument) {
+			t.Errorf("%s: selection=%v error=%v", name, got, err)
+		}
+	}
+}
+
+func TestServiceSelectUploadContextsChecksExplicitTargetOptions(t *testing.T) {
+	svc := newTestService()
+	svc.source = "sdk"
+	want := map[string]string{"source": "sdk", "app": "archive"}
+	provider := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithCDN(true))
+	wrongCDN, err := provider.bindSnapshot(testDataSetRef(testID(42), testID(7)), want, dataSetBinding{payer: testPayer()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := func(md map[string]string, opts ...ContextOption) *ProviderContext {
+		return mustWritableProviderContext(t, &fakePDPProviderClient{}, append(opts, WithDataSetMetadata(md))...)
+	}
+	noPayee := target(want)
+	noPayee.core.provider.Payee = common.Address{}
+	for name, selected := range map[string]StorageContext{
+		"zero payee":     noPayee,
+		"missing source": target(map[string]string{"app": "archive"}),
+		"extra metadata": target(map[string]string{"source": "sdk", "app": "archive", "env": "dev"}),
+		"wrong payer":    target(want, WithPayer(common.HexToAddress("0x9999"))),
+		"read mode":      target(want, WithReadMode(ReadRestricted)),
+		"CDN":            wrongCDN,
+	} {
+		t.Run(name, func(t *testing.T) {
+			svc.contextSelector = &fakeContextSelector{uploadFn: func(_ context.Context, opts SelectUploadContextsOptions) (*UploadContextSelection, error) {
+				if !maps.Equal(opts.DataSetMetadata, want) || opts.WithCDN == nil || *opts.WithCDN {
+					t.Fatalf("selector options=%+v", opts)
+				}
+				clear(opts.DataSetMetadata)
+				maps.Copy(opts.DataSetMetadata, selected.DataSetMetadata())
+				*opts.WithCDN = selected.CDNEnabled()
+				return &UploadContextSelection{Contexts: []StorageContext{selected}, RequestedCopies: 1, Complete: true}, nil
+			}}
+			opts := SelectUploadContextsOptions{
+				ProviderIDs:     []types.BigInt{testID(1)},
+				DataSetMetadata: map[string]string{"app": "archive"},
+				WithCDN:         boolPtr(false),
+			}
+			if got, err := svc.SelectUploadContexts(t.Context(), opts); got != nil || !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("selection=%v error=%v", got, err)
+			}
+			if !maps.Equal(opts.DataSetMetadata, map[string]string{"app": "archive"}) || *opts.WithCDN {
+				t.Fatalf("selector changed caller options: %+v", opts)
+			}
+		})
+	}
+}
+
+func TestServiceSelectUploadContextsChecksExplicitDataSetTerms(t *testing.T) {
+	ref := testDataSetRef(testID(42), testID(7))
+	reader := &fakeFWSSDataSetReader{}
+	provider := mustWritableProviderContext(t, &fakePDPProviderClient{}, WithFWSSDataSetReader(reader), WithCDN(true))
+	svc := newTestService()
+	svc.dsReader = reader
+	svc.source = "sdk"
+	svc.defaultWithCDN = true
+	selectBound := func(binding dataSetBinding) error {
+		t.Helper()
+		binding.payer = testPayer()
+		bound, err := provider.bindSnapshot(ref, map[string]string{"source": "sdk", "withCDN": ""}, binding)
+		if err != nil {
+			t.Fatal(err)
+		}
+		svc.contextSelector = &fakeContextSelector{uploadFn: func(context.Context, SelectUploadContextsOptions) (*UploadContextSelection, error) {
+			return &UploadContextSelection{Contexts: []StorageContext{bound}, RequestedCopies: 1, Complete: true}, nil
+		}}
+		got, err := svc.SelectUploadContexts(t.Context(), SelectUploadContextsOptions{ProviderIDs: []types.BigInt{ref.ProviderID()}})
+		if reader.calls != 0 || (got == nil) != (err != nil) {
+			t.Fatalf("selection=%v error=%v reads=%d", got, err, reader.calls)
+		}
+		return err
+	}
+	if err := selectBound(dataSetBinding{}); err != nil {
+		t.Fatalf("writable data set: %v", err)
+	}
+	requireDataSetPDPPaymentTerminated(t, selectBound(dataSetBinding{endEpoch: 123}), ref.DataSetID(), 123)
+	if err := selectBound(dataSetBinding{unsupported: true}); !errors.Is(err, ErrUnsupportedStorageTerms) {
+		t.Fatalf("non-default terms: %v", err)
+	}
+}
+
 func TestServiceSelectUploadContextsPreservesUsablePartialSelection(t *testing.T) {
 	svc := newTestService()
 	ctx1 := testProviderContextWithID(t, types.NewBigInt(1), serviceTestIdentity())
@@ -386,6 +530,11 @@ func TestServiceSelectUploadContextsPreservesUsablePartialSelection(t *testing.T
 	}
 	if selection == nil || len(selection.Contexts) != 1 || !selection.Contexts[0].ProviderID().Equal(ctx1.ProviderID()) || selection.Contexts[0].(*ProviderContext).core.targets != svc.uploadTargets() || selection.Complete {
 		t.Fatalf("selection=%+v", selection)
+	}
+
+	selection, err = svc.SelectUploadContexts(t.Context(), SelectUploadContextsOptions{ProviderIDs: []types.BigInt{ctx1.ProviderID(), testID(2)}})
+	if selection != nil || err == nil {
+		t.Fatalf("accepted partial explicit selection: %v, %v", selection, err)
 	}
 }
 

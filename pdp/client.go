@@ -145,8 +145,11 @@ func New(serviceURL string, opts ...Option) (*Client, error) {
 	return c, nil
 }
 
-// BaseURL returns a copy of the configured base URL.
+// BaseURL returns a copy of the configured base URL, or nil for a zero-value Client.
 func (c *Client) BaseURL() *url.URL {
+	if c.baseURL == nil {
+		return nil
+	}
 	u := *c.baseURL
 	return &u
 }

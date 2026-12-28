@@ -39,21 +39,30 @@ type SelectProviderContextOptions struct {
 
 // SelectUploadContextsOptions configures selection of upload targets.
 type SelectUploadContextsOptions struct {
-	Copies             int
+	// Copies must be positive for automatic selection. With ProviderIDs, zero
+	// infers the count and a positive value must match the distinct IDs.
+	Copies int
+	// ProviderIDs specifies all providers in order, primary first. The first
+	// occurrence of each ID wins. IDs must be nonzero. A nonempty list is
+	// incompatible with ExcludeProviderIDs and ignores AllowUnendorsedPrimary.
+	ProviderIDs        []types.BigInt
 	ExcludeProviderIDs []types.BigInt
 	DataSetMetadata    map[string]string
 	ReadMode           ReadMode
-	// AllowUnendorsedPrimary selects the primary from the full approved-provider
-	// pool without an endorsement read. The zero value requires endorsement.
+	// AllowUnendorsedPrimary lets automatic selection use the full approved
+	// pool for the primary without an endorsement read. By default, automatic
+	// selection requires an endorsed primary.
 	AllowUnendorsedPrimary bool
 	WithCDN                *bool
 }
 
 // UploadContextSelection contains the targets selected for one upload.
+// Only automatic selection can return a partial result.
 type UploadContextSelection struct {
 	// Contexts contains unique targets in primary-to-secondary order.
 	Contexts []StorageContext
-	// RequestedCopies is the requested copy count passed to the selector.
+	// RequestedCopies is the requested copy count. With ProviderIDs it is
+	// the number of distinct IDs, even when Copies was omitted.
 	RequestedCopies int
 	// Complete reports whether Contexts contains exactly RequestedCopies targets.
 	Complete bool
@@ -213,8 +222,10 @@ func (s *Service) SelectProviderContext(ctx context.Context, opts SelectProvider
 	return s.uploadProvider(storageCtx).withBindingOptions(op, resolved.ReadMode, opts.DataSetMetadata, opts.WithCDN == nil)
 }
 
-// SelectUploadContexts selects targets for Prepare and UploadToContexts. A
-// partial result is returned with InsufficientUploadContextsError.
+// SelectUploadContexts selects targets for [Service.Prepare] and
+// [Service.UploadToContexts]. With ProviderIDs, it returns all requested
+// targets in order or an error. Automatic selection can return a partial
+// result with [InsufficientUploadContextsError].
 func (s *Service) SelectUploadContexts(ctx context.Context, opts SelectUploadContextsOptions) (*UploadContextSelection, error) {
 	const op = "storage.Service.SelectUploadContexts"
 	if err := s.checkInit(); err != nil {
@@ -227,8 +238,9 @@ func (s *Service) SelectUploadContexts(ctx context.Context, opts SelectUploadCon
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", op, err)
 	}
-	selection, selectErr := s.contextSelector.SelectUploadContexts(ctx, resolved)
-	if selectErr != nil && (isTargetCheckError(selectErr) || !errors.Is(selectErr, ErrInsufficientUploadContexts)) {
+	selection, selectErr := s.contextSelector.SelectUploadContexts(ctx, resolved.clone())
+	explicit := len(resolved.ProviderIDs) > 0
+	if selectErr != nil && (explicit || isTargetCheckError(selectErr) || !errors.Is(selectErr, ErrInsufficientUploadContexts)) {
 		return nil, fmt.Errorf("%s: %w", op, selectErr)
 	}
 	if err := s.validateUploadContextSelection(op, selection, resolved.Copies, selectErr); err != nil {
@@ -237,12 +249,20 @@ func (s *Service) SelectUploadContexts(ctx context.Context, opts SelectUploadCon
 	if err := validateExcludedStorageContexts(op, selection.Contexts, resolved.ExcludeProviderIDs); err != nil {
 		return nil, err
 	}
+	if err := resolved.checkProviderOrder(selection.Contexts); err != nil {
+		return nil, fmt.Errorf("%s: %w", op, err)
+	}
 	result := *selection
 	result.Contexts = make([]StorageContext, len(selection.Contexts))
 	for i, target := range selection.Contexts {
 		resolvedTarget, err := resolveTarget(ctx, target)
 		if err != nil {
 			return nil, fmt.Errorf("%s: contexts[%d]: %w", op, i, err)
+		}
+		if explicit {
+			if err := resolved.checkExplicitTarget(resolvedTarget); err != nil {
+				return nil, fmt.Errorf("%s: contexts[%d]: %w", op, i, err)
+			}
 		}
 		if provider, ok := resolvedTarget.(*ProviderContext); ok {
 			resolvedTarget, err = s.uploadProvider(provider).withBindingOptions(op, resolved.ReadMode, opts.DataSetMetadata, opts.WithCDN == nil)
@@ -258,6 +278,38 @@ func (s *Service) SelectUploadContexts(ctx context.Context, opts SelectUploadCon
 		return &result, fmt.Errorf("%s: %w", op, selectErr)
 	}
 	return &result, nil
+}
+
+func (opts SelectUploadContextsOptions) checkProviderOrder(targets []StorageContext) error {
+	if len(opts.ProviderIDs) == 0 {
+		return nil
+	}
+	if len(targets) != len(opts.ProviderIDs) {
+		return fmt.Errorf("%w: missing requested providers", ErrInvalidArgument)
+	}
+	for i, id := range opts.ProviderIDs {
+		if !targets[i].ProviderID().Equal(id) {
+			return fmt.Errorf("%w: contexts[%d] provider %s, want %s", ErrInvalidArgument, i, targets[i].ProviderID(), id)
+		}
+	}
+	return nil
+}
+
+func (opts SelectUploadContextsOptions) checkExplicitTarget(target StorageContext) error {
+	if !metadataMatches(target.DataSetMetadata(), opts.DataSetMetadata) || target.CDNEnabled() != resolveBoolDefault(opts.WithCDN, false) {
+		return fmt.Errorf("%w: target does not match requested data-set metadata or CDN setting", ErrInvalidArgument)
+	}
+	if ref, bound := target.DataSetRef(); bound {
+		ds, ok := target.(*DataSetContext)
+		if !ok {
+			return fmt.Errorf("%w: unverified data-set context", ErrInvalidArgument)
+		}
+		return ds.core.checkBoundWrite(ref)
+	}
+	if target.GetProviderInfo().Payee == (common.Address{}) {
+		return fmt.Errorf("%w: zero provider payee", ErrInvalidArgument)
+	}
+	return nil
 }
 
 func validateTargetReadMode(op string, target StorageContext, want ReadMode) error {
@@ -318,9 +370,39 @@ func (s *Service) resolveSelectProviderContextOptions(opts SelectProviderContext
 	}, nil
 }
 
+func (opts SelectUploadContextsOptions) clone() SelectUploadContextsOptions {
+	opts.ProviderIDs = cloneBigIntSlice(opts.ProviderIDs)
+	opts.ExcludeProviderIDs = cloneBigIntSlice(opts.ExcludeProviderIDs)
+	opts.DataSetMetadata = cloneStringMap(opts.DataSetMetadata)
+	opts.WithCDN = copyBoolPtr(opts.WithCDN)
+	return opts
+}
+
+func (opts *SelectUploadContextsOptions) normalizeProviders() error {
+	if len(opts.ProviderIDs) == 0 {
+		if opts.Copies <= 0 {
+			return fmt.Errorf("%w: Copies must be greater than zero", ErrInvalidArgument)
+		}
+		return nil
+	}
+	if len(opts.ExcludeProviderIDs) != 0 {
+		return fmt.Errorf("%w: ProviderIDs and ExcludeProviderIDs are mutually exclusive", ErrInvalidArgument)
+	}
+	if err := validateNonZeroIDs("providerID", opts.ProviderIDs...); err != nil {
+		return err
+	}
+	opts.ProviderIDs = dedupeIDs(opts.ProviderIDs)
+	if opts.Copies != 0 && opts.Copies != len(opts.ProviderIDs) {
+		return fmt.Errorf("%w: Copies must match the number of distinct ProviderIDs", ErrInvalidArgument)
+	}
+	opts.Copies = len(opts.ProviderIDs)
+	opts.AllowUnendorsedPrimary = false
+	return nil
+}
+
 func (s *Service) resolveSelectUploadContextsOptions(opts SelectUploadContextsOptions) (SelectUploadContextsOptions, error) {
-	if opts.Copies <= 0 {
-		return SelectUploadContextsOptions{}, fmt.Errorf("%w: Copies must be greater than zero", ErrInvalidArgument)
+	if err := opts.normalizeProviders(); err != nil {
+		return SelectUploadContextsOptions{}, err
 	}
 	providerOpts, err := s.resolveSelectProviderContextOptions(SelectProviderContextOptions{
 		ExcludeProviderIDs: opts.ExcludeProviderIDs,
@@ -333,6 +415,7 @@ func (s *Service) resolveSelectUploadContextsOptions(opts SelectUploadContextsOp
 	}
 	return SelectUploadContextsOptions{
 		Copies:                 opts.Copies,
+		ProviderIDs:            opts.ProviderIDs,
 		ExcludeProviderIDs:     providerOpts.ExcludeProviderIDs,
 		DataSetMetadata:        providerOpts.DataSetMetadata,
 		ReadMode:               providerOpts.ReadMode,

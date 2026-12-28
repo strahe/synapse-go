@@ -105,6 +105,87 @@ func TestRestrictedSelectionProbesOnlyForRestrictedUploads(t *testing.T) {
 	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("rate limit cause lost: %v", err)
 	}
+
+	t.Run("explicit providers", func(t *testing.T) {
+		providers := slices.Clone(fixture.activeProviders)
+		providers[2].Offering.ServiceURL = "http://sp-3.example.com"
+		explicit := newTestServiceResolver(t, serviceResolverFixture{
+			activeProviders: providers,
+			providerPing: func(context.Context, string) error {
+				t.Error("pinged an explicit provider")
+				return nil
+			},
+		})
+		explicit.newContext = resolver.newContext
+		for i := range probes {
+			probes[i].Store(0)
+		}
+		opts := SelectUploadContextsOptions{
+			ProviderIDs: []types.BigInt{testID(4), testID(5)}, DataSetMetadata: map[string]string{"read": "restricted"},
+		}
+		got, err := explicit.SelectUploadContexts(ctx, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ids := providerIDs(got.Contexts); !slices.Equal(ids, []string{"4", "5"}) || probes[3].Load() != 1 || probes[4].Load() != 1 {
+			t.Fatalf("providers=%v version probes=%d,%d", ids, probes[3].Load(), probes[4].Load())
+		}
+		for _, id := range []types.BigInt{testID(1), testID(3)} {
+			opts.ProviderIDs[1] = id
+			got, err := explicit.SelectUploadContexts(ctx, opts)
+			if got != nil || !errors.Is(err, pdp.ErrRestrictedUnsupported) {
+				t.Fatalf("incompatible secondary %s: selection=%v err=%v", id, got, err)
+			}
+		}
+		if probes[0].Load() != 1 || probes[2].Load() != 0 {
+			t.Fatalf("old version probes=%d HTTP probes=%d", probes[0].Load(), probes[2].Load())
+		}
+	})
+}
+
+func TestExplicitSelectionChecksFactoryBeforeVersion(t *testing.T) {
+	id := testID(58)
+	registered := testPDPProvider(id, "https://sp.example.com/current")
+	for _, mismatch := range []string{"payer", "service URL", "provider", "payee", "client host", "client path", "uninitialized client"} {
+		t.Run(mismatch, func(t *testing.T) {
+			r := newTestServiceResolver(t, serviceResolverFixture{activeProviders: []spregistry.PDPProvider{registered}})
+			r.newContext = func(p Provider, opts ContextFactoryOptions) (*ProviderContext, error) {
+				payer, endpoint := r.payer, p.ServiceURL
+				switch mismatch {
+				case "payer":
+					payer = common.HexToAddress("0x1234")
+				case "service URL":
+					p.ServiceURL = "https://old.example.com"
+				case "provider":
+					p.ServiceProvider = common.HexToAddress("0x1234")
+				case "payee":
+					p.Payee = common.HexToAddress("0x1234")
+				case "client host":
+					endpoint = "https://old.example.com/current"
+				case "client path":
+					endpoint = "https://sp.example.com/old"
+				case "uninitialized client":
+					return NewProviderContext(p, new(pdp.Client), nil, WithReadMode(opts.ReadMode))
+				}
+				client, err := pdp.New(endpoint, pdp.WithHTTPClient(&http.Client{
+					Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+						t.Errorf("unexpected request to %s", req.URL)
+						return nil, errors.New("unexpected probe")
+					}),
+				}), pdp.WithMaxRetries(0))
+				if err != nil {
+					return nil, err
+				}
+				return NewProviderContext(p, client, nil, WithPayer(payer), WithReadMode(opts.ReadMode))
+			}
+			got, err := r.SelectUploadContexts(t.Context(), SelectUploadContextsOptions{
+				ProviderIDs: []types.BigInt{id}, ReadMode: ReadRestricted,
+			})
+			if got != nil || !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("selection=%v err=%v", got, err)
+			}
+		})
+	}
 }
 
 func TestUploadToContextsRechecksRestrictedProviders(t *testing.T) {
@@ -188,6 +269,13 @@ func TestRestrictedReuseChecksSnapshotBeforeVersion(t *testing.T) {
 	_, err := r.SelectUploadContexts(t.Context(), SelectUploadContextsOptions{Copies: 1, ReadMode: ReadRestricted})
 	if !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("snapshot conflict: %v", err)
+	}
+	r.endorsements = nil
+	got, err := r.SelectUploadContexts(t.Context(), SelectUploadContextsOptions{
+		ProviderIDs: []types.BigInt{info.ProviderID}, ReadMode: ReadRestricted,
+	})
+	if got != nil || !isTargetCheckError(err) || !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("explicit snapshot conflict: selection=%v err=%v", got, err)
 	}
 }
 

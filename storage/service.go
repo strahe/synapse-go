@@ -89,15 +89,22 @@ type ContextResolver interface {
 	ResolveDataSetContext(context.Context, types.BigInt, NewDataSetContextOptions) (*DataSetContext, error)
 }
 
-// ContextSelector chooses healthy targets for new uploads. Returned contexts
+// ContextSelector chooses targets for new uploads. Returned contexts
 // must use the Service payer, chain ID, and record keeper, must honor requested
 // provider exclusions, and must not contain duplicate providers.
 //
+// With ProviderIDs, SelectUploadContexts must verify that each provider
+// and its PDP product are active and that each reused data set is live,
+// writable and managed by the configured FWSS contract. For restricted
+// access, verify each provider's version before returning the selection.
+//
 // SelectUploadContexts must set RequestedCopies to opts.Copies. A complete
 // selection contains exactly that many contexts and sets Complete to true. A
-// partial selection contains at least one but fewer than opts.Copies contexts,
-// sets Complete to false, and returns an [InsufficientUploadContextsError]
-// whose Requested and Available fields match the selection.
+// selection with ProviderIDs must match the provider order, full data-set
+// metadata and CDN setting. Only automatic selection may return a partial
+// result. It contains at least one but fewer than opts.Copies contexts, sets
+// Complete to false and returns an [InsufficientUploadContextsError] whose
+// Requested and Available fields match the selection.
 type ContextSelector interface {
 	SelectProviderContext(context.Context, SelectProviderContextOptions) (*ProviderContext, error)
 	SelectUploadContexts(context.Context, SelectUploadContextsOptions) (*UploadContextSelection, error)
@@ -158,7 +165,7 @@ type Options struct {
 	// Resolver also implements ContextResolver, New reuses Resolver.
 	ContextResolver ContextResolver
 
-	// ContextSelector chooses healthy providers and upload targets. When nil and
+	// ContextSelector selects providers and upload targets. When nil and
 	// Resolver also implements ContextSelector, New reuses Resolver.
 	ContextSelector ContextSelector
 
@@ -493,6 +500,8 @@ func (s *Service) Upload(ctx context.Context, r io.Reader, opts *UploadOptions) 
 // ownership-transfer contract documented by [Service.Upload].
 // Each unbound target reuses its writable data set across calls to this
 // service, with or without batching.
+// For a bound primary, the configured [DataSetValidator] runs before the
+// first read from r and again before commit.
 // Standalone targets need [WithFWSSDataSetReader] configured on the context.
 func (s *Service) UploadToContexts(ctx context.Context, r io.Reader, contexts []StorageContext, opts *UploadToContextsOptions) (*UploadResult, error) {
 	const op = "storage.Service.UploadToContexts"
@@ -529,6 +538,11 @@ func (s *Service) UploadToContexts(ctx context.Context, r io.Reader, contexts []
 	}
 	if r == nil {
 		return nil, fmt.Errorf("%s: %w: nil reader", op, ErrInvalidArgument)
+	}
+	if primary, ok := contexts[0].(*DataSetContext); ok {
+		if err := primary.core.validateDataSet(ctx, op, &primary.ref); err != nil {
+			return nil, uploadBatchContextError(ctx, err)
+		}
 	}
 	return s.uploadWithContexts(ctx, op, r, contexts, uploadOptionsFromUploadToContexts(opts), len(contexts), false, reservation)
 }

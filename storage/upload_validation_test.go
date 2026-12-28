@@ -157,6 +157,52 @@ func TestSharedUploadValidatesBeforeStore(t *testing.T) {
 	}
 }
 
+func TestUploadToContextsValidatesBoundPrimaryBeforeStore(t *testing.T) {
+	for _, mode := range []string{"direct", "batched"} {
+		t.Run(mode, func(t *testing.T) {
+			svc := sharedUploadService(t, mode, nil)
+			primary, secondary := newDirectUploadSP(t, 58), newDirectUploadSP(t, 12)
+			validator := &fakeDataSetValidator{}
+			primary.target.core.dataSetValidator = validator
+			bound, err := primary.target.bindSnapshot(testCommitDataSetRef(58, 158), nil, dataSetBinding{payer: testPayer()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			secondary.target.core.dataSetValidator = &fakeDataSetValidator{err: ErrDataSetUnavailable}
+			other, err := secondary.target.ForDataSet(testCommitDataSetRef(12, 112))
+			if err != nil {
+				t.Fatal(err)
+			}
+			targets := []StorageContext{bound, other}
+			unmanaged := &warmstorage.DataSetNotManagedError{DataSetID: bound.ref.DataSetID()}
+			for _, want := range []error{ErrDataSetUnavailable, unmanaged, io.ErrUnexpectedEOF} {
+				validator.err = want
+				data := bytes.NewReader(bytes.Repeat([]byte{'a'}, 127))
+				result, err := svc.UploadToContexts(t.Context(), data, targets, nil)
+				if result != nil || !errors.Is(err, want) || data.Len() != 127 || len(primary.writes) != 0 || len(secondary.pulls) != 0 {
+					t.Fatalf("want %v before store, got %+v, %v, unread=%d, writes=%d, pulls=%d", want, result, err, data.Len(), len(primary.writes), len(secondary.pulls))
+				}
+			}
+
+			validator.err = nil
+			data := bytes.NewReader(bytes.Repeat([]byte{'b'}, 127))
+			_, err = svc.UploadToContexts(t.Context(), data, targets[:1], &UploadToContextsOptions{
+				OnStored: func(types.BigInt, cid.Cid) { validator.err = ErrDataSetUnavailable },
+			})
+			if !errors.Is(err, ErrDataSetUnavailable) || data.Len() != 0 || len(primary.writes) != 0 {
+				t.Fatalf("expected rejection after store and before commit, got %v, unread=%d, writes=%d", err, data.Len(), len(primary.writes))
+			}
+
+			validator.err = nil
+			result, err := svc.UploadToContexts(t.Context(), bytes.NewReader(bytes.Repeat([]byte{'c'}, 127)), targets, nil)
+			if err != nil || !result.PartialSuccess() || len(primary.writes) != 1 || primary.writes[0].create ||
+				len(result.FailedAttempts) != 1 || !errors.Is(result.FailedAttempts[0].Err, ErrDataSetUnavailable) {
+				t.Fatalf("expected primary append despite unavailable secondary, got %+v, %v", result, err)
+			}
+		})
+	}
+}
+
 func TestSharedUploadValidatesSecondaryBeforeSigning(t *testing.T) {
 	for _, mode := range []string{"direct", "batched"} {
 		for _, conflict := range []string{"validator", "payer", "service ended", "context ended"} {

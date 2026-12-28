@@ -39,7 +39,7 @@ func TestCompactSelectionAcrossCatalogs(t *testing.T) {
 			catalog.activeByID[testIDKey(101)] = test.compactActive
 			resolver := newActivityServiceResolver(t, catalog, nil)
 			resolver.legacyPieceStorageIDLimit = test.limit
-			id, _, _, err := resolver.selectMatchingDataSetWithWritable(context.Background(), testID(1), fixture.clientDataSets, map[string]string{"source": "app"}, true)
+			id, _, _, err := resolver.selectMatchingDataSet(context.Background(), testID(1), fixture.clientDataSets, map[string]string{"source": "app"}, false)
 			if err != nil || id == nil || !id.Equal(testID(test.want)) {
 				t.Fatalf("basic id=%v err=%v want=%d", id, err, test.want)
 			}
@@ -54,13 +54,16 @@ func TestCompactSelectionAcrossCatalogs(t *testing.T) {
 			for i, dataSet := range fixture.clientDataSets {
 				detailed[i] = &warmstorage.EnhancedDataSetInfo{DataSetInfo: *dataSet, IsLive: true, IsManaged: true, HasActivePieces: catalog.activeByID[idconv.Key(dataSet.DataSetID)], Metadata: fixture.dataSetMetadata[idconv.Key(dataSet.DataSetID)]}
 			}
-			id, _, _ = selectMatchingDetailedDataSet(testID(1), detailed, map[string]string{"source": "app"}, test.limit)
-			if id == nil || !id.Equal(testID(test.want)) {
-				t.Fatalf("detailed id=%v want=%d", id, test.want)
+			resolver.dataSetDetails = &fakeEnhancedDataSetCatalog{fakeDataSetCatalog: fakeDataSetCatalog{fixture: serviceResolverFixture{detailedDataSets: detailed}}}
+			opts := SelectUploadContextsOptions{ProviderIDs: []types.BigInt{testID(1)}, DataSetMetadata: map[string]string{"source": "app"}}
+			targets, err := resolver.ResolveUploadContexts(t.Context(), opts)
+			if err != nil {
+				t.Fatal(err)
 			}
+			requireSelectedDataSet(t, targets, testID(test.want))
 			// The metadata-only catalog retains ID ordering inside each layout.
 			resolver.dataSetActivity = nil
-			id, _, _, err = resolver.selectMatchingDataSetWithWritable(context.Background(), testID(1), fixture.clientDataSets, map[string]string{"source": "app"}, true)
+			id, _, _, err = resolver.selectMatchingDataSet(context.Background(), testID(1), fixture.clientDataSets, map[string]string{"source": "app"}, false)
 			metadataOnlyWant := test.want
 			if test.compactActive {
 				metadataOnlyWant = 100
